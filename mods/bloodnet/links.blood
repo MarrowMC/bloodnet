@@ -12,7 +12,7 @@ pub enum Behind {
     Slots,
     /// All of another network, by its index in `Grid.states`.
     Network(u64),
-    /// An Interface that is not set and has no other network behind it.
+    /// Nothing that counts as storage: a line, or an Interface of the bus's own network.
     Nothing,
 }
 
@@ -32,11 +32,25 @@ pub fn Grid.behind(g: Grid, k: u64) -> Behind {
         // A line is no storage: what is in it is on its way.
         return Behind.Nothing
     }
-    if own == NONE || !g.graph.nodes[own].kind.is_interface() || !g.graph.nodes[own].bus.is_open() {
+    if own == NONE || !g.graph.nodes[own].kind.is_interface() {
         return Behind.Slots
     }
-    let .Some(other) = g.behind_shelf(own) else { return Behind.Nothing }
-    if other == g.annexes[k].state { Behind.Nothing } else { Behind.Network(other) }
+    if g.graph.nodes[own].net == g.graph.nodes[g.annexes[k].node].net {
+        // What an Interface keeps was taken out of this network's storage for somebody else. If it still counted
+        // as stored, two Interfaces could take the same things from each other for ever.
+        return Behind.Nothing
+    }
+    if !g.graph.nodes[own].bus.is_open() {
+        return Behind.Slots
+    }
+    if g.behind_shelf(own) is .Some(other) { Behind.Network(other) } else { Behind.Nothing }
+}
+
+/// True when the Storage Bus at `node` is on an Interface of its own network.
+pub fn Grid.faces_own_shelf(g: Grid, node: u64) -> bool {
+    let .Some(k) = g.annex_of.lookup(g.graph.nodes[node].pos) else { return false }
+    let own: u64 = g.annexes[k].own
+    own != NONE && g.graph.nodes[own].kind.is_interface() && g.graph.nodes[own].net == g.graph.nodes[node].net
 }
 
 /// Goes from network `from` into network `to`. Returns false when a move that came through one of the
@@ -91,24 +105,13 @@ priv fn Grid.link_pull(mut g: Grid, from: u64, to: u64, item: u64, amount: u64) 
     got
 }
 
-/// True when the Interface that is filling its slots right now must leave the one that Storage Bus `k`
-/// faces alone: both are in one network, and with `out` that one does not have a lower priority.
-/// Otherwise two of them would take the same things from each other for ever.
-priv fn Grid.is_rival(g: Grid, k: u64, out: bool) -> bool {
-    let own: u64 = g.annexes[k].own
-    if g.asker == NONE || own == NONE || !g.graph.nodes[own].kind.is_interface() || g.graph.nodes[own].net != g.graph.nodes[g.asker].net {
-        return false
-    }
-    !out || g.graph.nodes[g.asker].rank <= g.graph.nodes[own].rank
-}
-
 /// How many of `amount` of `item` fit behind Storage Bus `k`.
 pub fn Grid.behind_fits(mut g: Grid, k: u64, d: Door, item: u64, amount: u64) -> u64 needs { marrow.WorldWrite } {
     let from: u64 = g.annexes[k].state
     match g.behind(k) {
         .Network(to) => g.link_fits(from, to, item, amount),
         .Nothing => 0u64,
-        .Slots => if g.is_rival(k, false) { 0u64 } else { g.annexes[k].front(d).fits(mut g, item, amount) },
+        .Slots => g.annexes[k].front(d).fits(mut g, item, amount),
     }
 }
 
@@ -128,7 +131,7 @@ pub fn Grid.behind_pull(mut g: Grid, k: u64, d: Door, item: u64, amount: u64) ->
     match g.behind(k) {
         .Network(to) => g.link_pull(from, to, item, amount),
         .Nothing => 0u64,
-        .Slots => if g.is_rival(k, true) { 0u64 } else { g.annexes[k].front(d).pull(mut g, item, amount) },
+        .Slots => g.annexes[k].front(d).pull(mut g, item, amount),
     }
 }
 

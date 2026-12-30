@@ -31,7 +31,7 @@ pub fn Grid.depot_text(g: Grid, node: u64, names: Names) -> str {
     match g.graph.nodes[node].bus.note {
         .Fresh => "Looking at what is in front of it.",
         .Sealed => "Nobody has opened this chest yet. Open it once, and the bus can use it.",
-        .Alone => "Nothing to store in here. Put a chest, a barrel or a tank against it.",
+        .Alone => if g.faces_own_shelf(node) { "This Interface is in the same network, which already has all that is behind it." } else { "Nothing to store in here. Put a chest, a barrel or a tank against it." },
         _ => {
             let k: u64 = g.annex_of.lookup(g.graph.nodes[node].pos) ?? NONE
             let items: u64 = 0u64

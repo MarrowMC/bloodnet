@@ -78,7 +78,7 @@ priv fn l_take(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid,
 }
 
 test "a Storage Bus on an Interface that is not set has all of the other network" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = l_pair()
     let (coal, iron): (u64, u64) = (l_item("coal"), l_item("iron_ingot"))
@@ -103,7 +103,7 @@ test "a Storage Bus on an Interface that is not set has all of the other network
 }
 
 test "a Storage Bus on an Interface that is set has its nine slots and no more" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = l_pair()
     let (coal, iron): (u64, u64) = (l_item("coal"), l_item("iron_ingot"))
@@ -129,7 +129,7 @@ test "a Storage Bus on an Interface that is set has its nine slots and no more" 
 }
 
 test "two networks that look at each other each count everything once" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = l_pair()
     // At x = 2 it is the other way round.
@@ -156,8 +156,8 @@ test "two networks that look at each other each count everything once" {
     assert left == 0u64
 }
 
-test "Interfaces of one network do not take things from each other for ever" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+test "what an Interface keeps is no storage of its own network, whatever Storage Bus is on it" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = Grid.unmetered()
     l_net(mut g, 0i32)
@@ -171,23 +171,23 @@ test "Interfaces of one network do not take things from each other for ever" {
     for at in [a, b] {
         g.shelf_set(l_node(g, at), 0u64, coal, 64u64)
     }
-    l_run(s, mut g, 40u64)
-    assert count_in(g.shelf_stacks(l_node(g, a), Stuff.Items), coal) == 64u64 && count_in(g.shelf_stacks(l_node(g, b), Stuff.Items), coal) == 16u64
-    assert l_stock(g, 0i32, coal) == 80u64
-    // The one that matters more takes from the other.
-    g.set_rank(l_node(g, b), 1i32)
-    g.graph.nodes[l_node(g, b)].bus.wake = 0u64
-    l_run(s, mut g, 40u64)
-    assert count_in(g.shelf_stacks(l_node(g, b), Stuff.Items), coal) == 64u64 && count_in(g.shelf_stacks(l_node(g, a), Stuff.Items), coal) == 16u64
-    assert l_stock(g, 0i32, coal) == 80u64
-    // One that is not set has only its own network behind it, which does not count twice.
+    // Neither takes from the other, however much it matters.
+    for rank in 0i32..2i32 {
+        g.set_rank(l_node(g, b), rank)
+        g.graph.nodes[l_node(g, b)].bus.wake = 0u64
+        l_run(s, mut g, 40u64)
+        assert count_in(g.shelf_stacks(l_node(g, a), Stuff.Items), coal) == 64u64 && count_in(g.shelf_stacks(l_node(g, b), Stuff.Items), coal) == 16u64
+        assert l_stock(g, 0i32, coal) == 0u64
+    }
+    // One that is not set gives what it has back, and the other one gets what it lacks.
     g.shelf_set(l_node(g, a), 0u64, 0u64, 0u64)
-    l_run(s, mut g, 12u64)
-    assert l_stock(g, 0i32, coal) == 80u64
+    l_run(s, mut g, 130u64)
+    assert count_in(g.shelf_stacks(l_node(g, a), Stuff.Items), coal) == 0u64 && count_in(g.shelf_stacks(l_node(g, b), Stuff.Items), coal) == 64u64
+    assert l_stock(g, 0i32, coal) == 16u64
 }
 
 test "a Pattern Provider sends straight into the storage of a small network behind an Interface" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = Grid.unmetered()
     l_net(mut g, 0i32)

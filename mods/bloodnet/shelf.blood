@@ -146,15 +146,12 @@ pub fn Grid.run_shelves(mut g: Grid, c: Catalog) -> bool needs { marrow.WorldWri
         if g.tick < g.graph.nodes[node].bus.wake {
             continue
         }
-        g.asker = node
-        let moved: bool = false
+        let moved: bool = g.give_back(node, state)
+        moved = g.restock(node, state) || moved
         let short: bool = false
         for slot in 0u64..SHELF_SLOTS {
-            moved = g.clear_slot(node, state, slot) || moved
-            moved = g.stock_slot(node, state, slot) || moved
             short = short || g.shelf_works(node, slot)
         }
-        g.asker = NONE
         any = any || moved
         let nap: u64 = if moved { 1u64 } else if !short { SHELF_REST } else { least(most(g.graph.nodes[node].bus.nap * 2u64, SHELF_EVERY), SHELF_REST) }
         g.graph.nodes[node].bus.nap = nap
@@ -174,58 +171,112 @@ priv fn Grid.shelf_works(g: Grid, node: u64, slot: u64) -> bool {
     have.count != g.graph.nodes[node].shelf.much[slot] || !g.shelf_allows(node, slot, have.item)
 }
 
-/// Sends what slot `slot` of the Interface at `node` has too much of, or should not have, into network
-/// `state`.
-priv fn Grid.clear_slot(mut g: Grid, node: u64, state: u64, slot: u64) -> bool needs { marrow.WorldWrite } {
+/// How much of what is in slot `slot` of the Interface at `node` should not be there.
+priv fn Grid.shelf_over(g: Grid, node: u64, slot: u64) -> u64 {
     let have: Stack = g.graph.nodes[node].shelf.have[slot]
-    let keep: u64 = if have.count > 0u64 && g.shelf_allows(node, slot, have.item) { g.graph.nodes[node].shelf.much[slot] } else { 0u64 }
-    let over: u64 = minus(have.count, keep)
-    if over == 0u64 {
-        return false
-    }
-    g.ready_in(state, have.item, over)
-    let r: Receipt = g.deposit(node, have.item, over)
-    g.put_away(state)
-    let went: u64 = over - r.refused
-    if went > 0u64 {
-        g.graph.nodes[node].shelf.have[slot] = Stack { item: if went == have.count { 0u64 } else { have.item }, count: have.count - went }
-    }
-    went > 0u64
+    if g.shelf_allows(node, slot, have.item) { minus(have.count, g.graph.nodes[node].shelf.much[slot]) } else { have.count }
 }
 
-/// Fetches what slot `slot` of the Interface at `node` lacks out of network `state`, and orders the
-/// rest if it has a Crafting Card.
-priv fn Grid.stock_slot(mut g: Grid, node: u64, state: u64, slot: u64) -> bool needs { marrow.WorldWrite } {
-    let want: u64 = g.graph.nodes[node].bus.list[slot]
+/// What slot `slot` of the Interface at `node` is short of: what it is set to, or more of what is in it already
+/// and does as well. None of it while something else is in the way.
+priv fn Grid.shelf_short(g: Grid, node: u64, slot: u64) -> Stack {
     let have: Stack = g.graph.nodes[node].shelf.have[slot]
-    let lack: u64 = minus(g.graph.nodes[node].shelf.much[slot], have.count)
-    if want == 0u64 || lack == 0u64 || (have.count > 0u64 && !g.shelf_allows(node, slot, have.item)) {
-        return false
+    let item: u64 = if have.count > 0u64 { have.item } else { g.graph.nodes[node].bus.list[slot] }
+    let count: u64 = if g.shelf_allows(node, slot, item) { minus(g.graph.nodes[node].shelf.much[slot], have.count) } else { 0u64 }
+    Stack { item, count }
+}
+
+/// Notes that slot `slot` of the Interface at `node` now has `count` of `item`.
+priv fn Grid.shelf_hold(mut g: Grid, node: u64, slot: u64, item: u64, count: u64) {
+    g.graph.nodes[node].shelf.have[slot] = Stack { item: if count == 0u64 { 0u64 } else { item }, count }
+}
+
+/// Sends all that the Interface at `node` has too much of into network `state`: adds it up over the slots, stores
+/// it, and takes what went off them again. Returns whether anything went.
+priv fn Grid.give_back(mut g: Grid, node: u64, state: u64) -> bool needs { marrow.WorldWrite } {
+    let over: Vec<Stack> = Vec.new<Stack>()
+    for slot in 0u64..SHELF_SLOTS {
+        add_to(mut over, g.graph.nodes[node].shelf.have[slot].item, g.shelf_over(node, slot))
     }
-    let got: u64 = g.fetch_for(node, state, slot, if have.count > 0u64 { have.item } else { want }, lack)
-    if got == 0u64 && have.count == 0u64 && slot < g.graph.nodes[node].bus.near.len() {
-        for other in g.specials.covered(g.graph.nodes[node].bus.near[slot]) {
-            if got == 0u64 && other != want && g.states[state].ledger.count(other) > 0u64 {
-                got = g.fetch_for(node, state, slot, other, least(lack, g.shelf_most(other)))
+    let any: bool = false
+    for st in over {
+        g.ready_in(state, st.item, st.count)
+        let r: Receipt = g.deposit(node, st.item, st.count)
+        g.put_away(state)
+        let went: u64 = st.count - r.refused
+        any = any || went > 0u64
+        for slot in 0u64..SHELF_SLOTS {
+            let have: Stack = g.graph.nodes[node].shelf.have[slot]
+            let off: u64 = if have.item == st.item { least(went, g.shelf_over(node, slot)) } else { 0u64 }
+            if off > 0u64 {
+                went = went - off
+                g.shelf_hold(node, slot, have.item, have.count - off)
             }
         }
     }
-    if got < lack && g.graph.nodes[node].upgrades.has(Upgrade.Crafting) {
-        let here: Pos = g.graph.nodes[node].pos
-        let _: bool = g.order(here, slot, want, lack - got)
-    }
-    got > 0u64
+    any
 }
 
-/// Moves up to `amount` of `item` from network `state` into slot `slot` of the Interface at `node`.
-priv fn Grid.fetch_for(mut g: Grid, node: u64, state: u64, slot: u64, item: u64, amount: u64) -> u64 needs { marrow.WorldWrite } {
+/// Fetches what the Interface at `node` is short of out of network `state`: adds it up over the slots, takes it out,
+/// and lays it into them. A slot that stays empty makes do with something like it if it has a Fuzzy Card, and
+/// with a Crafting Card the rest is ordered. Returns whether anything came.
+priv fn Grid.restock(mut g: Grid, node: u64, state: u64) -> bool needs { marrow.WorldWrite } {
+    let short: Vec<Stack> = Vec.new<Stack>()
+    for slot in 0u64..SHELF_SLOTS {
+        let lack: Stack = g.shelf_short(node, slot)
+        add_to(mut short, lack.item, lack.count)
+    }
+    let any: bool = false
+    for st in short {
+        let came: u64 = g.fetch_for(node, state, st.item, st.count)
+        any = any || came > 0u64
+        for slot in 0u64..SHELF_SLOTS {
+            let lack: Stack = g.shelf_short(node, slot)
+            let add: u64 = if lack.item == st.item { least(came, lack.count) } else { 0u64 }
+            if add > 0u64 {
+                came = came - add
+                g.shelf_hold(node, slot, st.item, g.graph.nodes[node].shelf.have[slot].count + add)
+            }
+        }
+    }
+    let orders: bool = g.graph.nodes[node].upgrades.has(Upgrade.Crafting)
+    for slot in 0u64..SHELF_SLOTS {
+        if g.graph.nodes[node].shelf.have[slot].count == 0u64 && slot < g.graph.nodes[node].bus.near.len() {
+            any = g.stand_in(node, state, slot) || any
+        }
+        let lack: Stack = g.shelf_short(node, slot)
+        if orders && lack.count > 0u64 {
+            let _: bool = g.order(g.graph.nodes[node].pos, slot, g.graph.nodes[node].bus.list[slot], lack.count)
+        }
+    }
+    any
+}
+
+/// Fills the empty slot `slot` of the Interface at `node` with the first thing network `state` has that is nearly
+/// what the slot is set to. Returns whether there was one.
+priv fn Grid.stand_in(mut g: Grid, node: u64, state: u64, slot: u64) -> bool needs { marrow.WorldWrite } {
+    let lack: u64 = g.shelf_short(node, slot).count
+    if lack == 0u64 {
+        return false
+    }
+    for like in g.specials.covered(g.graph.nodes[node].bus.near[slot]) {
+        if g.states[state].ledger.count(like) == 0u64 {
+            continue
+        }
+        let came: u64 = g.fetch_for(node, state, like, least(lack, g.shelf_most(like)))
+        if came > 0u64 {
+            g.shelf_hold(node, slot, like, came)
+            return true
+        }
+    }
+    false
+}
+
+/// Takes up to `amount` of `item` out of network `state` for the Interface at `node`. Returns how many came.
+priv fn Grid.fetch_for(mut g: Grid, node: u64, state: u64, item: u64, amount: u64) -> u64 needs { marrow.WorldWrite } {
     g.ready_out(state, item, amount)
     let got: u64 = g.pull(node, item, amount, true)
     g.put_away(state)
-    if got > 0u64 {
-        let have: u64 = g.graph.nodes[node].shelf.have[slot].count
-        g.graph.nodes[node].shelf.have[slot] = Stack { item, count: have + got }
-    }
     got
 }
 

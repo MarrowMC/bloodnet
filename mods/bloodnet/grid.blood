@@ -100,8 +100,6 @@ pub struct Grid {
     pub annex_of: Map<Pos, u64>
     /// Every Interface, as an index in `Graph.nodes`, in the order they are served. Not saved.
     pub shelves: Vec<u64>
-    /// The Interface that is filling its slots right now, or `NONE`. Not saved.
-    pub asker: u64
     /// The networks whose Storage Buses are reaching into another network right now, one after the
     /// other, so that none is entered twice. Not saved.
     pub chain: Vec<u64>
@@ -145,7 +143,6 @@ pub fn Grid.new() -> Grid {
         annexes: Vec.new<Annex>()
         annex_of: Map.new<Pos, u64>()
         shelves: Vec.new<u64>()
-        asker: NONE
         chain: Vec.new<u64>()
         still: false
         wharves: Vec.new<Wharf>()
