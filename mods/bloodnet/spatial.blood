@@ -116,12 +116,9 @@ pub fn Graph.frame(g: Graph, net: u64) -> PylonFrame {
     PylonFrame { inner, fault, pylons: count, wanted: pylons_wanted(inner) }
 }
 
-/// Pylons round a box of this size at which nothing is wasted.
+/// Pylons round a box of this size at which nothing is wasted: two for every block of its width, height and depth.
 pub fn pylons_wanted(inner: Bounds) -> u64 {
-    let x: u64 = inner.w.to_u64() + 1u64
-    let y: u64 = inner.h.to_u64() + 1u64
-    let z: u64 = inner.d.to_u64() + 1u64
-    most(6u64, (x * z + x * y + y * z) * 3u64 / 8u64)
+    2u64 * (inner.w.to_u64() + inner.h.to_u64() + inner.d.to_u64())
 }
 
 /// How well the pylons do, in thousandths.
@@ -130,12 +127,13 @@ pub fn PylonFrame.efficiency(f: PylonFrame) -> u64 {
 }
 
 /// Energy it takes to move a box of this size with pylons that are `efficiency` thousandths of
-/// the best.
+/// the best. Every block of the box costs the same. The fewer pylons there are the more is wasted, slowly at
+/// first: with half of them a quarter of the most that can be.
 pub fn Tuning.move_cost_of(t: Tuning, inner: Bounds, efficiency: u64) -> u64 {
-    let base: f64 = (inner.w.to_f64() + 1.0f64) * (inner.h.to_f64() + 1.0f64) * (inner.d.to_f64() + 1.0f64) * t.spatial.to_f64() / 1000.0f64
-    let up: f64 = 1.0f64 + (t.spatial_power.to_f64() / 1000.0f64 - 1.0f64) * (1.0f64 - efficiency.to_f64() / 1000.0f64)
-    let total: f64 = if up <= 1.0f64 { base } else { std.f64.pow(base, up) }
-    t.used(total.floor().to_u64() * MILLI)
+    let blocks: u64 = inner.w.to_u64() * inner.h.to_u64() * inner.d.to_u64()
+    let lack: u64 = minus(1000u64, efficiency)
+    let times: u64 = 1000u64 + minus(t.spatial_waste, 1000u64) * lack * lack / 1000000u64
+    t.used(blocks * t.spatial / 1000u64 * times)
 }
 
 /// What to tell the player about pylons that do not work.

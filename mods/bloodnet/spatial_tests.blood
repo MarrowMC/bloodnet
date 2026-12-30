@@ -22,7 +22,7 @@ test "three lines of pylons frame the box between them" {
     assert f.fault == FrameFault.None
     assert f.inner == Bounds { dim: 0i32, x: 1i32, y: 1i32, z: 1i32, w: 3i32, h: 3i32, d: 3i32 }
     assert f.pylons == 13u64
-    // 4 x 4 x 4 between the outermost pylons: 48 * 3 / 8.
+    // Two for each of 3 + 3 + 3 blocks.
     assert f.wanted == 18u64
     assert f.efficiency() == 722u64
 }
@@ -58,9 +58,11 @@ test "a pylon on its own is named" {
 test "a bigger piece costs more, and so do too few pylons" {
     let small: Bounds = Bounds { w: 1i32, h: 1i32, d: 1i32, ..Bounds.none() }
     let large: Bounds = Bounds { w: 16i32, h: 16i32, d: 16i32, ..Bounds.none() }
-    assert Tuning.usual().move_cost_of(small, 1000u64) == 10000u64 * MILLI
-    assert Tuning.usual().move_cost_of(large, 1000u64) == 6141250u64 * MILLI
-    assert Tuning.usual().move_cost_of(large, 500u64) > 10u64 * Tuning.usual().move_cost_of(large, 1000u64)
+    assert Tuning.usual().move_cost_of(small, 1000u64) == 1250u64 * MILLI
+    assert Tuning.usual().move_cost_of(large, 1000u64) == 5120000u64 * MILLI
+    // Half of the pylons waste a quarter of 19 times as much, and none all of it.
+    assert Tuning.usual().move_cost_of(large, 500u64) == 29440000u64 * MILLI
+    assert Tuning.usual().move_cost_of(large, 0u64) == 20u64 * Tuning.usual().move_cost_of(large, 1000u64)
     // The largest cell with the fewest pylons still fits the numbers.
     let most_of_all: Bounds = Bounds { w: 128i32, h: 128i32, d: 128i32, ..Bounds.none() }
     assert Tuning.usual().move_cost_of(most_of_all, 0u64) > Tuning.usual().move_cost_of(most_of_all, 1000u64)

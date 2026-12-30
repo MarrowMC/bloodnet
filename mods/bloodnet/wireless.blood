@@ -3,22 +3,17 @@ namespace bloodnet
 /// The most Wireless Boosters a Wireless Access Point holds.
 pub const BOOSTERS_MAX: u64 = 64u64
 
-/// How far a Wireless Access Point with `boosters` boosters reaches, in blocks: usually 16 and
-/// up to 528.
+/// How far a Wireless Access Point with `boosters` boosters reaches, in blocks: usually 16, and 8 more with each
+/// of them.
 pub fn Tuning.reach_of(t: Tuning, boosters: u64) -> f64 {
-    let b: f64 = least(boosters, BOOSTERS_MAX).to_f64()
-    let more: f64 = if boosters == 0u64 { 0.0f64 } else if t.booster_power == 1500u64 { b * std.f64.sqrt(b) } else { std.f64.pow(b, t.booster_power.to_f64() / 1000.0f64) }
-    (t.reach.to_f64() + t.booster_reach.to_f64() * more) / 1000.0f64
+    (t.reach + t.booster_reach * least(boosters, BOOSTERS_MAX)).to_f64() / 1000.0f64
 }
 
-/// Energy `boosters` boosters use each tick on top of the Access Point's own 8 BU. The more there
-/// are, the more each one takes: 1 BU for one, 4,096 BU for 64.
+/// Energy `boosters` boosters use each tick on top of the Access Point's own 8 BU: 1 BU for the first, and for
+/// each one more a quarter of a BU more than for the one before. All 64 use 568 BU.
 pub fn Tuning.booster_draw(t: Tuning, boosters: u64) -> u64 {
-    if boosters == 0u64 {
-        return 0u64
-    }
-    let b: f64 = least(boosters, BOOSTERS_MAX).to_f64()
-    (std.f64.pow(b, 1.0f64 + b / BOOSTERS_MAX.to_f64()) * t.booster_energy.to_f64()).round().to_u64()
+    let b: u64 = least(boosters, BOOSTERS_MAX)
+    b * (b + 7u64) * t.booster_energy / 8u64
 }
 
 /// The item with the Terminal in it, and the name of the key that opens it.

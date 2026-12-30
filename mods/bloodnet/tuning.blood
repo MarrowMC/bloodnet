@@ -23,19 +23,18 @@ pub struct Tuning {
     pub tunnel_tax: u64
     /// Blocks a Wireless Access Point reaches without boosters.
     pub reach: u64
-    /// `n` Wireless Boosters add `booster_reach` times `n` to the power of `booster_power` blocks.
+    /// Blocks each Wireless Booster adds to that.
     pub booster_reach: u64
-    pub booster_power: u64
     /// Times the usual energy that Wireless Boosters use.
     pub booster_energy: u64
     /// Energy the battery of a Wireless Terminal without cards holds, in BU.
     pub battery: u64
     /// Energy an open Wireless Terminal uses in a tick for each block to its Access Point, in BU.
     pub handset: u64
-    /// Energy a spatial move takes for each block of the box, in BU, and the power that is raised to
-    /// when there are no pylons at all.
+    /// Energy a spatial move takes for each block of the box, in BU, and how many times that when there are next
+    /// to no pylons.
     pub spatial: u64
-    pub spatial_power: u64
+    pub spatial_waste: u64
     /// Ticks from one turn of a bus to the next, and the most when it finds nothing to do.
     pub bus: u64
     pub bus_idle: u64
@@ -57,13 +56,12 @@ pub fn Tuning.usual() -> Tuning {
         fuel: 5000u64
         tunnel_tax: 25u64
         reach: 16000u64
-        booster_reach: 1000u64
-        booster_power: 1500u64
+        booster_reach: 8000u64
         booster_energy: 1000u64
         battery: 1600000000u64
         handset: 1000u64
         spatial: 1250000u64
-        spatial_power: 1350u64
+        spatial_waste: 20000u64
         bus: 5000u64
         bus_idle: 20000u64
         bench: 10000u64
@@ -174,13 +172,12 @@ pub fn read_tuning() -> Tuning needs { marrow.Core, marrow.Save } {
         fuel: setting("energy.fuel_tick", u.fuel, 100u64, 1000000u64)
         tunnel_tax: setting("energy.tunnel_tax", u.tunnel_tax, 0u64, 1000u64)
         reach: setting("wireless.range", u.reach, 0u64, 1000000000u64)
-        booster_reach: setting("wireless.booster_range", u.booster_reach, 0u64, 1000000u64)
-        booster_power: setting("wireless.booster_power", u.booster_power, 0u64, 4000u64)
+        booster_reach: setting("wireless.blocks_per_booster", u.booster_reach, 0u64, 1000000u64)
         booster_energy: setting("wireless.booster_energy", u.booster_energy, 0u64, 1000000u64)
         battery: setting("wireless.battery", u.battery, 1000000u64, 1000000000000u64)
         handset: setting("wireless.terminal_energy", u.handset, 0u64, 1000000u64)
         spatial: setting("spatial.energy", u.spatial, 0u64, 1000000000u64)
-        spatial_power: setting("spatial.power", u.spatial_power, 1000u64, 2000u64)
+        spatial_waste: setting("spatial.waste", u.spatial_waste, 1000u64, 1000000u64)
         bus: setting("speed.bus_ticks", u.bus, 1000u64, 1200000u64)
         bus_idle: setting("speed.bus_idle_ticks", u.bus_idle, 1000u64, 1200000u64)
         bench: setting("speed.assembler_ticks", u.bench, 1000u64, 1200000u64)

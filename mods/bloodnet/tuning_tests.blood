@@ -80,9 +80,7 @@ test "speeds and ranges follow the settings" {
     t.reach = 32000u64
     t.booster_reach = 2000u64
     t.booster_energy = 500u64
-    assert t.reach_of(0u64) == 32.0f64 && t.reach_of(4u64) == 48.0f64 && t.booster_draw(1u64) == 500u64
-    t.booster_power = 1000u64
-    assert t.reach_of(4u64) == 40.0f64
+    assert t.reach_of(0u64) == 32.0f64 && t.reach_of(4u64) == 40.0f64 && t.booster_draw(1u64) == 500u64
 }
 
 test "the words for a block name the numbers as they are set" {

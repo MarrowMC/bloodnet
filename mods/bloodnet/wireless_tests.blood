@@ -2,8 +2,8 @@ namespace bloodnet
 
 test "an access point reaches 16 blocks bare and 528 with 64 boosters" {
     assert Tuning.usual().reach_of(0u64) == 16.0f64
-    assert Tuning.usual().reach_of(1u64) == 17.0f64
-    assert Tuning.usual().reach_of(4u64) == 24.0f64
+    assert Tuning.usual().reach_of(1u64) == 24.0f64
+    assert Tuning.usual().reach_of(4u64) == 48.0f64
     assert Tuning.usual().reach_of(64u64) == 528.0f64
     assert Tuning.usual().reach_of(500u64) == 528.0f64
 }
@@ -11,8 +11,9 @@ test "an access point reaches 16 blocks bare and 528 with 64 boosters" {
 test "boosters cost more the more there are" {
     assert Tuning.usual().booster_draw(0u64) == 0u64
     assert Tuning.usual().booster_draw(1u64) == 1000u64
-    assert Tuning.usual().booster_draw(64u64) == 4096000u64
-    assert Tuning.usual().booster_draw(16u64) == 32000u64
+    assert Tuning.usual().booster_draw(2u64) == 2250u64
+    assert Tuning.usual().booster_draw(16u64) == 46000u64
+    assert Tuning.usual().booster_draw(64u64) == 568000u64
 }
 
 priv fn aerial(mut g: Grid, x: i32) -> u64 {
