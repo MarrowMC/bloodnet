@@ -230,12 +230,6 @@ pub fn Graph.faces_tunnel(g: Graph, at: u64, face: u8) -> bool {
     g.reaches_out(at, face) && g.carries_channels(end)
 }
 
-/// Counts one more channel through the ends in `l`.
-pub fn Graph.leap_add(mut g: Graph, l: Leap) {
-    g.nodes[l.near].end.through = g.nodes[l.near].end.through + 1u64
-    g.nodes[l.far].end.through = g.nodes[l.far].end.through + 1u64
-}
-
 /// True when the route from the block at node `at` to the root passes through a channel tunnel.
 pub fn Graph.leaps(g: Graph, at: u64) -> bool {
     let cur: u64 = at

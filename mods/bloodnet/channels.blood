@@ -1,92 +1,269 @@
 namespace bloodnet
 
-// Channels work as they do in AE2. Each device takes one along its whole route to the
+// The rules for channels are those of AE2. Each device takes one along its whole route to the
 // Controller, every block on the way can pass on only so many, and a device that finds its
 // route full does not work. A network without a Controller has eight for all its devices, and
 // when it has more devices than that, none of them work.
+//
+// They are given out from the ends of the network towards the Controller. Every block gathers the
+// calls of what is behind it, lets through as many as it can pass on, those with the shortest routes
+// first, and hands them to the next block. A call that reaches the Controller is answered.
 
-/// Gives the block at `node` a channel if it needs one and its route has one left.
-pub fn Graph.serve(mut g: Graph, mut net: Net, node: u64) {
-    if g.nodes[node].fed {
+/// A device that wants a channel, or several blocks that share one.
+priv struct Call {
+    pub blocks: Vec<u64>
+    /// Those of its blocks where a route comes in from outside, the one with the shortest route first, and
+    /// the one it calls through now.
+    pub doors: Vec<u64>
+    pub door: u64
+    pub answered: bool
+}
+
+/// The calls that go through one end of a channel tunnel, on their way to the block `before` it.
+priv struct Mouth {
+    pub near: u64
+    pub before: u64
+    pub calls: Vec<u64>
+}
+
+/// Gives the devices among `members`, all blocks of `net`, their channels.
+pub fn Graph.give_channels(mut g: Graph, mut net: Net, members: Vec<u64>) {
+    let calls: Vec<Call> = g.calls_of(members)
+    net.wanted = calls.len()
+    if calls.is_empty() {
         return
     }
-    net.wanted = net.wanted + 1u64
-    let nested: bool = g.carries_channels(node)
-    let at: u64 = node
-    while at != NONE && g.nodes[at].kind != Kind.Heart {
-        if at_limit(g.nodes[at].channels, g.tuning.channels_of(g.nodes[at].kind)) {
-            return
+    if net.hearts == 0u64 {
+        let enough: bool = g.tuning.ad_hoc() == 0u64 || net.wanted <= g.tuning.ad_hoc()
+        net.channels = if enough { net.wanted } else { 0u64 }
+        for c in 0u64..calls.len() {
+            calls[c].answered = enough && g.may_call(calls[c].doors[0u64])
         }
-        // The channel of a channel tunnel cannot pass through another one.
-        if g.nodes[at].leap is .Some(leap) {
-            if nested || g.leap_full(leap) {
-                return
-            }
-        }
-        at = g.nodes[at].parent
-    }
-    at = node
-    while at != NONE && g.nodes[at].kind != Kind.Heart {
-        g.nodes[at].channels = g.nodes[at].channels + 1u64
-        if g.nodes[at].leap is .Some(leap) {
-            g.leap_add(leap)
-        }
-        at = g.nodes[at].parent
-    }
-    net.channels = net.channels + 1u64
-    g.feed(node)
-}
-
-/// Gives every device of a network without a Controller its channel, or none of them.
-pub fn Graph.serve_ad_hoc(mut g: Graph, mut net: Net, members: Vec<u64>) {
-    for m in members {
-        if !g.nodes[m].fed {
-            net.wanted = net.wanted + 1u64
-            if !(g.carries_channels(m) && g.leaps(m)) {
-                g.feed(m)
-            }
-        }
-    }
-    if g.tuning.ad_hoc() == 0u64 || net.wanted <= g.tuning.ad_hoc() {
-        net.channels = net.wanted
-    } else {
+        g.feed(calls)
         for m in members {
-            g.nodes[m].fed = g.nodes[m].kind.need() == Need.None
+            g.nodes[m].channels = net.channels
+        }
+        return
+    }
+    g.answer(mut calls, members)
+    // What finds its route full tries the next side it can be reached from.
+    while turn_away(mut calls) {
+        g.answer(mut calls, members)
+    }
+    g.feed(calls)
+    for c in calls {
+        if c.answered {
+            net.channels = net.channels + 1u64
+            g.nodes[c.doors[c.door]].channels = g.nodes[c.doors[c.door]].channels + 1u64
         }
     }
-    for m in members {
-        g.nodes[m].channels = net.channels
-    }
+    g.count_passes(members)
 }
 
-/// Marks the block at `node` as served, and with it the blocks that share its channel.
-priv fn Graph.feed(mut g: Graph, node: u64) {
-    g.nodes[node].fed = true
+/// Sends every call that was not answered to its next door. Returns false when none has one left.
+priv fn turn_away(mut calls: Vec<Call>) -> bool {
+    let any: bool = false
+    for c in 0u64..calls.len() {
+        if !calls[c].answered && calls[c].door + 1u64 < calls[c].doors.len() {
+            calls[c].door = calls[c].door + 1u64
+            any = true
+        }
+    }
+    any
+}
+
+/// The calls of `members`, those with the shortest routes first.
+priv fn Graph.calls_of(g: Graph, members: Vec<u64>) -> Vec<Call> {
+    let wants: Vec<u64> = [m for m in members if g.nodes[m].kind.need() != Need.None]
+    let near: Vec<(u64, u64)> = [(g.route_rank(m), g.nodes[m].place) for m in wants]
+    let order: Vec<u64> = [i for i in 0u64..wants.len()]
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => near[a].cmp(near[b]) }
+    let out: Vec<Call> = Vec.new<Call>()
+    let taken: Map<u64, bool> = Map.new<u64, bool>()
+    for i in order {
+        let first: u64 = wants[i]
+        if taken.contains(first) {
+            continue
+        }
+        let blocks: Vec<u64> = g.sharing(first)
+        let own: Map<u64, bool> = Map.new<u64, bool>()
+        for b in blocks {
+            own.insert(b, true)
+            taken.insert(b, true)
+        }
+        let doors: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
+        for b in blocks {
+            let up: u64 = g.nodes[b].parent
+            if up == NONE || !own.contains(up) {
+                doors.push((g.route_rank(b), g.nodes[b].place, b))
+            }
+        }
+        doors.sort()
+        out.push(Call { blocks: move blocks, doors: [d.2 for d in doors], door: 0u64, answered: false })
+    }
+    out
+}
+
+/// How far the block at `node` is from the Controller: its hops, and any number of them less than a tunnel.
+priv fn Graph.route_rank(g: Graph, node: u64) -> u64 {
+    let rank: u64 = g.nodes[node].depth.to_u64()
+    if g.tunnels {
+        let at: u64 = node
+        while at != NONE {
+            if g.nodes[at].leap is .Some {
+                rank = rank + (1u64 << 32u64)
+            }
+            at = g.nodes[at].parent
+        }
+    }
+    rank
+}
+
+/// The blocks that have one channel together with the one at `node`, which is among them.
+priv fn Graph.sharing(g: Graph, node: u64) -> Vec<u64> {
     let need: Need = g.nodes[node].kind.need()
+    let out: Vec<u64> = [node]
     if need == Need.Line {
         for left in [true, false] {
             let next: u64 = g.line_beside(node, left)
-            while next != NONE && !g.nodes[next].fed {
-                g.nodes[next].fed = true
+            while next != NONE && !out.contains(next) {
+                out.push(next)
                 next = g.line_beside(next, left)
             }
         }
-        return
-    }
-    if !(need is .Cpu | .Pylon) {
-        return
-    }
-    let queue: Vec<u64> = [node]
-    let head: u64 = 0u64
-    while head < queue.len() {
-        let here: Pos = g.nodes[queue[head]].pos
-        head = head + 1u64
-        for face in 0u8..6u8 {
-            let .Some(next) = g.index.lookup(here.step(face)) else { continue }
-            if !g.nodes[next].fed && g.nodes[next].kind.need() == need {
-                g.nodes[next].fed = true
-                queue.push(next)
+    } else if need is .Cpu | .Pylon {
+        let known: Map<u64, bool> = Map.new<u64, bool>()
+        known.insert(node, true)
+        let looked: u64 = 0u64
+        while looked < out.len() {
+            let here: Pos = g.nodes[out[looked]].pos
+            looked = looked + 1u64
+            for face in 0u8..6u8 {
+                let next: u64 = g.index.lookup(here.step(face)) ?? NONE
+                if next != NONE && g.nodes[next].kind.need() == need && !known.contains(next) {
+                    known.insert(next, true)
+                    out.push(next)
+                }
             }
+        }
+    }
+    [n for n in out if g.nodes[n].net == g.nodes[node].net]
+}
+
+/// True unless the block at `node` is the end of a channel tunnel whose own channel would have to go through another
+/// one.
+priv fn Graph.may_call(g: Graph, node: u64) -> bool {
+    !(g.tunnels && g.carries_channels(node) && g.leaps(node))
+}
+
+/// Finds out which of `calls` reach the Controller through the doors they are at.
+priv fn Graph.answer(g: Graph, mut calls: Vec<Call>, members: Vec<u64>) {
+    // The calls that have come as far as each member, by their index in `calls`, lowest first.
+    let at: Vec<Vec<u64>> = [Vec.new<u64>() for _ in members]
+    for c in 0u64..calls.len() {
+        calls[c].answered = false
+        let door: u64 = calls[c].doors[calls[c].door]
+        if g.may_call(door) {
+            at[g.nodes[door].place].push(c)
+        }
+    }
+    let mouths: Vec<Mouth> = Vec.new<Mouth>()
+    // Every block comes before the ones behind it, so this way round each has all its calls when its turn comes.
+    for back in 0u64..members.len() {
+        let place: u64 = members.len() - 1u64 - back
+        let node: u64 = members[place]
+        let mine: Vec<u64> = std.mem.replace<Vec<u64>>(mut at[place], Vec.new<u64>())
+        for m in mouths {
+            if m.before == node {
+                merge(mut mine, m.calls)
+            }
+        }
+        let next: u64 = g.nodes[node].parent
+        if g.nodes[node].kind == Kind.Heart || next == NONE {
+            for c in mine {
+                calls[c].answered = true
+            }
+            continue
+        }
+        let most_of_it: u64 = g.tuning.channels_of(g.nodes[node].kind)
+        if most_of_it != 0u64 {
+            mine.truncate(least(mine.len(), most_of_it))
+        }
+        if mine.is_empty() {
+            continue
+        }
+        if g.nodes[node].leap is .Some(leap) {
+            // All that goes in at one end of a tunnel has its channels between them.
+            let known: u64 = NONE
+            for i in 0u64..mouths.len() {
+                if mouths[i].near == leap.near {
+                    known = i
+                }
+            }
+            if known == NONE {
+                known = mouths.len()
+                mouths.push(Mouth { near: leap.near, before: next, calls: Vec.new<u64>() })
+            }
+            merge(mut mouths[known].calls, mine)
+            if g.tuning.tunnel_channels() != 0u64 {
+                mouths[known].calls.truncate(least(mouths[known].calls.len(), g.tuning.tunnel_channels()))
+            }
+            continue
+        }
+        let ahead: u64 = g.nodes[next].place
+        if at[ahead].is_empty() {
+            at[ahead] = move mine
+        } else {
+            merge(mut at[ahead], mine)
+        }
+    }
+}
+
+/// Puts the numbers of `more` in between those of `into`. Both go from the lowest up.
+priv fn merge(mut into: Vec<u64>, more: Vec<u64>) {
+    if more.is_empty() {
+        return
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(into.len() + more.len())
+    let i: u64 = 0u64
+    for n in more {
+        while i < into.len() && into[i] < n {
+            out.push(into[i])
+            i = i + 1u64
+        }
+        out.push(n)
+    }
+    while i < into.len() {
+        out.push(into[i])
+        i = i + 1u64
+    }
+    into = move out
+}
+
+/// Marks the blocks behind every answered call as served.
+priv fn Graph.feed(mut g: Graph, calls: Vec<Call>) {
+    for c in calls {
+        for b in c.blocks {
+            g.nodes[b].fed = c.answered
+        }
+    }
+}
+
+/// Adds up what passes through each block, from the channels that start in it.
+priv fn Graph.count_passes(mut g: Graph, members: Vec<u64>) {
+    for back in 0u64..members.len() {
+        let node: u64 = members[members.len() - 1u64 - back]
+        let passes: u64 = g.nodes[node].channels
+        let next: u64 = g.nodes[node].parent
+        if passes == 0u64 || next == NONE {
+            continue
+        }
+        if g.nodes[node].leap is .Some(leap) {
+            g.nodes[leap.near].end.through = g.nodes[leap.near].end.through + passes
+            g.nodes[leap.far].end.through = most(g.nodes[leap.far].end.through, passes)
+        }
+        if g.nodes[next].kind != Kind.Heart {
+            g.nodes[next].channels = g.nodes[next].channels + passes
         }
     }
 }

@@ -27,6 +27,9 @@ pub struct Node {
     pub parent: u64
     /// Number of hops to the root.
     pub depth: u32
+    /// Its place in the list of its network's blocks, which has every block after the one its route goes on
+    /// through. Not saved.
+    pub place: u64
     /// True when this block has the channel it needs, or needs none.
     pub fed: bool
     /// Channels that pass through this block, its own included. In an ad-hoc network, the
@@ -212,6 +215,7 @@ pub fn Node.new(pos: Pos, kind: Kind) -> Node {
         net: NONE
         parent: NONE
         depth: 0u32
+        place: 0u64
         fed: false
         channels: 0u64
         passed: 0u64
@@ -384,22 +388,44 @@ priv fn join(mut g: Graph, mut net: Net, index: u64, at: u64, parent: u64, depth
     }
 }
 
-/// Where a block waits its turn while a network is worked out: dense cable first, then other
-/// cable, then machines.
-priv fn lane_of(kind: Kind) -> u64 {
-    if kind.is_dense() { 0u64 } else if kind.is_cable() { 1u64 } else { 2u64 }
+/// What it costs a route to go on into a block of this kind. One machine is worse than any number of cables, and
+/// one normal cable worse than any number of dense ones. So a route takes the way with the fewest machines on
+/// it, of those the one with the least normal cable, and of those the shortest.
+priv fn toll_of(kind: Kind) -> u64 {
+    if kind.is_dense() { 1u64 } else if kind.is_cable() { 1u64 << 20u64 } else { 1u64 << 38u64 }
 }
 
-/// Claims every block joined to `root` for a new network, and gives out its channels.
+/// The same for a channel tunnel, which is worse than all of them: it is used where there is no other way.
+priv const TOLL_TUNNEL: u64 = 1u64 << 52u64
+
+/// A way to a block, found while a network is worked out.
+@derive(Copy)
+priv struct Trail {
+    pub at: u64
+    /// The block it comes from, or `NONE`, and the tunnel between the two.
+    pub from: u64
+    pub leap: Option<Leap>
+}
+
+/// The ways found so far. They come out cheapest first, and of two that cost the same the one that was found first.
+priv struct Trails {
+    pub all: Vec<Trail>
+    /// The cost of each way that was not taken yet, with its index in `all`.
+    pub open: std.BinaryHeap<std.Reverse<(u64, u64)>>
+}
+
+priv fn Trails.add(mut w: Trails, cost: u64, trail: Trail) {
+    w.open.push(std.Reverse.new<(u64, u64)>((cost, w.all.len())))
+    w.all.push(trail)
+}
+
+/// Claims every block joined to `root` for a new network, finds the route of each to the Controller, and gives out
+/// the channels.
 ///
-/// Routes grow from the Controller through dense cable as far as that goes, then through other
-/// cable, then through machines, so that each block remembers its way back: to the nearest cable,
-/// along it to the nearest dense cable, and along that to the Controller. A device takes its
-/// channel when it is reached, so the nearest ones are served first. What lies behind a channel
-/// tunnel comes last, when there is no other way left.
+/// A block belongs to the cheapest way that leads to it, as `toll_of` has it, and all ways start at the blocks of the
+/// Controller. What a block passes on is decided only after that, when all routes are known.
 priv fn flood(mut g: Graph, root: u64) {
     let index: u64 = g.nets.len()
-    let routed: bool = g.nodes[root].kind == Kind.Heart
     let net: Net = Net {
         root
         root_pos: g.nodes[root].pos
@@ -416,88 +442,48 @@ priv fn flood(mut g: Graph, root: u64) {
         endless: false
         powered: true
     }
-    join(mut g, mut net, index, root, NONE, 0u32)
-    let first: Vec<u64> = [root]
-    if routed {
-        // Every joined Controller block is a start of routes, not only the root.
-        let head: u64 = 0u64
-        while head < first.len() {
-            let cur: u64 = first[head]
-            head = head + 1u64
-            for face in 0u8..6u8 {
-                let next: u64 = g.across(cur, face)
-                if next != NONE && g.nodes[next].net == NONE && g.nodes[next].kind == Kind.Heart {
-                    join(mut g, mut net, index, next, cur, 0u32)
-                    first.push(next)
-                }
-            }
+    let members: Vec<u64> = Vec.new<u64>()
+    let trails: Trails = Trails { all: Vec.new<Trail>(), open: std.BinaryHeap.new<std.Reverse<(u64, u64)>>() }
+    trails.add(0u64, Trail { at: root, from: NONE, leap: .None })
+    while trails.open.pop() is .Some(best) {
+        let (cost, i): (u64, u64) = best.value
+        let trail: Trail = trails.all[i]
+        let at: u64 = trail.at
+        if g.nodes[at].net != NONE {
+            // A cheaper way was here before.
+            continue
         }
-    }
-    let members: Vec<u64> = first.clone()
-    let lanes: Vec<Vec<u64>> = [move first, Vec.new<u64>(), Vec.new<u64>()]
-    let heads: Vec<u64> = [0u64, 0u64, 0u64]
-    // Blocks in front of a channel tunnel, with its end.
-    let mouths: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
-    let entered: u64 = 0u64
-    let lane: u64 = 0u64
-    while lane < 3u64 {
-        while heads[lane] < lanes[lane].len() {
-            let cur: u64 = lanes[lane][heads[lane]]
-            heads[lane] = heads[lane] + 1u64
-            let kind: Kind = g.nodes[cur].kind
-            if kind.is_part() || !kind.conducts() {
-                continue
+        let heart: bool = g.nodes[at].kind == Kind.Heart
+        // The blocks of one Controller are all where routes end.
+        let inside: bool = trail.from == NONE || (heart && g.nodes[trail.from].kind == Kind.Heart)
+        join(mut g, mut net, index, at, trail.from, if inside { 0u32 } else { g.nodes[trail.from].depth + 1u32 })
+        g.nodes[at].leap = trail.leap
+        g.nodes[at].place = members.len()
+        members.push(at)
+        if g.nodes[at].kind.is_part() || !g.nodes[at].kind.conducts() {
+            continue
+        }
+        for face in 0u8..6u8 {
+            let part: u64 = g.part_on(at, face)
+            if part != NONE && g.nodes[part].net == NONE {
+                trails.add(cost + toll_of(g.nodes[part].kind), Trail { at: part, from: at, leap: .None })
             }
-            let depth: u32 = g.nodes[cur].depth + 1u32
-            for face in 0u8..6u8 {
-                let part: u64 = g.part_on(cur, face)
-                if part != NONE && g.nodes[part].net == NONE {
-                    join(mut g, mut net, index, part, cur, depth)
-                    members.push(part)
-                    if routed {
-                        g.serve(mut net, part)
+            let next: u64 = g.across(at, face)
+            if next != NONE && g.nodes[next].net == NONE {
+                let toll: u64 = if heart && g.nodes[next].kind == Kind.Heart { 0u64 } else { toll_of(g.nodes[next].kind) }
+                trails.add(cost + toll, Trail { at: next, from: at, leap: .None })
+            }
+            let mouth: u64 = if g.tunnels { g.mouth(at, face) } else { NONE }
+            if mouth != NONE {
+                for (far, leap) in g.beyond(mouth) {
+                    if g.nodes[far].net == NONE {
+                        trails.add(cost + TOLL_TUNNEL, Trail { at: far, from: at, leap: .Some(leap) })
                     }
                 }
-                if g.tunnels {
-                    let mouth: u64 = g.mouth(cur, face)
-                    if mouth != NONE {
-                        mouths.push((cur, mouth))
-                    }
-                }
-                let next: u64 = g.across(cur, face)
-                if next == NONE || g.nodes[next].net != NONE {
-                    continue
-                }
-                join(mut g, mut net, index, next, cur, depth)
-                members.push(next)
-                if routed {
-                    g.serve(mut net, next)
-                }
-                lanes[most(lane, lane_of(g.nodes[next].kind))].push(next)
-            }
-        }
-        lane = lane + 1u64
-        while lane == 3u64 && entered < mouths.len() {
-            let (from, near): (u64, u64) = mouths[entered]
-            entered = entered + 1u64
-            for (next, leap) in g.beyond(near) {
-                if g.nodes[next].net != NONE {
-                    continue
-                }
-                join(mut g, mut net, index, next, from, g.nodes[from].depth + 1u32)
-                g.nodes[next].leap = .Some(leap)
-                members.push(next)
-                if routed {
-                    g.serve(mut net, next)
-                }
-                lanes[lane_of(g.nodes[next].kind)].push(next)
-                lane = 0u64
             }
         }
     }
-    if !routed {
-        g.serve_ad_hoc(mut net, members)
-    }
+    g.give_channels(mut net, members)
     g.charge_channels(mut net, members)
     if net.hearts > 1u64 {
         net.fault = heart_check(g, root, net.hearts)
