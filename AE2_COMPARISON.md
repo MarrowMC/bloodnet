@@ -11,6 +11,10 @@ On 2026-12-30 bloodnet's code was compared with AE2's part by part. No copied co
 AE2's do inside. Those were written again from what a player should see, and the tables below say where bloodnet
 now behaves differently.
 
+The recipes were compared too. Nine that had AE2's layout, or nearly, have one of their own now. Five are still the same,
+because there is little else they could be: the Dense Energy Cell out of eight Energy Cells, the Crafting and the
+Pattern Encoding Terminal, and the two Level Emitters.
+
 Each row is one AE2 feature. The last column says where bloodnet stands on it.
 
 | Status | Meaning |
