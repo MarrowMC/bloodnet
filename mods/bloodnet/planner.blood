@@ -510,23 +510,62 @@ priv fn Planner.again(mut p: Planner, amount: u64) {
 
 /// Looks for the most that can be made of what was asked for. Devices order that way: with
 /// ingredients for 7 out of 8 they get 7.
+///
+/// A plan that does not work out says how much is there of what it lacks. The scarcest of that
+/// tells how many can be made, and is nearly always right. So most orders are settled with two
+/// more plans: one for that many, and one for one more, which has to fail. When the guess is off,
+/// as with patterns that give several at once, the range that is left is cut in the middle.
 pub struct Bargain {
     priv planner: Planner
     /// The plan for all of it, once it is known not to work, and the best one that does.
     priv whole: Vec<Plan>
     priv best: Vec<Plan>
-    /// What `best` makes, and how much more to try next.
-    priv sure: u64
-    priv step: u64
+    /// The least that is known to be too much.
+    priv over: u64
+    /// How often a plan that failed may still be asked for a guess, and whether the last amount
+    /// was one.
+    priv guesses: u64
+    priv guessed: bool
 }
 
 /// Gets ready to make up to what `planner` was asked for.
 pub fn Bargain.new(planner: Planner) -> Bargain {
-    let step: u64 = 1u64
-    while step <= planner.amount / 2u64 {
-        step = step * 2u64
+    Bargain { planner: planner.clone(), whole: Vec.new<Plan>(), best: Vec.new<Plan>(), over: planner.amount, guesses: 3u64, guessed: false }
+}
+
+/// How many could be made going by the scarcest thing this plan lacks.
+priv fn Plan.guess(p: Plan) -> u64 {
+    let many: u64 = p.amount
+    for lack in p.missing {
+        let have: u64 = 0u64
+        for st in p.used {
+            if st.item == lack.item {
+                have = have + st.count
+            }
+        }
+        many = least(many, capped_mul(p.amount, have) / most(have + lack.count, 1u64))
     }
-    Bargain { planner: planner.clone(), whole: Vec.new<Plan>(), best: Vec.new<Plan>(), sure: 0u64, step }
+    many
+}
+
+/// The amount to try after `plan`, or 0 when the most is known. It lies between what surely can
+/// be made and what surely cannot, so every try narrows that down.
+priv fn Bargain.next(mut b: Bargain, plan: Plan) -> u64 {
+    let worked: bool = plan.ready()
+    let sure: u64 = if worked { plan.amount } else if b.best.is_empty() { 0u64 } else { b.best[0u64].amount }
+    if !worked {
+        b.over = plan.amount
+    }
+    if sure + 1u64 >= b.over {
+        return 0u64
+    }
+    let after_guess: bool = b.guessed
+    b.guessed = !worked && b.guesses > 0u64
+    if b.guessed {
+        b.guesses = b.guesses - 1u64
+        return most(least(plan.guess(), b.over - 1u64), sure + 1u64)
+    }
+    if worked && after_guess { sure + 1u64 } else { sure + (b.over - sure) / 2u64 }
 }
 
 /// Works on it for at most `budget` steps. The answer is the plan for the most that can be made, or,
@@ -540,19 +579,15 @@ pub fn Bargain.run(mut b: Bargain, budget: u64, fluids: Map<u64, bool>) -> Optio
         }
         left = minus(left, b.planner.steps - before + 1u64)
         let plan: Plan = b.planner.plan(fluids)
-        if b.whole.is_empty() {
-            if plan.ready() || plan.gave_up {
-                return .Some(move plan)
-            }
+        let first: bool = b.whole.is_empty()
+        if first && (plan.ready() || plan.gave_up) {
+            return .Some(move plan)
+        }
+        let next: u64 = b.next(plan)
+        if first {
             b.whole.push(move plan)
         } else if plan.ready() {
-            b.sure = plan.amount
             b.best = [move plan]
-        }
-        let next: u64 = 0u64
-        while next == 0u64 && b.step > 0u64 {
-            next = if b.sure + b.step < b.whole[0u64].amount { b.sure + b.step } else { 0u64 }
-            b.step = b.step / 2u64
         }
         if next == 0u64 {
             return .Some(if b.best.is_empty() { b.whole[0u64].clone() } else { b.best[0u64].clone() })

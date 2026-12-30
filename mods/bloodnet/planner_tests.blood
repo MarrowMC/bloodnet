@@ -335,6 +335,33 @@ test "a device gets the most that can be made of what it orders" {
             let .Some(plan) = got else { assert false; return }
             // Nothing at all to be made: then it says what is missing for all of it.
             assert plan.ready() == (can > 0u64) && plan.amount == (if can == 0u64 { amount } else { least(amount, can) })
+            // With a pattern that gives one at a time the first guess is right.
+            assert b.guesses >= 2u64
+        }
+    }
+}
+
+test "a device gets the most there is, too, when patterns give several at once and two things are short" {
+    let patterns: Vec<Pattern> = [pl_planks(), pl_sticks(), pl_pat(12u64, [pl_st(PL_STICK, 3u64), pl_st(PL_DUST, 2u64)], [pl_st(PL_TABLE, 3u64)], [])]
+    let offers: Vec<Offer> = Vec.new<Offer>()
+    for p in patterns {
+        offers.push(Offer { pattern: p.clone(), priority: 0i32 })
+    }
+    for logs in 0u64..6u64 {
+        for dust in [0u64, 1u64, 5u64, 12u64, 30u64] {
+            let stock: Vec<Stack> = [pl_st(PL_LOG, logs), pl_st(PL_DUST, dust), pl_st(PL_STICK, 1u64)]
+            // The answer the slow way: every amount from the top.
+            let can: u64 = 40u64
+            while can > 0u64 && !pl_plan_of(PL_TABLE, can, stock, patterns).ready() {
+                can = can - 1u64
+            }
+            let b: Bargain = Bargain.new(Planner.new(PL_TABLE, 40u64, stock, offers))
+            let got: Option<Plan> = .None
+            while got is .None {
+                got = b.run(1000u64, Map.new<u64, bool>())
+            }
+            let .Some(plan) = got else { assert false; return }
+            assert plan.ready() == (can > 0u64) && plan.amount == (if can == 0u64 { 40u64 } else { can })
         }
     }
 }
