@@ -1,11 +1,11 @@
 # Rebuild Marrow itself from the Marrow checkout (after a pull, or after editing Marrow).
 # The checkout is MARROW_REPO, or a `marrow` folder next to this repository.
 #
-#     .\scripts\build-marrow.ps1              CLI + native runtime + SDK
+#     .\scripts\build-marrow.ps1              CLI + native runtime
 #     .\scripts\build-marrow.ps1 -HostJars    also rebuild the Java host jars (runs their test suites)
 #
-# Outputs: %USERPROFILE%\.local\bin\marrow.exe, <marrow>\packages\runtime\build\marrow.dll,
-# the SDK in %USERPROFILE%\.local\share\marrow\sdk, and (with -HostJars) <marrow>\host\build\*.jar.
+# Everything it writes stays in that checkout: marrow.exe, packages\runtime\build\marrow.dll and,
+# with -HostJars, host\build\*.jar. A marrow.exe installed elsewhere is left as it is.
 param([switch]$HostJars)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'env.ps1')
@@ -26,10 +26,8 @@ function Invoke-Step {
 Push-Location -LiteralPath $repo
 try {
     Invoke-Step 'marrow CLI' { & blood --no-color --db (Join-Path $db 'cli') build cli.main --opt=2 -o $cli }
-    Copy-Item -LiteralPath $cli -Destination (Join-Path $env:USERPROFILE '.local\bin\marrow.exe') -Force
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dll) | Out-Null
     Invoke-Step 'marrow.dll' { & blood --no-color --db (Join-Path $db 'runtime') build runtime --cdylib --opt=2 -o $dll }
-    Invoke-Step 'SDK' { & $cli sdk install --from $repo --dest $env:MARROW_SDK }
     if ($HostJars) {
         # The host is compiled against Minecraft itself, which play.ps1 keeps here.
         $mc = '26.4.1'
