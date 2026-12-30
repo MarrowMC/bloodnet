@@ -3,12 +3,14 @@ namespace bloodnet
 // How Storage Buses look into what they face, and how they put things in and take them out. A
 // container is counted again when Marrow says that it changed, and once in a while in any case.
 
-/// Ticks between two looks at a container that Marrow follows, and the most between two looks at
-/// one of another mod, which has to be asked what is in it.
-priv const LOOK_EVERY: u64 = 5u64
-priv const LOOK_MOST: u64 = 20u64
-/// Ticks after which a container is counted again even if nothing seems to have changed.
-priv const COUNT_EVERY: u64 = 60u64
+/// Ticks between two looks at a container that Marrow follows: a fifth of a second, which seems immediate in
+/// a list, for no more than comparing a number. One of another mod has to be asked what is in it. As long as
+/// that stays the same it is asked half as often every time, down to once in the second number of ticks.
+priv const LOOK_EVERY: u64 = 4u64
+priv const LOOK_MOST: u64 = 16u64
+/// Ticks after which a container is counted again even if nothing seems to have changed. That is only to be
+/// safe, so it is seldom: a big chest is a lot to count for nothing.
+priv const COUNT_EVERY: u64 = 100u64
 /// Ticks between two tries to put away what found no place.
 priv const RETRY_EVERY: u64 = 20u64
 

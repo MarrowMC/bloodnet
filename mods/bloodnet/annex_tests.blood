@@ -115,13 +115,52 @@ test "a chest with a Storage Bus is in the network's list and follows what other
     x_run(s, mut g, 20u64)
     assert x_stock(g, coal) == 45u64
     x_fill(s, chest, 53u16, coal, 0i64)
-    x_run(s, mut g, 6u64)
+    x_run(s, mut g, 4u64)
     assert x_stock(g, coal) == 40u64
     // A cable more or less does not make the network forget it.
     assert g.place(x_pos(4i32, 0i32), Kind.Capillary)
     assert x_stock(g, coal) == 40u64
     assert g.remove(x_pos(0i32, 0i32).on(FACE_UP)) == .Some(Kind.StorageBus)
     assert x_stock(g, coal) == 0u64 && x_in(s, chest, coal) == 40u64
+}
+
+/// The ticks from one look of the first Storage Bus to the next, `count` of them.
+priv fn x_looks(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    while out.len() < count {
+        x_run(s, mut g, g.annexes[0u64].wake - g.tick)
+        out.push(g.annexes[0u64].wake - g.tick)
+    }
+    out
+}
+
+test "a Storage Bus looks at a chest every 4 ticks, at a container of another mod after 4 to 16, and counts all after 100" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let chest: Pos = x_pos(0i32, 1i32)
+    let coal: u64 = x_item("coal")
+    let g: Grid = x_world(1i32)
+    x_chest(s, chest, 54u32)
+    x_run(s, mut g, 1u64)
+    assert x_looks(s, mut g, 6u64) == [4u64; 6]
+    // Nothing changed, so it is counted only when that was long ago.
+    let since: u64 = g.annexes[0u64].counted
+    while g.annexes[0u64].counted == since {
+        x_run(s, mut g, 1u64)
+    }
+    assert g.annexes[0u64].counted - since >= 100u64 && g.annexes[0u64].counted - since < 104u64
+    // One of another mod, with one place for coal.
+    let h: Grid = x_world(1i32)
+    let far: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move far)
+    let there: marrow.PortEndpointKey = marrow.port_endpoint_key(chest.dim, chest.x, chest.y, chest.z, FACE_DOWN, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(far, there, 1u16, marrow.PORT_ACCESS_BOTH, coal, 0u32, 5i64, 64i64, 0u32)
+    x_run(far, mut h, 1u64)
+    assert x_stock(h, coal) == 5u64
+    assert x_looks(far, mut h, 5u64) == [8u64, 16u64, 16u64, 16u64, 16u64]
+    // Once something changes there it looks often again.
+    assert marrow.sim_port_register_full(far, there, 1u16, marrow.PORT_ACCESS_BOTH, coal, 0u32, 9i64, 64i64, 0u32)
+    assert x_looks(far, mut h, 4u64) == [4u64, 8u64, 16u64, 16u64] && x_stock(h, coal) == 9u64
 }
 
 test "the network fills a chest and empties it to the last item" {
@@ -137,7 +176,7 @@ test "the network fills a chest and empties it to the last item" {
     // Three stacks fit and no more.
     assert x_store(s, mut g, coal, 100u64) == 92u64
     assert x_in(s, chest, coal) == 192u64 && x_stock(g, coal) == 192u64
-    x_run(s, mut g, 70u64)
+    x_run(s, mut g, 110u64)
     assert x_stock(g, coal) == 192u64
     assert x_take(s, mut g, coal, 150u64) == 150u64
     assert x_in(s, chest, coal) == 42u64 && x_stock(g, coal) == 42u64
@@ -318,7 +357,7 @@ test "a small network whose only storage is a Pattern Provider hands what it get
     g.run_returns()
     assert x_store(s, mut g, coal, 36u64) == 36u64
     g.run_returns()
-    x_run(s, mut g, 6u64)
+    x_run(s, mut g, 4u64)
     assert g.states[g.state_at(x_pos(0i32, 2i32)) ?? NONE].ledger.count(coal) == 100u64 && x_stock(g, coal) == 0u64
 }
 
