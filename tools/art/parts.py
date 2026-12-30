@@ -85,16 +85,6 @@ def storage_bus():
     return m
 
 
-def flat_interface():
-    """The flat Interface: a plate with the pad of the block, and a step behind it whose blue edge
-    shows from all round when the pad itself is against a machine."""
-    m = _part("flat_interface")
-    _step(m, 6, 0, 1, front=P.pad(2), back=M2)
-    _step(m, 5, 1, 2, lambda f: f.img.fill(0, 0, f.w, f.h, P.BLUE[2]), back=M2, skip="n")
-    _step(m, 3.5, 2, 3, M3, back=P.stud(3), skip="n")
-    return m
-
-
 def toggle(name, core, rim):
     """A Toggle Bus: two flanges held apart, and between them the piece that makes or breaks the
     connection. `rim` tells the two kinds apart, `core` whether it is connected."""
@@ -156,7 +146,7 @@ PARTS = [
     ("level_emitter", "Level Emitter", lambda: emitter("level_emitter", False)),
     ("energy_level_emitter", "Energy Level Emitter", lambda: emitter("energy_level_emitter", False, True)),
     ("storage_bus", "Storage Bus", storage_bus),
-    ("flat_interface", "Flat Interface", flat_interface),
+    ("flat_interface", "Flat Interface", lambda: providers.flat_interface(_part("flat_interface"))),
     ("storage_monitor", "Storage Monitor", lambda: _screen("storage_monitor", P.watching(False), 10, 10)),
     ("conversion_monitor", "Conversion Monitor", lambda: _screen("conversion_monitor", P.watching(True), 10, 10)),
 ]

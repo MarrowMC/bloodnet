@@ -381,28 +381,6 @@ def seam():
     return p
 
 
-# The Interface: the same cool light as the Controller, from its darkest frame to its brightest.
-BLUE = [(36, 54, 88), (58, 92, 140), (86, 132, 186), (126, 176, 222)]
-
-
-def pad(edge):
-    """The face of an Interface: a blue pad of square frames, one inside the other, in a dark band.
-    `edge` are the half pixels round the pad. The frames are plain and sharp, the light on them fades a
-    little from top to bottom, and a very soft pulse runs from the middle outwards."""
-    def p(f):
-        far = f.w - 1
-        for i, j in f.each():
-            d = min(i, j, far - i, far - j)
-            k = (d - edge) // 2
-            if k < 0:
-                c = INK if d == edge - 1 else K[4] if d == 0 and edge < 4 else K[2] if d < edge - 2 else K[1]
-            else:
-                c = BLUE[(2, 3, 1, 0, 2, 2)[min(k, 5)]]
-                c = lit(c, 1.06 - 0.14 * j / far + 0.04 * math.cos(math.tau * (f.phase + k / 6)))
-            f.put(i, j, rgba(c))
-    return p
-
-
 def ember(lights, on):
     """The head of a Level Emitter in `lights`, which are dead, low and high: dead glass while it is
     off, and one steady light, highest at its tip, while it is on."""

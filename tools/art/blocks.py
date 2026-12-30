@@ -294,19 +294,6 @@ def core_cell():
     return m
 
 
-def interface():
-    """The Interface: a cube in a thin frame, with the same pad set into each side. The frame is
-    as deep as the flange of a hookup, so a cable meets the block flush."""
-    m = _model("interface")
-    m.box((1, 1, 1), (15, 15, 15), P.pad(4))
-    for u in (0, 15):
-        for v in (0, 15):
-            m.box((0, u, v), (16, u + 1, v + 1), M3)
-            m.box((u, 1, v), (u + 1, 15, v + 1), M3, skip="ud")
-            m.box((u, v, 1), (u + 1, v + 1, 15), M3, skip="ns")
-    return m
-
-
 def creative(name, mark):
     """A block that only creative mode has: a plain purple cube with a mark on every side."""
     return _model(name, frames=1).box((0, 0, 0), (16, 16, 16), P.creative(mark))
@@ -538,7 +525,7 @@ LOOKS = [
     Look("pattern_provider", "Pattern Provider",
          {"": providers.provider, "_frame": providers.provider_frame, "_open": lambda: providers.provider_side(True),
           "_shut": lambda: providers.provider_side(False)}, SOLID, 3, state=AIMED, shared="hookup"),
-    Look("interface", "Interface", {"": interface}, SOLID, 3, state=LINKS, shared="hookup"),
+    Look("interface", "Interface", {"": providers.interface}, SOLID, 3, state=LINKS, shared="hookup"),
     Look("workcell", "Assembler", {"": providers.assembler, "_port": providers.assembler_port}, SOLID, 4, state=LINKS,
          part="_port"),
     Look("shunt", "Network Bridge", {"": shunt}, SOLID, 7, (1, 0, 1, 15, 16, 15), LINKS,

@@ -1,5 +1,6 @@
-"""The Pattern Provider and the Assembler: two machines in the frame of the Interface.
+"""The Interface, the Pattern Provider and the Assembler: three machines in one frame.
 
+An Interface has two deep red plates on every side, with a wide slot between them and a light in it.
 A Provider has a hatch on every side: four mint plates round a small light. Where it does not send
 to, the hatch is shut and its plates are steel. An Assembler is a dark room with a window on every
 side; the mod shows what it makes in the middle, and lights the line round the windows while it works.
@@ -13,13 +14,17 @@ from .model import Model
 
 SIDES = ("north", "south", "west", "east", "up", "down")
 FRAMES, TICKS = 8, 3
-# The mint end of the Controller's colours; the Interface has the blue one.
+# Dark, shadow, plate, edge and light of the Interface.
+CRIMSON = [(52, 12, 20), (112, 24, 38), (178, 44, 58), (236, 122, 120), (255, 196, 186)]
+# The mint end of the Controller's colours.
 MINT = [(18, 62, 56), (34, 116, 102), (76, 182, 152), (158, 236, 206)]
 STEEL = [P.K[1], P.K[2], P.K[3], P.K[4]]
 # The line round a window, and what is left of it while nothing is made.
 LINE, LINE_OFF = (140, 232, 200), (44, 76, 72)
 # Where the band round an opening ends, and how far in the walls of the Assembler's room are.
 EDGE, ROOM = 3, 2
+# Half the width and half the height of the slot of an Interface.
+SLOT = (3, 1.5)
 
 
 def _solid(c):
@@ -61,7 +66,7 @@ def _put(m, side, a, b, front=None, rim=None, back=None, **more):
 
 
 def _frame(m):
-    """The twelve bars of the Interface's cube."""
+    """The twelve bars of the cube."""
     for u in (0, 15):
         for v in (0, 15):
             m.box((0, u, v), (16, u + 1, v + 1), P.metal(3))
@@ -83,6 +88,68 @@ def _band(m, side, deep, inner, line=None):
     _put(m, side, (1, far, 1), (15, 15, deep), paint, {"v0": inner})
     _put(m, side, (1, EDGE, 1), (EDGE, far, deep), paint, {"u1": inner})
     _put(m, side, (far, EDGE, 1), (15, far, deep), paint, {"u0": inner})
+
+
+# ---------------------------------------------------------------- the Interface
+def _leaf(low):
+    """The lower or the upper plate of an Interface, seen from outside: one plain colour with a thin
+    bright edge all round, which follows the slot."""
+    def p(f):
+        for i, j in f.each():
+            u, v = _spot(f, i, j)
+            u, v = abs(u - 8), (8 - v if low else v - 8)
+            wide = u > SLOT[0]
+            edge = u > 4.5 or v > 4.5 or (v < 1 if wide else v < SLOT[1] + 0.5) or (u < SLOT[0] + 0.5 and v < SLOT[1] + 0.5)
+            f.put(i, j, P.rgba(CRIMSON[3 if edge else 2]))
+    return p
+
+
+def _glow(f):
+    """The light in the slot, all of it as bright as the rest, with a very soft pulse."""
+    c = P.lit(CRIMSON[4], 0.97 + 0.03 * math.cos(math.tau * f.phase))
+    for i, j in f.each():
+        f.put(i, j, P.rgba(c))
+
+
+def _slot(m, side, near, far, light):
+    """Two plates that stand `near` pixels in, over a floor at `far`, and between them the slot with its
+    light, `light` pixels in."""
+    (wide, high), rim = SLOT, _solid(CRIMSON[0])
+    _put(m, side, (EDGE, EDGE, far), (16 - EDGE, 16 - EDGE, far + 0.25), _solid(P.INK))
+    for low in (True, False):
+        for u0, u1, v0, v1 in ((-5, 5, high, 5), (-5, -wide, 0.5, high), (wide, 5, 0.5, high)):
+            v = (8 - v1, 8 - v0) if low else (8 + v0, 8 + v1)
+            _put(m, side, (8 + u0, v[0], near), (8 + u1, v[1], far), _leaf(low), rim)
+    _put(m, side, (5.75, 7.5, light), (10.25, 8.5, far), _glow, rim, shade=False)
+
+
+def interface():
+    """The Interface, the same on every side."""
+    m = _frame(Model("interface", FRAMES, TICKS, 2))
+    for side in SIDES:
+        _band(m, side, 2.5, _solid(P.K[0]))
+        _slot(m, side, 0.5, 2.5, 1.75)
+    return m
+
+
+def _flat(m, colour, face):
+    """A flat machine: a thin frame, the `face` that this draws into it, and a step behind it whose edge in
+    `colour` shows from all round when the face is against a machine."""
+    for a, b in (((2, 2), (14, 3)), ((2, 13), (14, 14)), ((2, 3), (3, 13)), ((13, 3), (14, 13))):
+        m.box((*a, 0), (*b, 1), P.metal(3))
+    face()
+    m.box((3, 3, 1), (13, 13, 2), {"south": P.metal(2), "*": _solid(colour)}, skip="n")
+    m.box((4.5, 4.5, 2), (11.5, 11.5, 3), {"south": P.stud(3), "*": P.metal(3)}, skip="n")
+    return m
+
+
+def flat_interface(m):
+    """The flat Interface: the plates of the block in a thin frame. The slot has a dark back, just in front
+    of a small steel box that every cable with parts has in this place."""
+    def face():
+        _slot(m, "north", 0.125, 0.75, 0.0625)
+        _put(m, "north", (8 - SLOT[0], 8 - SLOT[1], 0.1875), (8 + SLOT[0], 8 + SLOT[1], 0.75), _solid(P.INK))
+    return _flat(m, CRIMSON[2], face)
 
 
 # ---------------------------------------------------------------- the Provider
@@ -145,15 +212,9 @@ def provider_side(is_open):
 
 
 def flat_provider(m):
-    """The flat Provider: the open hatch in a thin frame, and a step behind it whose mint edge shows
-    from all round when the hatch itself is against a machine. The light covers a small box that every
-    cable with parts has in this place."""
-    for a, b in (((2, 2), (14, 3)), ((2, 13), (14, 14)), ((2, 3), (3, 13)), ((13, 3), (14, 13))):
-        m.box((*a, 0), (*b, 1), P.metal(3))
-    _hatch(m, "north", True, 0.25, 0.75, 0.125)
-    m.box((3, 3, 1), (13, 13, 2), {"south": P.metal(2), "*": _solid(MINT[2])}, skip="n")
-    m.box((4.5, 4.5, 2), (11.5, 11.5, 3), {"south": P.stud(3), "*": P.metal(3)}, skip="n")
-    return m
+    """The flat Provider: the open hatch in a thin frame. Its light covers a small box that every cable
+    with parts has in this place."""
+    return _flat(m, MINT[2], lambda: _hatch(m, "north", True, 0.25, 0.75, 0.125))
 
 
 # ---------------------------------------------------------------- the Assembler
