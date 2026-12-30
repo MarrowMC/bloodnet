@@ -1,8 +1,8 @@
 namespace bloodnet
 
-// An Assembler that works alone, as in AE2. With a pattern in its own slot it takes nothing from
-// Pattern Providers. Hoppers, buses and players fill its nine squares, each with the one item that
-// the pattern has there, and what it makes goes into anything beside it that takes it.
+// An Assembler that works alone. With a pattern in its own slot it takes nothing from Pattern
+// Providers. Hoppers, buses and players fill its nine squares, each with the one item that the
+// pattern has there, and what it makes goes into anything beside it that takes it.
 
 /// `UiAction.kind`: put what is in inventory slot `slot` into the open Assembler: a pattern into its
 /// slot, anything else into the squares that need it.
@@ -15,6 +15,9 @@ pub const BENCH_CARD: u64 = GRID_SLOTS + 1u64
 
 /// Set in the saved `work` of an Assembler with things of its own, which then follow.
 priv const OWN_THINGS: u64 = 1u64 << 63u64
+/// Set in the saved `work` since it counts ticks. Older saves counted something else, so there a craft
+/// begins again, with the ingredients it has.
+priv const IN_TICKS: u64 = 1u64 << 62u64
 /// Ticks it waits after nothing beside it had room.
 priv const BENCH_REST: u64 = 10u64
 
@@ -56,9 +59,9 @@ pub fn Assembler.put_own(a: Assembler, mut out: Vec<u8>) {
     put_stacks(mut out, a.out)
 }
 
-/// The work done, as it is saved: it also says whether things of its own follow.
+/// The work done, as it is saved: it also says what it counts, and whether things of its own follow.
 pub fn Assembler.work_code(a: Assembler) -> u64 {
-    a.work | (if a.owns() { OWN_THINGS } else { 0u64 })
+    a.work | IN_TICKS | (if a.owns() { OWN_THINGS } else { 0u64 })
 }
 
 priv fn Assembler.owns(a: Assembler) -> bool {
@@ -68,7 +71,7 @@ priv fn Assembler.owns(a: Assembler) -> bool {
 /// Takes in the saved `work`, and reads what follows it if there is more.
 pub fn Assembler.get_own(mut a: Assembler, code: u64, mut r: std.bytes.Reader, batch: Vec<Stack>) -> Option<bool> {
     a.batch = batch.clone()
-    a.work = code & (OWN_THINGS - 1u64)
+    a.work = if (code & IN_TICKS) != 0u64 { code & (IN_TICKS - 1u64) } else { 0u64 }
     if (code & OWN_THINGS) == 0u64 {
         return .Some(true)
     }

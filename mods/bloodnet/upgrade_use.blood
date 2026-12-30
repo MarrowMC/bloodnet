@@ -156,7 +156,7 @@ pub fn Node.card_effect(n: Node, t: Tuning, c: Upgrade) -> str {
         .Speed => match n.kind {
             .IoPort => "Moves up to ${group(n.port_rate(t))} items a tick",
             .Burner => "Makes up to ${bu(n.burn_most(t))} BU a tick",
-            .Workcell => "One craft takes ${n.bench_ticks(t)} ticks and ${bu(n.bench_draw(t) * n.bench_ticks(t))} BU",
+            .Workcell => "One craft takes ${if n.bench_ticks(t) == 1u64 { "1 tick" } else { "${n.bench_ticks(t)} ticks" }} and ${bu_rate(n.bench_energy(t))} BU",
             _ => "Moves up to ${n.bus_rate(t)} a second",
         },
         .Energy => "Fuel gives ${n.burn_worth(100u64)}% of its energy",

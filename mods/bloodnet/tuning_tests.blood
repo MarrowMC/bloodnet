@@ -75,7 +75,7 @@ test "speeds and ranges follow the settings" {
     t.port = 1024000u64
     t.bus = 2000u64
     let n: Node = Node.new(Pos.at(0i32, 0i32, 64i32, 0i32), Kind.Workcell)
-    assert n.bench_ticks(t) == 40u64 && n.bench_ticks(t) * n.bench_draw(t) == 100u64 * MILLI
+    assert n.bench_ticks(t) == 40u64 && n.bench_energy(t) == 100u64 * MILLI
     assert n.port_rate(t) == 1024u64 && n.bus_rate(t) == 10u64 && t.bus_rest() == 20u64
     t.reach = 32000u64
     t.booster_reach = 2000u64

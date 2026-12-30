@@ -8,8 +8,11 @@ namespace bloodnet
 pub const CARD_SLOTS: u64 = 9u64
 /// The highest priority a Provider can have, and the lowest with a minus.
 pub const PROVIDER_RANK_LIMIT: i32 = 9999i32
-/// The work that one craft in an Assembler takes.
-pub const BENCH_WORK: u64 = 100u64
+/// Ticks one craft takes in an Assembler with no Acceleration Card, with one, and so on up to five.
+priv const BENCH_TICKS: [u64; 6] = [10u64, 8u64, 6u64, 5u64, 4u64, 2u64]
+/// Energy for one craft, in thousandths of a BU, times the ticks of `BENCH_TICKS` it takes: 100 BU without
+/// cards and 500 with five.
+priv const BENCH_ENERGY: u64 = 1000u64 * MILLI
 
 /// When a Provider hands out nothing.
 @derive(Copy, Eq)
@@ -110,7 +113,7 @@ pub struct Assembler {
     pub batch: Vec<Stack>
     /// The Provider that gets the result.
     pub giver: Pos
-    /// Work done so far, of `BENCH_WORK`.
+    /// Ticks of work done so far, of `Node.bench_ticks`.
     pub work: u64
     /// The pattern in its own slot, or 0. With one it works alone.
     pub card: u64
@@ -452,35 +455,36 @@ pub fn Grid.hand_out(mut g: Grid, s: u64, at: u64, batch: Vec<Stack>, mut docks:
     false
 }
 
-/// The work an Assembler does in a tick, with the Acceleration Cards in it.
-pub fn Node.bench_speed(n: Node) -> u64 {
-    [10u64, 13u64, 17u64, 20u64, 25u64, 50u64][least(n.upgrades.count(Upgrade.Speed), 5u64)]
+/// The entry of `BENCH_TICKS` for the Acceleration Cards in an Assembler.
+priv fn Node.bench_pace(n: Node) -> u64 {
+    BENCH_TICKS[least(n.upgrades.count(Upgrade.Speed), BENCH_TICKS.len() - 1u64)]
 }
 
-/// Energy that takes in a tick. Twice the speed takes four times as much.
-pub fn Node.bench_draw(n: Node, t: Tuning) -> u64 {
-    t.used(n.bench_speed() * n.bench_speed() * MILLI * MILLI / t.bench)
-}
-
-/// Ticks it needs for one craft.
+/// Ticks an Assembler needs for one craft. The settings say how many that is without cards, and with cards
+/// it is as much less as in `BENCH_TICKS`, in whole ticks.
 pub fn Node.bench_ticks(n: Node, t: Tuning) -> u64 {
-    (t.bench_work() + n.bench_speed() - 1u64) / n.bench_speed()
+    let usual: u64 = BENCH_TICKS[0u64] * MILLI
+    most((n.bench_pace() * t.bench + usual - 1u64) / usual, 1u64)
 }
 
-/// One tick of work of the Assembler at `b`, if its network has the energy. Returns true when that
-/// finishes a craft.
+/// Energy one craft takes. It goes by the cards alone, whatever the settings say about the ticks.
+pub fn Node.bench_energy(n: Node, t: Tuning) -> u64 {
+    t.used(BENCH_ENERGY / n.bench_pace())
+}
+
+/// One tick of work of the Assembler at `b`, if its network has the energy for it. Without that nothing
+/// happens. Returns true when it finishes a craft.
 pub fn Grid.bench_step(mut g: Grid, b: u64) -> bool {
     let .Some(state) = g.state_at(g.crafts.benches[b].pos) else { return false }
     let .Some(node) = g.graph.find(g.crafts.benches[b].pos) else { return false }
-    if g.crafts.benches[b].work < g.graph.tuning.bench_work() {
-        let draw: u64 = g.graph.nodes[node].bench_draw(g.graph.tuning)
-        if g.energy_of(state) < draw && !g.endless(state) {
-            return false
-        }
-        let _: u64 = g.drain(state, draw)
-        g.crafts.benches[b].work = g.crafts.benches[b].work + g.graph.nodes[node].bench_speed()
+    let ticks: u64 = g.graph.nodes[node].bench_ticks(g.graph.tuning)
+    // With cards put in halfway it may have worked longer than it needs now. The last tick is still to do.
+    let work: u64 = least(g.crafts.benches[b].work, ticks - 1u64)
+    if !g.pay(state, step_cost(g.graph.nodes[node].bench_energy(g.graph.tuning), work, ticks)) {
+        return false
     }
-    g.crafts.benches[b].work >= g.graph.tuning.bench_work()
+    g.crafts.benches[b].work = work + 1u64
+    work + 1u64 == ticks
 }
 
 /// One tick of work in every Assembler. A finished craft goes back to the Provider it came from.

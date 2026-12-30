@@ -134,13 +134,13 @@ test "one craft in an Assembler takes ten ticks" {
     assert ct_count(g, CT_PLANK) == 4u64
 }
 
-test "Acceleration Cards make an Assembler faster, for more energy" {
-    for (cards, ticks, energy) in [(1u64, 8u64, 135200u64), (2u64, 6u64, 173400u64), (3u64, 5u64, 200000u64), (4u64, 4u64, 250000u64), (5u64, 2u64, 500000u64)] {
+test "with Acceleration Cards one craft takes 8, 6, 5, 4 or 2 ticks, and 1,000 BU divided by those" {
+    for (cards, ticks, energy) in [(0u64, 10u64, 100000u64), (1u64, 8u64, 125000u64), (2u64, 6u64, 166666u64), (3u64, 5u64, 200000u64), (4u64, 4u64, 250000u64), (5u64, 2u64, 500000u64)] {
         let g: Grid = ct_grid()
         let f: CtFurnace = CtFurnace { inside: Bag.new() }
         let node: u64 = g.graph.find(cw(1i32, 2i32, 0i32)) ?? NONE
         g.graph.nodes[node].set_cards(Upgrade.Speed, cards)
-        assert g.graph.nodes[node].bench_ticks(g.graph.tuning) == ticks && g.graph.nodes[node].bench_draw(g.graph.tuning) * ticks == energy
+        assert g.graph.nodes[node].bench_ticks(g.graph.tuning) == ticks && g.graph.nodes[node].bench_energy(g.graph.tuning) == energy
         assert g.store(ct_state(g), CT_LOG, 1u64).stored == 1u64
         assert g.start_job(0u64, ct_plan(g, CT_PLANK, 4u64)) is .None
         ct_run(mut g, mut f, ticks)

@@ -29,12 +29,12 @@ pub fn Grid.run_fabs(mut g: Grid) -> bool {
 
 /// What is left to pay of `energy` in the step after `work` of `ticks`. Over all steps that is `energy`, to
 /// the last thousandth.
-priv fn step_cost(energy: u64, work: u64, ticks: u64) -> u64 {
+pub fn step_cost(energy: u64, work: u64, ticks: u64) -> u64 {
     energy * (work + 1u64) / ticks - energy * work / ticks
 }
 
 /// Pays `energy` out of network `state`, or nothing when that is more than there is.
-priv fn Grid.pay(mut g: Grid, state: u64, energy: u64) -> bool {
+pub fn Grid.pay(mut g: Grid, state: u64, energy: u64) -> bool {
     if g.energy_of(state) < energy && !g.endless(state) {
         return false
     }

@@ -91,7 +91,7 @@ pub fn draw_assembler(mut live: Live) needs { marrow.Ui } {
     draw_squares(mut live, b, x + CELL, oy + 20.0f32)
     draw_bench_slots(mut live, b, x + 7.0f32 * CELL, oy + 20.0f32)
     let online: bool = live.grid.graph.online(node)
-    ui_bar(marrow.rect(x + 81.0f32, oy + 63.0f32, 36.0f32, 3.0f32), live.grid.crafts.benches[b].work, live.grid.graph.tuning.bench_work(), UI_ACCENT)
+    ui_bar(marrow.rect(x + 81.0f32, oy + 63.0f32, 36.0f32, 3.0f32), live.grid.crafts.benches[b].work, live.grid.graph.nodes[node].bench_ticks(live.grid.graph.tuning), UI_ACCENT)
     let _: f32 = ui_paragraph("bloodnet.assembler.doing", live.grid.bench_text(node, b, live.names), x, oy + 80.0f32, LIST_W, 3u64, if online { UI_TEXT } else { UI_BAD })
     draw_side_cards(mut live, node, ox, oy)
     let (slot, act): (i32, marrow.SlotAction) = live.draw_bag(th, x, oy + 113.0f32)

@@ -38,7 +38,7 @@ pub struct Tuning {
     /// Ticks from one turn of a bus to the next, and the most when it finds nothing to do.
     pub bus: u64
     pub bus_idle: u64
-    /// Ticks one craft takes in an Assembler without cards.
+    /// Ticks one craft takes in an Assembler without cards. With cards it takes less in proportion.
     pub bench: u64
     /// Items an IO Port without cards moves in a tick.
     pub port: u64
@@ -243,11 +243,6 @@ pub fn Tuning.bus_every(t: Tuning) -> u64 {
 
 pub fn Tuning.bus_rest(t: Tuning) -> u64 {
     most(t.bus_idle / MILLI, t.bus_every())
-}
-
-/// Work one craft takes in an Assembler, which does 10 in a tick without cards.
-pub fn Tuning.bench_work(t: Tuning) -> u64 {
-    most(t.bench / 100u64, 10u64)
 }
 
 /// What the Kind is for, with the numbers as they are set.
