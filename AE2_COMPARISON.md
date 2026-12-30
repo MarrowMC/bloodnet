@@ -70,7 +70,7 @@ Read from AE2's source and from bloodnet's, with AE2's default settings.
 | Generator with 3 Acceleration Cards, with 3 Energy Cards | 100 a tick, 2.5 times the energy | the same | yes |
 | Passive Generator | 20 a tick | 20 a tick | yes |
 | FE for one AE or BU | 2 | 2 | yes |
-| Controller upkeep, each block | 6 a tick in its guide, 3 in its source | 6 a tick, as chosen | yes |
+| Controller upkeep, each block | 6 a tick in its guide, 3 in its source | 6 a tick | yes |
 | Drive upkeep | 2 a tick | 2 a tick | yes |
 | Cell upkeep in a Drive, 1k to 256k | 0.5, 1, 1.5, 2, 2.5 a tick | the same | yes |
 | Crafting CPU upkeep, each block | 1 a tick | 1 a tick | yes |

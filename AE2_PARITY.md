@@ -50,7 +50,7 @@ Not a gap in the list, but good to know: bloodnet was only tried with one player
 |---|---|---|
 | Channels: 8, 32, 32 for each Controller face, and 8 devices without a Controller | Yes |  |
 | Cable shapes, colors, and up to six parts on one cable | Yes |  |
-| Energy use and energy storage of every block both mods have | Yes | The Controller uses 6 a tick, as you chose. AE2's guide says 6 and its source 3 |
+| Energy use and energy storage of every block both mods have | Yes | The Controller uses 6 a tick. AE2's guide says 6 and its source 3 |
 | Storage priorities, and the byte and type rules of cells | Yes |  |
 | Autocrafting plans, crafting storage, co-processors, blocking, Lock Crafting | Yes |  |
 | Fluids in storage, buses, terminals and patterns | Partly | Terminals and patterns take buckets, no other fluid container |
@@ -165,7 +165,7 @@ Every device that both mods have takes the same cards as in AE2, and as many of 
 | Spatial IO Port | Spatial IO Port | Partly | Does not move blocks of other mods and does not start by redstone. Lifting a house takes two seconds and setting it down one, with the world frozen for half of that; AE2's is instant |
 | Spatial cells, 2, 16 and 128 | The same three sizes | Yes |  |
 | Spatial Anchor | - | No | Keeps a network's chunks loaded |
-| ME Quantum Ring, ME Quantum Link Chamber | - | No | On hold, as you decided |
+| ME Quantum Ring, ME Quantum Link Chamber | - | No | On hold |
 
 ### Upgrade cards
 
