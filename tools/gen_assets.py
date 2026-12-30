@@ -327,7 +327,7 @@ SHAPED = [
     ("artery", 2, ["VGV", "VGV", "VGV"], {"V": any_of("vein"), "G": mc("gold_ingot")}),
     ("drive", 1, ["IFI", "LCL", "IFI"], {"I": I, "F": F, "L": MEMORY, "C": mc("chest")}),
     ("cell_workbench", 1, ["IGI", "FLF", "ICI"], {"I": I, "G": mc("glowstone_dust"), "F": F, "L": MEMORY, "C": mc("chest")}),
-    ("io_port", 1, ["GGG", "DLD", "IFI"], {"G": mc("glass_pane"), "D": bn("drive"), "L": MEMORY, "I": I, "F": F}),
+    ("io_port", 1, ["IHI", "DLD", "IFI"], {"H": mc("hopper"), "D": bn("drive"), "L": MEMORY, "I": I, "F": F}),
     ("console", 1, ["FGF", "FLF", "III"], {"F": F, "G": mc("glass_pane"), "L": INTERFACE, "I": I}),
     ("intake", 1, ["IHI", "FLF", "IFI"], {"I": I, "H": mc("hopper"), "F": F, "L": ROUTING}),
     ("outlet", 1, ["IFI", "FLF", "IDI"], {"I": I, "D": mc("dropper"), "F": F, "L": ROUTING}),
