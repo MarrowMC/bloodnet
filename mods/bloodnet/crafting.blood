@@ -288,10 +288,16 @@ pub fn Grid.makers_of(g: Grid, home: u64, id: u64) -> Vec<u64> {
     out
 }
 
-/// One tick of every CPU: starts as many crafts as its helpers allow, and ends a job that has
+/// Ticks that starting a craft keeps one pair of hands busy. A CPU has one pair, and one more for each
+/// Co-Processor.
+priv const CRAFT_TICKS: u64 = 4u64
+
+/// One tick of every CPU: starts as many crafts as it has free hands for, and ends a job that has
 /// delivered everything. `docks` are the machines and chests the Providers can reach now.
 pub fn Grid.run_cpus(mut g: Grid, mut docks: Vec<Dock>) {
     for c in 0u64..g.crafts.cpus.len() {
+        let hands: u64 = g.crafts.cpus[c].helpers + 1u64
+        g.crafts.cpus[c].owed = minus(g.crafts.cpus[c].owed, hands)
         if !g.crafts.cpus[c].busy {
             if !g.crafts.cpus[c].held.is_empty() && g.tick % TICKS_PER_SECOND == 0u64 {
                 g.empty_cpu(c, false)
@@ -307,8 +313,7 @@ pub fn Grid.run_cpus(mut g: Grid, mut docks: Vec<Dock>) {
             continue
         }
         g.crafts.cpus[c].job.age = g.crafts.cpus[c].job.age + 1u64
-        let lately: u64 = g.crafts.cpus[c].recent[0u64] + g.crafts.cpus[c].recent[1u64] + g.crafts.cpus[c].recent[2u64]
-        let budget: u64 = minus(g.crafts.cpus[c].helpers + 1u64, lately)
+        let budget: u64 = minus(hands * CRAFT_TICKS, g.crafts.cpus[c].owed) / CRAFT_TICKS
         let started: u64 = 0u64
         for t in 0u64..g.crafts.cpus[c].job.tasks.len() {
             if started >= budget {
@@ -316,7 +321,7 @@ pub fn Grid.run_cpus(mut g: Grid, mut docks: Vec<Dock>) {
             }
             started = started + g.run_task(c, t, budget - started, mut docks)
         }
-        g.crafts.cpus[c].recent = [started, g.crafts.cpus[c].recent[0u64], g.crafts.cpus[c].recent[1u64]]
+        g.crafts.cpus[c].owed = g.crafts.cpus[c].owed + started * CRAFT_TICKS
     }
 }
 

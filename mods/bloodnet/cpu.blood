@@ -72,8 +72,8 @@ pub struct Cpu {
     /// The items inside, and the ones it waits for.
     pub held: Bag
     pub due: Bag
-    /// Crafts started in each of the last three ticks.
-    pub recent: Vec<u64>
+    /// Ticks of work its hands still have with the crafts they started. See `CRAFT_TICKS`.
+    pub owed: u64
 }
 
 /// Items that belong to no block any more and are to be dropped into the world.
@@ -112,7 +112,7 @@ pub fn Cpu.new(low: Pos, high: Pos) -> Cpu {
         job: CraftJob.none()
         held: Bag.new()
         due: Bag.new()
-        recent: [0u64, 0u64, 0u64]
+        owed: 0u64
     }
 }
 
