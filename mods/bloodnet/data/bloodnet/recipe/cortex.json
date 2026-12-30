@@ -2,9 +2,9 @@
   "type": "minecraft:crafting_shaped",
   "category": "misc",
   "pattern": [
-    "ILI",
-    "FLF",
-    "ILI"
+    "III",
+    "LLL",
+    "FFF"
   ],
   "key": {
     "I": "minecraft:iron_ingot",

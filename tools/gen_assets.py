@@ -332,7 +332,7 @@ SHAPED = [
     ("intake", 1, ["IHI", "FLF", "IFI"], {"I": I, "H": mc("hopper"), "F": F, "L": ROUTING}),
     ("outlet", 1, ["IFI", "FLF", "IDI"], {"I": I, "D": mc("dropper"), "F": F, "L": ROUTING}),
     ("storage_bus", 1, ["IPI", "FLF", "ICI"], {"I": I, "P": mc("sticky_piston"), "F": F, "L": ROUTING, "C": mc("chest")}),
-    ("cortex", 1, ["ILI", "FLF", "ILI"], {"I": I, "L": LOGIC, "F": F}),
+    ("cortex", 1, ["III", "LLL", "FFF"], {"I": I, "L": LOGIC, "F": F}),
     ("craft_storage_1k", 1, ["RQR", "QUQ", "RQR"], {"R": mc("redstone"), "Q": mc("quartz"), "U": bn("cortex")}),
     ("craft_storage_4k", 1, ["RLR", "SGS", "RSR"], {"R": mc("redstone"), "L": MEMORY, "G": mc("glass"), "S": bn("craft_storage_1k")}),
     ("craft_storage_16k", 1, ["RLR", "SGS", "RSR"], {"R": mc("glowstone_dust"), "L": DENSE_MEMORY, "G": mc("glass"), "S": bn("craft_storage_4k")}),
