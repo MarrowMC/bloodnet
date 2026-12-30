@@ -311,9 +311,10 @@ F, I = bn("filament"), mc("iron_ingot")
 LOGIC, MEMORY, ROUTING, INTERFACE, POWER, SENSOR, RADIO, DENSE_MEMORY, PROCESSOR = [
     bn(circuit) for _, circuit, *_ in fab_data.CIRCUITS]
 # A storage component takes three of the size below it.
-COMPONENTS = [("1k", ["RQR", "QLQ", "RQR"], {"R": mc("redstone"), "Q": mc("quartz"), "L": MEMORY})] + [
-    (size, ["RLR", "CGC", "RCR"],
-     {"R": mc(dust), "L": MEMORY if size == "4k" else DENSE_MEMORY, "C": bn(f"cell_component_{below}"), "G": mc(middle)})
+COMPONENTS = [("1k", ["QQQ", "RLR", "III"], {"Q": mc("quartz"), "R": mc("redstone"), "L": MEMORY, "I": I})] + [
+    (size, ["DLD", "CCC", "IGI"],
+     {"D": mc(dust), "L": MEMORY if size == "4k" else DENSE_MEMORY, "C": bn(f"cell_component_{below}"), "I": I,
+      "G": mc(middle)})
     for size, below, dust, middle in (("4k", "1k", "redstone", "glass"), ("16k", "4k", "glowstone_dust", "glass"),
                                       ("64k", "16k", "glowstone_dust", "diamond"),
                                       ("256k", "64k", "amethyst_shard", "diamond"))]

@@ -2,14 +2,15 @@
   "type": "minecraft:crafting_shaped",
   "category": "misc",
   "pattern": [
-    "RLR",
-    "CGC",
-    "RCR"
+    "DLD",
+    "CCC",
+    "IGI"
   ],
   "key": {
-    "R": "minecraft:glowstone_dust",
+    "D": "minecraft:glowstone_dust",
     "L": "bloodnet:circuit_dense_memory",
     "C": "bloodnet:cell_component_16k",
+    "I": "minecraft:iron_ingot",
     "G": "minecraft:diamond"
   },
   "result": {

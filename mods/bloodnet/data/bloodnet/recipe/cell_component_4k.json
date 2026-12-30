@@ -2,14 +2,15 @@
   "type": "minecraft:crafting_shaped",
   "category": "misc",
   "pattern": [
-    "RLR",
-    "CGC",
-    "RCR"
+    "DLD",
+    "CCC",
+    "IGI"
   ],
   "key": {
-    "R": "minecraft:redstone",
+    "D": "minecraft:redstone",
     "L": "bloodnet:circuit_memory",
     "C": "bloodnet:cell_component_1k",
+    "I": "minecraft:iron_ingot",
     "G": "minecraft:glass"
   },
   "result": {

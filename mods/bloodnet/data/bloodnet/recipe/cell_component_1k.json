@@ -2,14 +2,15 @@
   "type": "minecraft:crafting_shaped",
   "category": "misc",
   "pattern": [
-    "RQR",
-    "QLQ",
-    "RQR"
+    "QQQ",
+    "RLR",
+    "III"
   ],
   "key": {
-    "R": "minecraft:redstone",
     "Q": "minecraft:quartz",
-    "L": "bloodnet:circuit_memory"
+    "R": "minecraft:redstone",
+    "L": "bloodnet:circuit_memory",
+    "I": "minecraft:iron_ingot"
   },
   "result": {
     "id": "bloodnet:cell_component_1k",
