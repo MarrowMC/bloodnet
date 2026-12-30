@@ -7,6 +7,10 @@ AE2's guidebook and its source were both read: for the list of content, for the 
 of its parts work. Where this page says "the same", the rule or the number is the same on purpose. The art is
 bloodnet's own.
 
+On 2026-12-30 bloodnet's code was compared with AE2's part by part. No copied code was found, but some parts worked the way
+AE2's do inside. Those were written again from what a player should see, and the tables below say where bloodnet
+now behaves differently.
+
 Each row is one AE2 feature. The last column says where bloodnet stands on it.
 
 | Status | Meaning |
@@ -89,6 +93,7 @@ Read from AE2's source and from bloodnet's, with AE2's default settings.
 | Pattern: inputs and outputs of a processing pattern | 81, 27 | 81, 27 | yes |
 | Assembler with 0 to 5 cards, ticks a craft | 10, 8, 6, 5, 4, 2 | the same | yes |
 | Assembler, energy a craft with 0 and 5 cards | 100, 500 | the same | yes |
+| Size of a crafting job | a formula of its own | the bytes its items would take in one storage cell | no |
 | Interface: slots, items and fluid in one | 9, 64, 4 buckets | the same | yes |
 | Wireless reach with n boosters | 16 + n^1.5 blocks | 16 + 8n blocks. Both reach 528 with 64 | no |
 | Wireless upkeep with n boosters | 8 + n^(1 + n/64) a tick | 8 + n + n(n - 1)/8 a tick | no |
@@ -189,7 +194,7 @@ Read from AE2's source and from bloodnet's, with AE2's default settings.
 | Pattern Provider | Pushes a pattern's ingredients into the machine next to it | The same: nine patterns, blocking, priority, hiding from the Pattern Access Terminal, all of Lock Crafting, sending to one side only, and a flat one for cables | Works |
 | Molecular Assembler | Crafts crafting-table patterns | Assembler: the same speed and energy, also with Acceleration Cards, and also for stonecutting and smithing. It works beside a Pattern Provider, or alone with a pattern in its own slot | Works |
 | Crafting CPU | A multiblock of Crafting Units, Crafting Storage and Co-Processing Units; one job per CPU | The same, and it can be kept for players or for machines | Works |
-| Crafting requests | Ask for an item in a terminal, or let an Export Bus or Level Emitter ask | From every Terminal and Conversion Monitor, and by Export Buses, Interfaces and Level Emitters with a Crafting Card | Works |
+| Crafting requests | Ask for an item in a terminal, or let an Export Bus or Level Emitter ask | From every Terminal and Conversion Monitor, and by Export Buses, Interfaces and Level Emitters with a Crafting Card. Where an ingredient comes from is bloodnet's own rule: stored, then made, then called for by a Level Emitter, else missing. The README has it in full | Works |
 
 ## 8. Reach
 
