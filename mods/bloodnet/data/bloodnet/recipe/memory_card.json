@@ -2,8 +2,8 @@
   "type": "minecraft:crafting_shaped",
   "category": "misc",
   "pattern": [
-    "LII",
-    "GRG"
+    "GLG",
+    "IRI"
   ],
   "key": {
     "L": "bloodnet:circuit_memory",

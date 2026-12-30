@@ -350,7 +350,7 @@ SHAPED = [
     ("storage_monitor", 1, ["FGF", "GEG", "FLF"], {"F": F, "G": mc("glass_pane"), "E": mc("item_frame"), "L": SENSOR}),
     ("stethoscope", 1, ["F F", "F F", " I "], {"F": F, "I": I}),
     ("tunnel", 1, [" I ", "ILI", "FFF"], {"I": I, "L": PROCESSOR, "F": F}),
-    ("memory_card", 1, ["LII", "GRG"], {"L": MEMORY, "I": I, "G": mc("gold_ingot"), "R": mc("redstone")}),
+    ("memory_card", 1, ["GLG", "IRI"], {"L": MEMORY, "I": I, "G": mc("gold_ingot"), "R": mc("redstone")}),
     ("acceptor", 1, ["IGI", "FLF", "IGI"], {"I": I, "G": mc("gold_ingot"), "F": F, "L": POWER}),
     ("cell", 1, ["FRF", "RLR", "FRF"], {"F": F, "R": mc("redstone_block"), "L": POWER}),
     ("dense_cell", 1, ["CCC", "CLC", "CCC"], {"C": bn("cell"), "L": POWER}),
