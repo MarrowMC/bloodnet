@@ -157,7 +157,7 @@ test "a search that finds only what the player ordered has found something" {
     let state: u64 = g.state_at(sl(0i32)) ?? NONE
     let me: (u64, u64) = (3u64, 4u64)
     let gold: u64 = thing("minecraft:gold_ingot")
-    g.wanted.push(Wanted { who: me, item: gold, seen: true })
+    g.wanted.push(Wanted { who: me, item: gold })
     let h: Habit = Habit { show: Show.Stored, ..Habit.new(me) }
     let l: StockList = StockList.new()
     assert l.nothing

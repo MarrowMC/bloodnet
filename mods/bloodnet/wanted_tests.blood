@@ -34,25 +34,18 @@ test "what a player orders goes into their row, the oldest first and at most nin
     assert g.wanted.len() == 9u64
 }
 
-test "an item leaves the row when a Terminal is opened again after it was seen done" {
+test "an item leaves the row with the Terminal that has shown it done" {
     let g: Grid = wt_grid(WT_ME, 5u64)
     g.ordered_by(0u64, WT_ME, true)
     // Closed while the job runs: it stays.
-    assert !g.wanted_seen(WT_ME, wt_shown([5u64]))
-    g.wanted_renew(WT_ME)
-    assert g.wanted_by(WT_ME) == [5u64]
+    assert !g.wanted_seen(WT_ME, wt_shown([5u64])) && g.wanted_by(WT_ME) == [5u64]
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    assert back.wanted == g.wanted
     g.crafts.cpus[0u64].busy = false
     // Done, but this Terminal did not show it.
     assert !g.wanted_seen(WT_ME, wt_shown([6u64]))
     assert !g.wanted_seen(WT_YOU, wt_shown([5u64]))
-    assert g.wanted_seen(WT_ME, wt_shown([5u64]))
-    assert g.wanted_by(WT_ME) == [5u64]
-    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
-    assert back.wanted == g.wanted
-    back.wanted_renew(WT_YOU)
-    assert back.wanted_by(WT_ME) == [5u64]
-    back.wanted_renew(WT_ME)
-    assert back.wanted.is_empty()
+    assert g.wanted_seen(WT_ME, wt_shown([5u64])) && g.wanted.is_empty()
 }
 
 test "the row shows what the network has or can make, whatever the filters say" {
@@ -63,7 +56,7 @@ test "the row shows what the network has or can make, whatever the filters say" 
     assert g.slot_put(drive, 0u64, cell) == cell
     let state: u64 = g.state_at(Pos.at(0i32, 1i32, 64i32, 0i32)) ?? NONE
     assert g.store(state, 6u64, 3u64).stored == 3u64
-    g.wanted = [Wanted { who: WT_ME, item: 5u64, seen: false }, Wanted { who: WT_ME, item: 6u64, seen: false }, Wanted { who: WT_ME, item: 9u64, seen: false }]
+    g.wanted = [Wanted { who: WT_ME, item: 5u64 }, Wanted { who: WT_ME, item: 6u64 }, Wanted { who: WT_ME, item: 9u64 }]
     // Nothing of 5 is there yet, but it is on its way; nobody has or makes a 9.
     assert g.list_wanted(state, WT_ME) == [Shown { item: 5u64, count: 0u64, craft: false }, Shown { item: 6u64, count: 3u64, craft: false }]
     assert g.list_wanted(state, WT_YOU).is_empty() && g.list_wanted(NONE, WT_ME).is_empty()

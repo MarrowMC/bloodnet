@@ -201,7 +201,7 @@ test "a world without lines has no sections of them, and one it cannot read does
 
 test "what players ordered and lines are saved side by side" {
     let g: Grid = fab_busy()
-    g.wanted.push(Wanted { who: (1u64, 2u64), item: 77u64, seen: true })
+    g.wanted.push(Wanted { who: (1u64, 2u64), item: 77u64 })
     let h: Grid = fab_reload(mut g)
     assert h.wanted.len() == 1u64 && h.wanted[0u64].item == 77u64 && h.fabs.lines.len() == 1u64 && h.fabs.desks.len() == 1u64
 }

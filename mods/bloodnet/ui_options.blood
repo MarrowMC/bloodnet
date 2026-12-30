@@ -17,9 +17,6 @@ pub fn Screen.is_terminal(s: Screen) -> bool {
 pub fn Live.enter_terminal(mut live: Live) {
     let h: Habit = live.liking()
     live.query = if h.options.remembers { live.grid.searches[live.habit].clone() } else { "" }
-    if live.screen.has_hand() {
-        live.grid.wanted_renew(h.who)
-    }
     live.craft.roomy.clear()
     live.focus = h.options.focuses && live.screen.is_terminal()
 }

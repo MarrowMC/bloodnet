@@ -6,14 +6,12 @@ namespace bloodnet
 /// The most items a player has in that row. The oldest makes way.
 pub const WANTED_MAX: u64 = 9u64
 
-/// Something a player ordered. It stays above the list until they closed a Terminal after it was done.
+/// Something a player ordered. It stays above the list until it is done and they have seen it there.
 @derive(Copy, Eq)
 pub struct Wanted {
     /// The player's id in the game, in two halves.
     pub who: (u64, u64)
     pub item: u64
-    /// They had a look at a Terminal since it was done.
-    pub seen: bool
 }
 
 /// The end of a crafting job somebody waits for.
@@ -42,7 +40,7 @@ pub fn Grid.ordered_by(mut g: Grid, c: u64, who: (u64, u64), pin: bool) {
         let oldest: u64 = mine[0u64]
         g.wanted.retain { (w: Wanted) -> bool => w.who != who || w.item != oldest }
     }
-    g.wanted.push(Wanted { who, item, seen: false })
+    g.wanted.push(Wanted { who, item })
 }
 
 /// True while a job `who` ordered still makes `item`.
@@ -60,28 +58,13 @@ pub fn Grid.wanted_by(g: Grid, who: (u64, u64)) -> Vec<u64> {
     [w.item for w in g.wanted if w.who == who]
 }
 
-/// Notes that `who` closes a Terminal that had `shown` above its list. What is done may go. Returns
-/// whether that is anything.
+/// Takes out of the row of `who`, who closes a Terminal, all that it has `shown` them and that is not being
+/// made any more. Returns whether that was anything.
 pub fn Grid.wanted_seen(mut g: Grid, who: (u64, u64), shown: Vec<Shown>) -> bool {
-    let any: bool = false
-    for i in 0u64..g.wanted.len() {
-        let w: Wanted = g.wanted[i]
-        if w.who != who || w.seen || g.crafts.makes_for(who, w.item) {
-            continue
-        }
-        for l in shown {
-            if l.item == w.item {
-                g.wanted[i].seen = true
-                any = true
-            }
-        }
-    }
-    any
-}
-
-/// Lets go of what `who` has seen, now that they open a Terminal again.
-pub fn Grid.wanted_renew(mut g: Grid, who: (u64, u64)) {
-    g.wanted.retain { (w: Wanted) -> bool => w.who != who || !w.seen }
+    let done: Vec<u64> = [l.item for l in shown if !g.crafts.makes_for(who, l.item)]
+    let had: u64 = g.wanted.len()
+    g.wanted.retain { (w: Wanted) -> bool => w.who != who || !done.contains(w.item) }
+    g.wanted.len() < had
 }
 
 /// Notes the end of the job of CPU `c`, if somebody waits for it.
@@ -105,7 +88,7 @@ pub fn Grid.put_wanted(g: Grid) -> Vec<u8> {
         out.push_u64_le(w.who.0)
         out.push_u64_le(w.who.1)
         out.push_u64_le(w.item)
-        out.push(if w.seen { 1u8 } else { 0u8 })
+        out.push(0u8)
     }
     out
 }
@@ -116,7 +99,10 @@ pub fn Grid.get_wanted(mut g: Grid, data: Vec<u8>) -> Option<bool> {
     while r.remaining() > 0u64 {
         let who: (u64, u64) = (r.u64_le()?, r.u64_le()?)
         let item: u64 = r.u64_le()?
-        g.wanted.push(Wanted { who, item, seen: r.u8()? == 1u8 })
+        // Older saves have a 1 for what may go.
+        if r.u8()? == 0u8 {
+            g.wanted.push(Wanted { who, item })
+        }
     }
     .Some(true)
 }
