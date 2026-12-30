@@ -1,0 +1,83 @@
+namespace bloodnet
+
+/// Names for items, looked up by the hash the game reports for them.
+///
+/// The game hands mods a number for each item and no way back to its name, so the names are
+/// rebuilt here: every vanilla id is hashed once and remembered. Once the catalogue is read, its
+/// names take their place, with those of other mods' items.
+pub struct Names {
+    pub labels: Map<u64, str>
+}
+
+/// A table with no entries.
+pub fn Names.empty() -> Names {
+    Names { labels: Map.new<u64, str>() }
+}
+
+/// Turns a registry path into a name: `iron_ingot` becomes `Iron Ingot`.
+pub fn title_case(path: str) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(path.len())
+    let up: bool = true
+    for i in 0u64..path.len() {
+        let c: u8 = path.byte(i)
+        if c == 95u8 {
+            b.push_byte(32u8)
+            up = true
+        } else if up {
+            b.push_byte(std.text.ascii_upper(c))
+            up = false
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str()
+}
+
+/// The table for vanilla and bloodnet items.
+pub fn Names.build() -> Names {
+    let labels: Map<u64, str> = Map.new<u64, str>()
+    for list in vanilla_id_lists() {
+        for id in list.split(" ") {
+            if id.len() > 0u64 {
+                labels.insert(marrow.channel_hash("minecraft:${id}"), title_case(id))
+            }
+        }
+    }
+    for k in all_kinds() {
+        labels.insert(id_of(k.path()), k.label())
+    }
+    for w in dyed_wares() {
+        labels.insert(id_of(w.kind.path_in(w.tint)), w.kind.label_in(w.tint))
+    }
+    labels.insert(id_of(COVER_PATH), "Casing")
+    for path in plain_items() {
+        labels.insert(id_of(path), plain_item_label(path))
+    }
+    Names { labels: move labels }
+}
+
+/// Takes over the names that the game shows, for the items of other mods too.
+pub fn Names.learn(mut n: Names, c: Catalog) {
+    for t in c.things {
+        if t.name.len() > 0u64 {
+            n.labels.insert(t.id, t.name.clone())
+        }
+    }
+}
+
+/// The name of `item`, or a short form of its number when it is not known.
+pub fn Names.label(n: Names, item: u64) -> str {
+    if item == 0u64 {
+        return "Nothing"
+    }
+    if n.labels.lookup(item) is .Some(name) {
+        return name
+    }
+    let b: std.text.Builder = std.text.Builder.with_capacity(16u64)
+    b.push_str("Item #")
+    for i in 0u64..6u64 {
+        let nibble: u8 = ((item >> (60u64 - i * 4u64)) & 15u64).to_u8()
+        b.push_byte(if nibble < 10u8 { 48u8 + nibble } else { 87u8 + nibble })
+    }
+    b.to_str()
+}

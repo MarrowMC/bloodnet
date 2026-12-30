@@ -1,0 +1,274 @@
+namespace bloodnet
+
+// The numbers a pack maker can change. They are kept in config/bloodnet.bcfg and read when a world
+// is opened. Every number is held in thousandths, so that 1.35 can be written there too.
+
+/// Numbers of the settings file, in thousandths.
+@derive(Copy, Eq)
+pub struct Tuning {
+    /// Times the usual number of channels that cables carry, 1 to 4; 0 for no limit.
+    pub channels: u64
+    /// FE, the unit other mods' cables carry, that make one BU.
+    pub fe: u64
+    /// Times the usual energy that everything in a network uses.
+    pub usage: u64
+    /// What a Passive Generator makes in a tick, in BU.
+    pub passive: u64
+    /// The least and the most a Generator makes in a tick without cards, in BU.
+    pub burn_least: u64
+    pub burn_most: u64
+    /// Energy one tick of furnace burn time is worth in a Generator without cards, in BU.
+    pub fuel: u64
+    /// The part of the energy going through a P2P Tunnel that it uses up.
+    pub tunnel_tax: u64
+    /// Blocks a Wireless Access Point reaches without boosters.
+    pub reach: u64
+    /// `n` Wireless Boosters add `booster_reach` times `n` to the power of `booster_power` blocks.
+    pub booster_reach: u64
+    pub booster_power: u64
+    /// Times the usual energy that Wireless Boosters use.
+    pub booster_energy: u64
+    /// Energy the battery of a Wireless Terminal without cards holds, in BU.
+    pub battery: u64
+    /// Energy an open Wireless Terminal uses in a tick for each block to its Access Point, in BU.
+    pub handset: u64
+    /// Energy a spatial move takes for each block of the box, in BU, and the power that is raised to
+    /// when there are no pylons at all.
+    pub spatial: u64
+    pub spatial_power: u64
+    /// Ticks from one turn of a bus to the next, and the most when it finds nothing to do.
+    pub bus: u64
+    pub bus_idle: u64
+    /// Ticks one craft takes in an Assembler without cards.
+    pub bench: u64
+    /// Items an IO Port without cards moves in a tick.
+    pub port: u64
+}
+
+/// The numbers as they are without a settings file.
+pub fn Tuning.usual() -> Tuning {
+    Tuning {
+        channels: 1u64
+        fe: 2000u64
+        usage: 1000u64
+        passive: 20000u64
+        burn_least: 4000u64
+        burn_most: 40000u64
+        fuel: 5000u64
+        tunnel_tax: 25u64
+        reach: 16000u64
+        booster_reach: 1000u64
+        booster_power: 1500u64
+        booster_energy: 1000u64
+        battery: 1600000000u64
+        handset: 1000u64
+        spatial: 1250000u64
+        spatial_power: 1350u64
+        bus: 5000u64
+        bus_idle: 20000u64
+        bench: 10000u64
+        port: 256000u64
+    }
+}
+
+/// Reads a number like "20" or "1.35" as thousandths. More than three digits after the point are left
+/// out.
+pub fn thousandths(text: str) -> Option<u64> {
+    let whole: u64 = 0u64
+    let part: u64 = 0u64
+    let places: u64 = 0u64
+    let digits: u64 = 0u64
+    let point: bool = false
+    let s: str = text.trim()
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 46u8 && !point {
+            point = true
+            continue
+        }
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        digits = digits + 1u64
+        if !point {
+            whole = least(whole * 10u64 + d, 1000000000000u64)
+        } else if places < 3u64 {
+            part = part * 10u64 + d
+            places = places + 1u64
+        }
+    }
+    if digits == 0u64 {
+        return .None
+    }
+    while places < 3u64 {
+        part = part * 10u64
+        places = places + 1u64
+    }
+    .Some(whole * MILLI + part)
+}
+
+/// The same number in words: "1.35", "20".
+pub fn thousandths_text(n: u64) -> str {
+    let part: u64 = n % MILLI
+    if part == 0u64 {
+        return "${n / MILLI}"
+    }
+    let digits: str = if part % 100u64 == 0u64 {
+        "${part / 100u64}"
+    } else if part % 10u64 == 0u64 {
+        "${part / 100u64}${part / 10u64 % 10u64}"
+    } else {
+        "${part / 100u64}${part / 10u64 % 10u64}${part % 10u64}"
+    }
+    "${n / MILLI}.${digits}"
+}
+
+/// The channel mode of this name: how many times the usual number of channels, 0 for no limit.
+pub fn channel_mode(name: str) -> Option<u64> {
+    match name.trim() {
+        "default" => .Some(1u64),
+        "x2" => .Some(2u64),
+        "x3" => .Some(3u64),
+        "x4" => .Some(4u64),
+        "infinite" => .Some(0u64),
+        _ => .None,
+    }
+}
+
+/// One number of the settings file. Writes the usual one there when it is missing. A number that
+/// cannot be read or goes too far is left in the file as it is and said in the log.
+priv fn setting(key: str, usual: u64, low: u64, high: u64) -> u64 needs { marrow.Core, marrow.Save } {
+    let text: str = marrow.Save.cfg_get(key, "")
+    if text.is_empty() {
+        marrow.Save.cfg_set(key, thousandths_text(usual))
+        return usual
+    }
+    let .Some(n) = thousandths(text) else {
+        marrow.Core.log(marrow.LogLevel.Warn, "bloodnet: ${key} in config/bloodnet.bcfg is no number; it stays ${thousandths_text(usual)}")
+        return usual
+    }
+    let kept: u64 = least(most(n, low), high)
+    if kept != n {
+        marrow.Core.log(marrow.LogLevel.Warn, "bloodnet: ${key} in config/bloodnet.bcfg goes from ${thousandths_text(low)} to ${thousandths_text(high)}; it is ${thousandths_text(kept)}")
+    }
+    kept
+}
+
+/// Reads the settings file, and adds to it what is missing.
+pub fn read_tuning() -> Tuning needs { marrow.Core, marrow.Save } {
+    let u: Tuning = Tuning.usual()
+    let mode: str = marrow.Save.cfg_get("channels", "")
+    if mode.is_empty() {
+        marrow.Save.cfg_set("channels", "default")
+    } else if channel_mode(mode) is .None {
+        marrow.Core.log(marrow.LogLevel.Warn, "bloodnet: channels in config/bloodnet.bcfg is default, x2, x3, x4 or infinite; it stays default")
+    }
+    Tuning {
+        channels: channel_mode(mode) ?? u.channels
+        fe: setting("energy.fe_per_bu", u.fe, 1u64, 1000000u64)
+        usage: setting("energy.usage", u.usage, 10u64, 1000000u64)
+        passive: setting("energy.passive_generator", u.passive, 0u64, 1000000000u64)
+        burn_least: setting("energy.generator_least", u.burn_least, 0u64, 1000000u64)
+        burn_most: setting("energy.generator_most", u.burn_most, 1000u64, 1000000u64)
+        fuel: setting("energy.fuel_tick", u.fuel, 100u64, 1000000u64)
+        tunnel_tax: setting("energy.tunnel_tax", u.tunnel_tax, 0u64, 1000u64)
+        reach: setting("wireless.range", u.reach, 0u64, 1000000000u64)
+        booster_reach: setting("wireless.booster_range", u.booster_reach, 0u64, 1000000u64)
+        booster_power: setting("wireless.booster_power", u.booster_power, 0u64, 4000u64)
+        booster_energy: setting("wireless.booster_energy", u.booster_energy, 0u64, 1000000u64)
+        battery: setting("wireless.battery", u.battery, 1000000u64, 1000000000000u64)
+        handset: setting("wireless.terminal_energy", u.handset, 0u64, 1000000u64)
+        spatial: setting("spatial.energy", u.spatial, 0u64, 1000000000u64)
+        spatial_power: setting("spatial.power", u.spatial_power, 1000u64, 2000u64)
+        bus: setting("speed.bus_ticks", u.bus, 1000u64, 1200000u64)
+        bus_idle: setting("speed.bus_idle_ticks", u.bus_idle, 1000u64, 1200000u64)
+        bench: setting("speed.assembler_ticks", u.bench, 1000u64, 1200000u64)
+        port: setting("speed.io_port_items", u.port, 1000u64, 1000000000u64)
+    }
+}
+
+/// How many channels can pass through one block of this kind, 0 for no limit. A Controller has none
+/// of its own: each of its sides gives as many as the cable there can carry.
+pub fn Tuning.channels_of(t: Tuning, k: Kind) -> u64 {
+    (if k.is_dense() { CHANNELS_DENSE } else { CHANNELS_NORMAL }) * t.channels
+}
+
+/// The same for a channel tunnel.
+pub fn Tuning.tunnel_channels(t: Tuning) -> u64 {
+    CHANNELS_DENSE * t.channels
+}
+
+/// Channels a network without a Controller has, 0 for no limit.
+pub fn Tuning.ad_hoc(t: Tuning) -> u64 {
+    CHANNELS_AD_HOC * t.channels
+}
+
+/// `n` of `limit` in words, or `n` alone when there is no limit.
+pub fn of_limit(n: u64, limit: u64) -> str {
+    if limit == 0u64 { "${n}" } else { "${n} of ${limit}" }
+}
+
+/// True when `n` reaches `limit`; never without a limit.
+pub fn at_limit(n: u64, limit: u64) -> bool {
+    limit != 0u64 && n >= limit
+}
+
+/// What `energy`, in thousandths of a BU, costs a network.
+pub fn Tuning.used(t: Tuning, energy: u64) -> u64 {
+    if t.usage == MILLI { energy } else { (energy.to_f64() * t.usage.to_f64() / 1000.0f64).round().to_u64() }
+}
+
+/// Energy it takes to move one item into or out of storage.
+pub fn Tuning.per_item(t: Tuning) -> u64 {
+    most(t.used(ITEM_ENERGY), 1u64)
+}
+
+/// `energy`, in thousandths of a BU, in whole FE.
+pub fn Tuning.to_fe(t: Tuning, energy: u64) -> u64 {
+    if t.fe % MILLI == 0u64 { energy * (t.fe / MILLI) / MILLI } else { (energy.to_f64() * t.fe.to_f64() / 1000000.0f64).floor().to_u64() }
+}
+
+/// `fe` in thousandths of a BU.
+pub fn Tuning.of_fe(t: Tuning, fe: u64) -> u64 {
+    if t.fe % MILLI == 0u64 { fe * MILLI / (t.fe / MILLI) } else { (fe.to_f64() * 1000000.0f64 / t.fe.to_f64()).floor().to_u64() }
+}
+
+/// What a P2P Tunnel uses up when `fe` pass through it.
+pub fn Tuning.toll(t: Tuning, fe: u64) -> u64 {
+    t.of_fe(fe) * t.tunnel_tax / MILLI
+}
+
+/// Ticks from one turn of a bus to the next, and the most when it finds nothing to do.
+pub fn Tuning.bus_every(t: Tuning) -> u64 {
+    most(t.bus / MILLI, 1u64)
+}
+
+pub fn Tuning.bus_rest(t: Tuning) -> u64 {
+    most(t.bus_idle / MILLI, t.bus_every())
+}
+
+/// Work one craft takes in an Assembler, which does 10 in a tick without cards.
+pub fn Tuning.bench_work(t: Tuning) -> u64 {
+    most(t.bench / 100u64, 10u64)
+}
+
+/// What the Kind is for, with the numbers as they are set.
+pub fn Tuning.about(t: Tuning, k: Kind) -> str {
+    let said: str = k.about()
+    let u: Tuning = Tuning.usual()
+    let carried: u64 = t.channels_of(k)
+    match k {
+        .Capillary | .Vein | .Artery | .Nerve | .Spine => {
+            said.replace("${u.channels_of(k)} channels", if carried == 0u64 { "any number of channels" } else { "${carried} channels" })
+        }
+        .Heart => said.replace("uses 6 a tick", "uses ${bu_rate(t.used(6u64 * MILLI))} a tick"),
+        .Acceptor => said.replace("2 FE make", "${thousandths_text(t.fe)} FE make"),
+        .Burner => said.replace("40 BU", "${bu_rate(t.burn_most)} BU"),
+        .Pacemaker => said.replace("20 BU", "${bu_rate(t.passive)} BU"),
+        .Workcell => said.replace("100 BU", "${bu_rate(t.used(100u64 * MILLI))} BU"),
+        .MaskWriter => said.replace("3,000 BU", "${bu_rate(t.used(DESK_ENERGY))} BU"),
+        .IoPort => said.replace("256 items", "${group(t.port / MILLI)} items"),
+        _ => said,
+    }
+}

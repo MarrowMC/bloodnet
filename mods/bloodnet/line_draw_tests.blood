@@ -1,0 +1,505 @@
+namespace bloodnet
+
+// The choreography of lines and Mask Writers: nothing jumps, nothing leaves its place, nothing meets, and what a
+// machine does ends as it began.
+
+/// A wafer `t` ticks after it set out from machine `from` to machine `at`.
+priv fn wafer_at(stage: FabStage, from: u64, at: u64, layer: u64, t: f32) -> WaferShow {
+    let travel: f32 = TRAVEL_TICKS.to_f32()
+    WaferShow {
+        from, at, stage
+        way: if t < travel { t / travel } else { 1.0f32 }
+        done: if t > travel { (t - travel) / (stage.ticks().to_f32() - travel) } else { 0.0f32 }
+        layer, layers: 3u64, mask: 0u64, die: 0u64
+    }
+}
+
+priv const STAGES: [FabStage; 3] = [FabStage.Expose, FabStage.Etch, FabStage.Deposit]
+/// Every machine: its stage, and the optics of its line, which only a Lithography Machine cares for.
+priv const MACHINES: [(FabStage, u8); 4] = [(FabStage.Expose, 0u8), (FabStage.Expose, 1u8), (FabStage.Etch, 1u8), (FabStage.Deposit, 1u8)]
+
+priv fn rig_of(stage: FabStage, optics: u8) -> (u64, u64, u64) {
+    match stage {
+        .Expose => (optics_of(optics).rig, optics_of(optics).work, optics_of(optics).wake),
+        .Etch => (RIG_ETCHER, CLIP_ETCHER_WORK, CLIP_ETCHER_WAKE),
+        .Deposit => (RIG_CHAMBER, CLIP_CHAMBER_WORK, CLIP_CHAMBER_WAKE),
+    }
+}
+
+/// Where the face of a wafer is, with x counted from the first machine of the line.
+priv fn on_line(mut p: Puppet, w: WaferShow, optics: u8) -> Joint {
+    p.works(w.stage, w.pass(), optics)
+    p.join(rig_of(w.stage, optics).0)
+    let j: Joint = p.wafer(w, optics)
+    j.at[0] = j.at[0] - w.at.to_f32() * 16.0f32
+    j
+}
+
+/// How far apart two places are at most, along any of the three ways.
+priv fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())
+}
+
+/// How far two rotations are from each other, 0 for none.
+priv fn askew(a: [f32; 4], b: [f32; 4]) -> f32 {
+    1.0f32 - (a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]).abs()
+}
+
+priv fn rest_at(i: u64) -> [f32; 3] {
+    [8.0f32 - i.to_f32() * 16.0f32, WAFER_Y, WAFER_Z]
+}
+
+test "a wafer starts where it was, is on the table in time, and leaves from there" {
+    let p: Puppet = Puppet.new()
+    for (stage, optics) in MACHINES {
+        for from in [0u64, 2u64, 5u64] {
+            for (t, place) in [(0.0f32, from), (TUNNEL_KEYS[2], 3u64), (stage.ticks().to_f32(), 3u64)] {
+                let j: Joint = on_line(mut p, wafer_at(stage, from, 3u64, 1u64, t), optics)
+                assert apart(j.at, rest_at(place)) < 0.02f32 && askew(j.quat, FLAT) < 0.0001f32
+            }
+        }
+    }
+}
+
+test "a wafer never jumps, not even when the crane takes it or puts it down" {
+    let p: Puppet = Puppet.new()
+    for (stage, optics) in MACHINES {
+        for from in [0u64, 2u64, 3u64, 5u64] {
+            let before: Joint = on_line(mut p, wafer_at(stage, from, 3u64, 1u64, 0.0f32), optics)
+            for t in moments(stage.ticks().to_f32()) {
+                let now: Joint = on_line(mut p, wafer_at(stage, from, 3u64, 1u64, t), optics)
+                assert apart(before.at, now.at) < 1.1f32 && askew(before.quat, now.quat) < 0.01f32
+                before = now
+            }
+        }
+    }
+}
+
+/// The times to look at in a stage of `all` ticks: a sixteenth of a tick apart, but in the middle of long ones, where
+/// everything is slow, an eighth.
+priv fn moments(all: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new<f32>()
+    let t: f32 = 0.0f32
+    while t < all {
+        t = (t + (if t > 60.0f32 && t < all - 60.0f32 { 0.125f32 } else { 0.0625f32 })).min(all)
+        out.push(t)
+    }
+    out
+}
+
+test "a wafer stays over the slab, under the ceiling and between the front and the back" {
+    let p: Puppet = Puppet.new()
+    for (stage, optics) in MACHINES {
+        for from in [0u64, 2u64, 3u64, 4u64] {
+            for i in 0u64..=stage.ticks() * 4u64 {
+                let j: Joint = on_line(mut p, wafer_at(stage, from, 3u64, 2u64, i.to_f32() / 4.0f32), optics)
+                for edge in [[WAFER_R, 0.0f32, 0.0f32], [-WAFER_R, 0.0f32, 0.0f32], [0.0f32, -0.25f32, WAFER_R], [0.0f32, -0.25f32, -WAFER_R]] {
+                    let at: [f32; 3] = j.along(edge)
+                    assert at[1] > 1.5f32 && at[1] < 14.0f32 && at[2] > 0.5f32 && at[2] < 13.5f32
+                    assert at[0] < 16.01f32 && at[0] > -64.01f32
+                }
+            }
+        }
+    }
+}
+
+test "the crane keeps a wafer out of the glass of the bath, and dips it in while that boils" {
+    let p: Puppet = Puppet.new()
+    for i in 0u64..=FabStage.Etch.ticks() * 4u64 {
+        let w: WaferShow = wafer_at(FabStage.Etch, 2u64, 3u64, 1u64, i.to_f32() / 4.0f32)
+        let (_, at): (Joint, [f32; 3]) = (on_line(mut p, w, 0u8), p.wafer(w, 0u8).at)
+        for k in 0u64..8u64 {
+            let a: f32 = k.to_f32() * 0.7853982f32
+            let edge: [f32; 3] = p.wafer(w, 0u8).along([WAFER_R * cos_of(a), 0.0f32, WAFER_R * sin_of(a)])
+            if edge[1] < BATH_RIM && edge[2] > BATH_Z0 - 1.0f32 {
+                assert edge[2] > BATH_Z0 && edge[2] < BATH_Z1 && edge[0] > BATH_X0 && edge[0] < BATH_X1 && edge[1] > BATH_LOW
+            }
+        }
+        if p.number(BONE_ETCHER_BOIL) * stir(w.pass()).boil > 0.95f32 {
+            assert at[1] < BATH_TOP - 1.0f32
+        }
+    }
+}
+
+test "every machine ends its work as it began, and gets up into that" {
+    let (a, b): (Puppet, Puppet) = (Puppet.new(), Puppet.new())
+    for (stage, optics) in MACHINES {
+        let (rig, work, wake): (u64, u64, u64) = rig_of(stage, optics)
+        a.play(rig, work, 0.0f32)
+        a.join(rig)
+        b.works(stage, pass_at(stage.loop_of(), stage.ticks().to_f32(), stage.ticks().to_f32()), optics)
+        b.join(rig)
+        assert stands_as(a, b, rig)
+        b.play(rig, wake, WAKE_TICKS)
+        b.join(rig)
+        assert stands_as(a, b, rig)
+    }
+}
+
+/// Whether what one sees of machine `rig` is in the same place in both.
+priv fn stands_as(a: Puppet, b: Puppet, rig: u64) -> bool {
+    for k in RIG_FIRST[rig]..RIG_FIRST[rig + 1u64] {
+        if BONES[k][1] < FAB_SHAPES {
+            if apart(a.joints[k].at, b.joints[k].at) > 0.01f32 || apart(a.joints[k].size, b.joints[k].size) > 0.01f32 || askew(a.joints[k].quat, b.joints[k].quat) > 0.0001f32 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Lengths of stages: the shortest one, some that fit nothing evenly, those of today, and a long one.
+priv const LENGTHS: [f32; 9] = [60.0f32, 61.0f32, 67.0f32, 97.0f32, 143.0f32, 200.0f32, 400.0f32, 600.0f32, 1333.0f32]
+
+test "no machine moves by a jerk, however long its stage is, not even where a loop begins or ends" {
+    assert STAGE_LEAST.to_f32() == LENGTHS[0]
+    let p: Puppet = Puppet.new()
+    for (stage, optics) in MACHINES {
+        assert stage.ticks() >= STAGE_LEAST
+        let rig: u64 = rig_of(stage, optics).0
+        for all in LENGTHS {
+            let before: Vec<Joint> = Vec.new<Joint>()
+            for t in moments(all) {
+                p.works(stage, pass_at(stage.loop_of(), all, t), optics)
+                p.join(rig)
+                for k in 0u64..before.len() {
+                    let b: u64 = RIG_FIRST[rig] + k
+                    assert BONES[b][1] >= FAB_SHAPES || apart(before[k].at, p.joints[b].at) < 1.2f32 && askew(before[k].quat, p.joints[b].quat) < 0.01f32
+                }
+                before.clear()
+                for b in RIG_FIRST[rig]..RIG_FIRST[rig + 1u64] {
+                    before.push(p.joints[b])
+                }
+            }
+        }
+    }
+}
+
+test "start and end of a stage go at the pace of the clip, and the work gets done in between" {
+    for stage in STAGES {
+        let k: [f32; 3] = stage.loop_of()
+        for all in LENGTHS {
+            assert pass_at(k, all, 5.0f32).clip == 5.0f32 && pass_at(k, all, 5.0f32).done() == 0.0f32
+            assert (pass_at(k, all, all - 5.0f32).clip - (k[2] - 5.0f32)).abs() < 0.001f32 && pass_at(k, all, all - 5.0f32).done() == 1.0f32
+            assert pass_at(k, all, all).clip == k[2]
+            assert (pass_at(k, all, (k[0] + all - k[2] + k[1]) * 0.5f32).done() - 0.5f32).abs() < 0.001f32
+        }
+    }
+}
+
+test "what glows does not pop, however long a stage is" {
+    for all in LENGTHS {
+        let (x, y, z): (Shot, Stir, Bake) = (shot(pass_at(LOOP_LITHO, all, 0.0f32)), stir(pass_at(LOOP_ETCHER, all, 0.0f32)), bake(pass_at(LOOP_CHAMBER, all, 0.0f32)))
+        for t in moments(all) {
+            let (x2, y2, z2): (Shot, Stir, Bake) = (shot(pass_at(LOOP_LITHO, all, t)), stir(pass_at(LOOP_ETCHER, all, t)), bake(pass_at(LOOP_CHAMBER, all, t)))
+            assert (x2.light - x.light).abs() < 0.15f32 && (x2.up - x.up).abs() < 0.3f32 && (x2.right - x.right).abs() < 0.3f32
+            assert (y2.boil - y.boil).abs() < 0.05f32 && (z2.heat - z.heat).abs() < 0.05f32 && (z2.steam - z.steam).abs() < 0.08f32
+            assert x2.light >= 0.0f32 && x2.light <= 1.0f32 && y2.boil >= 0.4f32 && y2.boil <= 1.001f32 && z2.heat >= 0.4f32 && z2.heat <= 1.0f32
+            x = x2
+            y = y2
+            z = z2
+        }
+    }
+}
+
+test "the light goes over every die, from one column to the next, and does not flicker" {
+    for all in LENGTHS {
+        let (seen, dark, flashes): (f32, bool, Vec<f32>) = (0.0f32, true, Vec.new<f32>())
+        for t in moments(all) {
+            let p: Pass = pass_at(LOOP_LITHO, all, t)
+            let x: Shot = shot(p)
+            // What is exposed only gets more, and what is hot is a part of it.
+            let part: f32 = if x.down { x.edge } else { 1.0f32 - x.edge }
+            let now: f32 = if p.done() == 1.0f32 { 4.0f32 } else if p.gone > 0.0f32 { x.column.to_f32() + part.max(0.0f32).min(0.999f32) } else { 0.0f32 }
+            assert now >= seen - 0.0001f32
+            seen = now
+            if x.light > 0.0f32 {
+                // The column in the light is the one right under the lamp.
+                let at: f32 = 0.5f32 - x.right / (2.0f32 * WAFER_R)
+                assert at > x.hot[0] && at < x.hot[2] && x.hot[1] <= x.hot[3]
+            }
+            if x.light > 0.7f32 && dark {
+                dark = false
+                flashes.push(t)
+                // Never more than three in a second.
+                assert flashes.len() < 4u64 || t - flashes[flashes.len() - 4u64] > 20.0f32
+            } else if x.light < 0.4f32 {
+                dark = true
+            }
+        }
+        assert seen == 4.0f32 && flashes.len() == 4u64
+    }
+}
+
+test "the mask is out of the way while a wafer moves, and lies over it, still, when the light is on" {
+    let p: Puppet = Puppet.new()
+    for all in LENGTHS {
+        for t in moments(all) {
+            let pass: Pass = pass_at(LOOP_LITHO, all, t)
+            let (x, next): (Shot, Shot) = (shot(pass), shot(pass_at(LOOP_LITHO, all, t + 0.01f32)))
+            p.works(FabStage.Expose, pass, 0u8)
+            p.join(RIG_LITHO)
+            let (mask, lens): ([f32; 3], f32) = (p.joints[BONE_LITHO_TRAY].at, LENS_Y + p.shift[BONE_LITHO_HEAD][1])
+            // It never touches the wafer nor the lens.
+            assert mask[1] - 0.25f32 > WAFER_Y && mask[1] + 0.2f32 < lens - 0.4f32
+            assert t > TUNNEL_KEYS[2] || x.light == 0.0f32 && x.right == 0.0f32
+            assert x.light == 0.0f32 || next.light == 0.0f32 || next.right == x.right && next.up == x.up
+            assert x.light < 0.1f32 || (mask[2] - WAFER_Z).abs() < 0.01f32 && mask[1] < WAFER_Y + 0.6f32
+            // A wafer that is moved on has the mask well above it.
+            assert !pass.inside() || (next.right - x.right).abs() < 0.0005f32 || mask[1] > WAFER_Y + 0.7f32
+            // The light goes through its glass, which is 3.6 pixels deep.
+            assert x.beam.abs() < 1.8f32
+            assert 8.0f32 - x.right - WAFER_R > 0.5f32 && 8.0f32 - x.right + WAFER_R < 15.5f32
+        }
+    }
+}
+
+test "with Projection optics every die gets its own light, one after the other, and that does not flicker" {
+    // Both sets of optics fit the same stage.
+    assert LOOP_PROJECTION == LOOP_LITHO
+    for all in LENGTHS {
+        let (seen, dark, flashes, last): (f32, bool, Vec<f32>, Field) = (0.0f32, true, Vec.new<f32>(), field(pass_at(LOOP_PROJECTION, all, 0.0f32)))
+        for t in moments(all) {
+            let x: Field = field(pass_at(LOOP_PROJECTION, all, t))
+            assert (x.light - last.light).abs() < 0.15f32 && (x.right - last.right).abs() < 0.3f32 && (x.back - last.back).abs() < 0.1f32 && x.light >= 0.0f32 && x.light <= 1.0f32
+            // What is exposed only gets more.
+            assert x.count.to_f32() + x.ripe >= seen - 0.0001f32
+            seen = x.count.to_f32() + x.ripe
+            if x.ripe > 0.0f32 && x.ripe < 1.0f32 {
+                // The die is right under the lenses, and the beam meets its middle.
+                let (u, v): (f32, f32) = ((x.now[0] + x.now[2]) * 0.5f32, (x.now[1] + x.now[3]) * 0.5f32)
+                assert (0.5f32 - x.right / (2.0f32 * WAFER_R) - u).abs() < 0.001f32
+                assert ((0.5f32 - v) * 2.0f32 * WAFER_R + x.back - x.to).abs() < 0.001f32
+                assert x.from.abs() < 0.5f32 && x.right == last.right || last.ripe == 0.0f32
+            }
+            if x.light > 0.7f32 && dark {
+                dark = false
+                flashes.push(t)
+                assert flashes.len() < 4u64 || t - flashes[flashes.len() - 4u64] > 20.0f32
+            } else if x.light < 0.4f32 {
+                dark = true
+            }
+            last = x
+        }
+        assert seen == DIE_COUNT && last.light == 0.0f32 && last.right.abs() < 0.001f32 && last.back.abs() < 0.001f32
+        // At the length of today it is a flash for each.
+        assert all < 200.0f32 || flashes.len() == 12u64
+    }
+}
+
+test "twelve dies are gone over, each once, and each beside the one before" {
+    let been: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    for n in 0u64..DIE_COUNT.to_u64() {
+        let (row, column): (u64, u64) = die_at(n)
+        assert !been.contains((row, column)) && row < 4u64 && column < 4u64 && !((row == 0u64 || row == 3u64) && (column == 0u64 || column == 3u64))
+        if n > 0u64 {
+            let (r, c): (u64, u64) = been[n - 1u64]
+            assert row - r <= 1u64 && (if c > column { c - column } else { column - c }) <= 1u64
+        }
+        been.push((row, column))
+    }
+}
+
+test "the mask of Projection optics stays between lamp and lenses, and the wafer below them" {
+    let p: Puppet = Puppet.new()
+    for all in LENGTHS {
+        for t in moments(all) {
+            let pass: Pass = pass_at(LOOP_PROJECTION, all, t)
+            p.works(FabStage.Expose, pass, 1u8)
+            p.join(RIG_PROJECTION)
+            let mask: [f32; 3] = p.joints[BONE_PROJECTION_TRAY].at
+            assert mask[1] - 0.25f32 > COLUMN_TOP && mask[1] + 0.25f32 < COLUMN_LAMP
+            let x: Field = field(pass)
+            if x.light > 0.0f32 {
+                assert (mask[2] - WAFER_Z).abs() < 0.01f32
+                // The lenses are in focus, and their tip is where the beam begins.
+                assert (PIVOTS[BONE_PROJECTION_FOCUS][1] + p.shift[BONE_PROJECTION_FOCUS][1] - 1.7f32 - COLUMN_TIP).abs() < 0.01f32
+            }
+            // The stage is under the wafer wherever that is.
+            assert apart(p.joints[BONE_PROJECTION_STAGE].at, [8.0f32 - x.right, PIVOTS[BONE_PROJECTION_STAGE][1], WAFER_Z + x.back]) < 0.01f32
+            // The house of the masks begins 3.55 pixels behind the middle of a wafer, and the front 3.5 before it.
+            assert x.back.abs() + WAFER_R < 3.5f32 && 8.0f32 - x.right - WAFER_R > 0.5f32 && 8.0f32 - x.right + WAFER_R < 15.5f32
+        }
+    }
+}
+
+test "the table of a chamber turns as in its clip, and stands as there when the loop is over" {
+    let p: Puppet = Puppet.new()
+    let turns: Vec<f32> = Vec.new<f32>()
+    for t in [LOOP_CHAMBER[0], LOOP_CHAMBER[1]] {
+        p.play(RIG_CHAMBER, CLIP_CHAMBER_WORK, t)
+        turns.push(p.turn[BONE_CHAMBER_ROTOR][1])
+    }
+    assert (turns[1u64] - turns[0u64] - TABLE_SPIN * (LOOP_CHAMBER[1] - LOOP_CHAMBER[0])).abs() < 0.1f32
+    for all in LENGTHS {
+        let last: f32 = 0.0f32
+        for t in moments(all) {
+            let now: f32 = bake(pass_at(LOOP_CHAMBER, all, t)).turned
+            // It never turns back.
+            assert now >= last || !pass_at(LOOP_CHAMBER, all, t).inside()
+            last = if pass_at(LOOP_CHAMBER, all, t).inside() { now } else { 0.0f32 }
+        }
+    }
+}
+
+test "the crane keeps a wafer in the bath at every length of a stage" {
+    let p: Puppet = Puppet.new()
+    for all in LENGTHS {
+        for t in moments(all) {
+            let pass: Pass = pass_at(LOOP_ETCHER, all, t)
+            if !pass.inside() {
+                continue
+            }
+            p.works(FabStage.Etch, pass, 0u8)
+            p.join(RIG_ETCHER)
+            assert p.number(BONE_ETCHER_HOLD) > 0.5f32
+            for r in [-WAFER_R, WAFER_R] {
+                let edge: [f32; 3] = p.joints[BONE_ETCHER_GRIP].along([0.0f32, 0.0f32, r])
+                assert edge[1] > BATH_LOW && edge[2] > BATH_Z0 + 0.3f32 && edge[2] < BATH_Z1 - 0.3f32
+            }
+        }
+    }
+}
+
+test "the table is under every wafer that it carries, and up when one glides in" {
+    for stage in STAGES {
+        for from in [0u64, 3u64, 7u64] {
+            for i in 0u64..=stage.ticks() * 4u64 {
+                let w: WaferShow = wafer_at(stage, from, 3u64, if stage == FabStage.Expose && from == 3u64 { 0u64 } else { 2u64 }, i.to_f32() / 4.0f32)
+                let (right, below): (f32, f32) = w.way_off()
+                let all: Vec<WaferShow> = [w]
+                if w.light() > 0.0f32 && right == 0.0f32 {
+                    assert (table_down(all, 3u64) - below).abs() < 0.01f32
+                }
+                if (right - (from.to_f32() - 3.0f32) * 16.0f32).abs() < 0.001f32 && from != 3u64 {
+                    assert (table_down(all, from) - below).abs() < 0.01f32
+                }
+            }
+        }
+    }
+}
+
+test "a layer looks the same at the end of a stage as at the start of the next" {
+    let p: Print = Print { now: 0u64, before: 0u64, tier: LIGHT_LITHO, quartz: false }
+    let (a, b, c): (WaferShow, WaferShow, WaferShow) = (wafer_at(FabStage.Expose, 0u64, 1u64, 1u64, 0.0f32), wafer_at(FabStage.Etch, 1u64, 2u64, 1u64, 0.0f32), wafer_at(FabStage.Deposit, 2u64, 3u64, 1u64, 0.0f32))
+    assert looks_as(.Some(p.colour(a, 1.0f32)), .Some(p.colour(b, 0.0f32))) && looks_as(.Some(p.colour(b, 1.0f32)), .Some(p.colour(c, 0.0f32)))
+    assert looks_as(.Some(p.colour(c, 1.0f32)), p.older(a))
+    assert p.older(wafer_at(FabStage.Expose, 1u64, 1u64, 0u64, 5.0f32)) is .None
+    assert wafer_at(FabStage.Deposit, 0u64, 1u64, 1u64, FabStage.Deposit.ticks().to_f32()).fresh() == a.fresh() && b.fresh() == 0.0f32
+    // The layer below goes back while the next one is on its way to the lamp, and stays so.
+    let d: WaferShow = wafer_at(FabStage.Expose, 0u64, 1u64, 1u64, LOOP_LITHO[0])
+    assert !looks_as(p.older(a), p.older(d)) && p.older(d) == p.older(b) && p.older(b) == p.older(c)
+    // All dies are done when the loop is.
+    for row in 0u64..4u64 {
+        assert etched(0.0f32, row) == 0.0f32 && etched(1.0f32, row) == 1.0f32
+    }
+    assert baked(0.0f32) == (0.0f32, 0.0f32) && baked(1.0f32) == (1.0f32, 1.0f32)
+}
+
+priv fn looks_as(a: Option<u32>, b: Option<u32>) -> bool {
+    let (x, y): (u32, u32) = (a ?? 0u32, b ?? 1u32)
+    for i in 0u32..4u32 {
+        if (((x >> (i * 8u32)) & 255u32).to_f32() - ((y >> (i * 8u32)) & 255u32).to_f32()).abs() > 2.0f32 {
+            return false
+        }
+    }
+    true
+}
+
+test "the pen draws every line of a design once, and the bridge follows it without a jump and stays on its rails" {
+    let p: Puppet = Puppet.new()
+    for sign in 0u64..FAB_SIGNS.len() {
+        let (drawn, on): (f32, f32) = (0.0f32, 0.0f32)
+        let last: [f32; 3] = [0.0f32; 3]
+        for i in 0u64..=DESK_TICKS * 16u64 {
+            let k: Drawing = drawing(i.to_f32() / 16.0f32, 1.0f32, sign)
+            assert k.lines + k.along >= drawn - 0.0001f32
+            drawn = k.lines + k.along
+            p.reach_for(k.pen)
+            p.join(RIG_WRITER)
+            let tip: [f32; 3] = p.nib()
+            assert apart(tip, on_easel(k.pen[0], k.pen[1], k.pen[2])) < 0.01f32
+            assert i == 0u64 || apart(tip, last) < 0.6f32
+            assert k.pen[1].abs() < 3.8f32 && k.pen[2] > 0.5f32
+            if k.beam > 0.0f32 {
+                // The beam is only on where the sign has metal.
+                let at: f32 = ((k.pen[0] / DRAW_HALF + 1.0f32) * 4.0f32).min(7.9999f32)
+                let x: u32 = at.to_u32()
+                let edge: f32 = at - x.to_f32()
+                assert edge < 0.01f32 || edge > 0.99f32 || (FAB_SIGNS[sign][k.lines.to_u64() / 4u64] >> x) & 1u32 == 1u32
+                on = on + 1.0f32
+            }
+            last = tip
+        }
+        assert drawn == DRAW_LINES.to_f32()
+        // Most of the time it draws.
+        assert on > 0.6f32 * (DESK_TICKS * 16u64).to_f32()
+    }
+}
+
+test "the gold on optics gets less and less, the pen follows its edge, and none is left at the end" {
+    let p: Puppet = Puppet.new()
+    let last: Cutting = cutting(0.0f32, 1.0f32)
+    assert last.gold == CUT_R
+    for i in 1u64..=DESK_TICKS * 16u64 {
+        let (t, x): (f32, Cutting) = (i.to_f32() / 16.0f32, cutting(i.to_f32() / 16.0f32, 1.0f32))
+        assert x.gold <= last.gold && apart(x.pen, last.pen) < 0.6f32 && (x.beam - last.beam).abs() < 0.05f32
+        p.reach_for(x.pen)
+        p.join(RIG_WRITER)
+        assert apart(p.nib(), on_easel(x.pen[0], x.pen[1], x.pen[2])) < 0.01f32
+        if x.beam > 0.0f32 {
+            assert t > DRAW_START && ((x.pen[0] * x.pen[0] + x.pen[1] * x.pen[1]).sqrt() - x.gold).abs() < 0.01f32 && x.pen[2] == CUT_OVER
+        }
+        last = x
+    }
+    assert last.gold == 0.0f32 && last.beam == 0.0f32
+}
+
+test "a Mask Writer tells optics from masks, while it makes them and when they lie there" {
+    let b: FabBook = FabBook.sample_tiers()
+    let d: DeskShow = DeskShow { pos: fab_at(0i32), front: FACE_NORTH, plate: marrow.channel_hash("minecraft:gold_block"), writes: 0u64, done: 0.0f32, busy: false }
+    assert b.optics_on(d) == 1u8
+    assert b.optics_on(DeskShow { writes: optics_item(1u8), ..d }) == 1u8
+    assert b.optics_on(DeskShow { plate: optics_item(1u8), ..d }) == 1u8
+    assert b.optics_on(DeskShow { plate: id_of("blank_mask"), ..d }) == 0u8 && b.optics_on(DeskShow { plate: 0u64, ..d }) == 0u8
+    assert b.optics_on(DeskShow { plate: id_of("mask_radio"), ..d }) == 0u8 && b.optics_on(DeskShow { plate: id_of("blank_mask"), writes: id_of("mask_radio"), ..d }) == 0u8
+}
+
+test "the time between two ticks goes by evenly, however late a frame sees them" {
+    let b: Beat = Beat.new()
+    let start: u64 = 1000000000u64
+    assert b.part(5u64, start) == 0.0f32
+    let last: f32 = 5.0f32
+    for frame in 1u64..=400u64 {
+        // Frames of 7 ms, and ticks every 50 ms.
+        let now: u64 = start + frame * 7000000u64
+        let tick: u64 = 5u64 + frame * 7u64 / 50u64
+        let seen: f32 = tick.to_f32() + b.part(tick, now)
+        assert seen >= last - 0.0001f32 && seen - last < 0.27f32
+        last = seen
+    }
+    // The game stands still, and later the ticks go on.
+    let tick: u64 = 5u64 + 56u64
+    assert b.part(tick, start + 60000000000u64) == 1.0f32
+    assert b.part(tick + 1u64, start + 60001000000u64) == 0.0f32
+}
+
+test "a machine gets up when it gets energy and lies down without, at the same pace at every frame rate" {
+    let a: LineArt = LineArt.new()
+    let pos: Pos = fab_at(1i32)
+    assert a.waking(pos, false, 1000000000u64) == 0.0f32
+    let now: u64 = 1000000000u64
+    for step in [7u64, 16u64, 40u64, 137u64] {
+        now = now + step * 1000000u64
+        let _: f32 = a.waking(pos, true, now)
+    }
+    assert (a.waking(pos, true, now) - 4.0f32).abs() < 0.001f32
+    assert (a.waking(pos, false, now + 50000000u64) - 3.0f32).abs() < 0.001f32
+    // Out of sight for a while, it is as if it had always been so.
+    assert a.waking(pos, true, now + 9000000000u64) == WAKE_TICKS
+}
+
+test "the file of pictures and shapes is read, and damaged ones are not" {
+    assert ArtFile.decode([1u8, 2u8, 3u8]) is .None
+    assert LineArt.new().solid.len() == FAB_SHAPES && BONES.len() == PIVOTS.len()
+}

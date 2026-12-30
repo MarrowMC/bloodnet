@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "GFG",
+    "FEF",
+    "GFG"
+  ],
+  "key": {
+    "G": "minecraft:glass",
+    "F": "bloodnet:filament",
+    "E": "minecraft:ender_pearl"
+  },
+  "result": {
+    "id": "bloodnet:spatial_pylon",
+    "count": 4
+  }
+}

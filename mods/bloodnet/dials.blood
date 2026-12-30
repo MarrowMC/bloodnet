@@ -1,0 +1,379 @@
+namespace bloodnet
+
+// The Storage Monitor and the Conversion Monitor: parts with one item or fluid on their face and
+// how much of it the network has. The second also hands it out and takes it in.
+
+/// How far away the item and the amount on a monitor are drawn, in blocks.
+pub const DIAL_REACH: f64 = 32.0f64
+
+/// What a right-click on a monitor asks for.
+@derive(Copy, Eq)
+pub enum Press {
+    /// Nothing that has to do with the monitor: the click is the game's.
+    Pass,
+    /// The choice cannot be changed because it is locked.
+    Stuck,
+    /// Show this item or fluid, or nothing when it is 0.
+    Watch { item: u64 },
+    /// Lock the choice, or unlock it.
+    Lock,
+    /// Put what the player holds into storage.
+    Store,
+    /// Put all the player carries of what is shown into storage.
+    StoreEvery,
+    /// Fill the empty bucket the player holds.
+    Fill,
+}
+
+/// What a right-click with `held` in hand means for the monitor at `node`. `held` is 0 for an
+/// empty hand, and `fluid` is what is in it when it is a full bucket, or 0.
+pub fn Node.press(n: Node, held: u64, fluid: u64, sneaking: bool) -> Press {
+    if sneaking {
+        return if held == 0u64 { Press.Lock } else { Press.Pass }
+    }
+    if n.kind == Kind.Till && n.watch != 0u64 {
+        if held == 0u64 && n.locked {
+            return Press.StoreEvery
+        }
+        if held == n.watch || (fluid != 0u64 && fluid == n.watch) || (held != 0u64 && n.locked) {
+            return Press.Store
+        }
+    }
+    if n.locked {
+        return Press.Stuck
+    }
+    Press.Watch { item: if fluid != 0u64 { fluid } else { held } }
+}
+
+/// A right-click on a monitor.
+@derive(Copy)
+pub struct Push {
+    pub pos: Pos
+    pub press: Press
+    /// The tick in which the button was last known to be down for it.
+    pub tick: u64
+}
+
+/// For this many ticks after a right-click another one can come from the same push of the button. The
+/// game repeats a click every 4 ticks while the button is down, and a double-click is about as quick.
+priv const SAME_PUSH: u64 = 10u64
+
+/// True when `p`, in the same push as `last`, only comes from what `last` did: it emptied the hand,
+/// filled or emptied the bucket in it, or turned the lock.
+pub fn Press.undoes(p: Press, last: Press) -> bool {
+    match last {
+        .Store => p == Press.Watch { item: 0u64 } || p == Press.Fill,
+        .Fill => p == Press.Store,
+        .Lock => p != Press.Pass,
+        _ => false,
+    }
+}
+
+/// Whether the click `press` of `player` on the monitor at `pos` counts. The rest of a push that
+/// did its work already does not, so putting things back never clears a monitor.
+priv fn Live.is_new_push(mut live: Live, player: u32, pos: Pos, press: Press) -> bool {
+    let now: u64 = live.grid.tick
+    let kept: Press = press
+    let new: bool = true
+    if live.pushes.lookup(player) is .Some(last) {
+        if last.pos == pos && now >= last.tick && now <= last.tick + SAME_PUSH && press.undoes(last.press) {
+            kept = last.press
+            new = false
+        }
+    }
+    live.pushes.insert(player, Push { pos, press: kept, tick: now })
+    new
+}
+
+/// True for what a click reports as the item in an empty hand.
+priv fn is_no_item(item: u64) -> bool {
+    item == 0u64 || item == marrow.channel_hash("minecraft:air")
+}
+
+/// A right-click on the block at `pos`, when it is on one of these monitors. Returns whether it was.
+pub fn Live.dial_click(mut live: Live, ev: marrow.EventContext, pos: Pos) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(at) = live.grid.graph.find(pos) else { return false }
+    let part: Pos = live.clicked_part(ev.player_id, at)
+    let .Some(node) = live.grid.graph.find(part) else { return false }
+    if !live.grid.graph.nodes[node].kind.is_dial() || ev.item_hash == id_of("stethoscope") {
+        return false
+    }
+    let held: u64 = if is_no_item(ev.item_hash) { 0u64 } else { live.grid.number(ev.item_hash, held_data(ev)) }
+    if held == 0u64 && !is_no_item(ev.item_hash) {
+        live.say(TOO_MUCH_DATA)
+        return false
+    }
+    let press: Press = live.grid.graph.nodes[node].press(held, live.catalog.fluid_of_bucket(held), (ev.flags & 1u32) != 0u32)
+    let watch: u64 = live.grid.graph.nodes[node].watch
+    // A fluid that is shown fills an empty bucket.
+    if held == empty_bucket() && live.grid.graph.nodes[node].kind == Kind.Till && live.stuff_of(watch) == Stuff.Fluids && press != Press.Pass {
+        press = Press.Fill
+    }
+    if press == Press.Pass {
+        return false
+    }
+    live.dirty = true
+    live.want_open = false
+    live.tap = .None
+    marrow.Core.cancel_event()
+    if !live.is_new_push(ev.player_id, part, press) {
+        return true
+    }
+    match press {
+        .Pass => {}
+        .Stuck => live.say("This monitor is locked. Sneak and right-click it with an empty hand to unlock it."),
+        .Watch { item } => live.grid.watch(node, item, live.catalog.is_fluid(item)),
+        .Lock => {
+            let on: bool = !live.grid.graph.nodes[node].locked
+            live.grid.graph.nodes[node].locked = on
+            live.say(if on { "The monitor is locked." } else { "The monitor is unlocked." })
+        }
+        .Store | .StoreEvery | .Fill => live.till_use(node, ev.player_id, held, press),
+    }
+    true
+}
+
+/// Makes the monitor at `node` show `item`, or nothing when that is 0.
+pub fn Grid.watch(mut g: Grid, node: u64, item: u64, fluid: bool) {
+    g.graph.nodes[node].watch = item
+    if fluid {
+        g.fluids.insert(item, true)
+    }
+}
+
+/// The place in `inv` of the hotbar slot with the item that goes by `item` in storage: `chosen`,
+/// the one in the player's hand, or the first when they have turned to another since the click.
+pub fn Grid.hotbar_with(g: Grid, inv: Vec<Held>, chosen: u64, item: u64) -> Option<u64> {
+    // Slots 0 to 8 are the hotbar, which comes last on the screens.
+    let places: Vec<u64> = [INV_MAIN + chosen]
+    for i in INV_MAIN..INV_SLOTS {
+        places.push(i)
+    }
+    for ui in places {
+        if ui < inv.len() && inv[ui].count > 0u64 && g.number_in(inv[ui]) == item {
+            return .Some(ui)
+        }
+    }
+    .None
+}
+
+/// Moves items between a player and storage through the Conversion Monitor at `node`.
+priv fn Live.till_use(mut live: Live, node: u64, player: u32, held: u64, press: Press) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pos: Pos = live.grid.graph.nodes[node].pos
+    let watch: u64 = live.grid.graph.nodes[node].watch
+    let state: u64 = live.grid.graph.nets[live.grid.graph.nodes[node].net].state
+    let before: Vec<Held> = live.grid.read_slots(player)
+    let d: Desk = Desk.new(before, Hand.empty())
+    let at: u64 = live.grid.state_of(node)
+    live.grid.ready_both(at, live.at_stake(d, [held, watch]))
+    if press == Press.StoreEvery {
+        let all: u64 = 0u64
+        for h in before {
+            all = all + (if live.grid.number_in(h) == watch { h.count } else { 0u64 })
+        }
+        live.grid.ready_in(at, watch, most(all, live.grid.handful(watch)))
+        d.store_every(mut live.grid, live.catalog, node, watch)
+    } else {
+        let .Some(ui) = live.grid.hotbar_with(before, marrow.WorldRead.player_selected_slot(player.to_u64()).to_u64(), held) else { return }
+        if press == Press.Store {
+            d.store_slot(mut live.grid, live.catalog, node, ui, watch)
+        } else {
+            d.hand = Hand { from: Source.Slot { ui }, item: held, count: 1u64, aux: 0u64 }
+            d.fill_bucket(mut live.grid, live.catalog, node, watch, true)
+        }
+    }
+    let _: bool = live.commit_desk(mut d, before, state, player, pos)
+    live.grid.put_away(at)
+}
+
+/// A left-click on the block at `pos`. On a Conversion Monitor that shows something it takes a stack
+/// of that, or one while sneaking, and what is not there but can be crafted is asked for.
+pub fn Live.till_attack(mut live: Live, ev: marrow.EventContext, pos: Pos) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(at) = live.grid.graph.find(pos) else { return }
+    let part: Pos = live.clicked_part(ev.player_id, at)
+    let .Some(node) = live.grid.graph.find(part) else { return }
+    let watch: u64 = live.grid.graph.nodes[node].watch
+    // One that shows nothing, or that does not work, can be taken off.
+    if live.grid.graph.nodes[node].kind != Kind.Till || watch == 0u64 || !live.grid.graph.online(node) {
+        return
+    }
+    marrow.Core.cancel_event()
+    let state: u64 = live.grid.graph.nets[live.grid.graph.nodes[node].net].state
+    if live.grid.states[state].ledger.count(watch) == 0u64 && live.grid.craftables(state).contains(watch) {
+        live.want_pos = part
+        live.want_player = ev.player_id
+        live.want_tick = live.grid.tick
+        live.want_info = false
+        live.want_craft = watch
+        live.want_open = true
+        return
+    }
+    let before: Vec<Held> = live.grid.read_slots(ev.player_id)
+    let d: Desk = Desk.new(before, Hand.empty())
+    live.grid.ready_both(state, live.at_stake(d, [watch]))
+    d.fetch(mut live.grid, live.catalog, node, watch, (ev.flags & 1u32) != 0u32)
+    let _: bool = live.commit_desk(mut d, before, state, ev.player_id, part)
+    live.grid.put_away(state)
+}
+
+/// What the monitor at `node` shows, in a sentence.
+pub fn Live.dial_text(live: Live, node: u64) -> str {
+    let item: u64 = live.grid.graph.nodes[node].watch
+    if item == 0u64 {
+        return "Shows nothing yet."
+    }
+    let state: u64 = live.grid.graph.nets[live.grid.graph.nodes[node].net].state
+    "${live.names.label(item)}: ${amount_exact(live.stuff_of(item), live.grid.states[state].ledger.count(item))}${if live.grid.graph.nodes[node].locked { ", locked" } else { "" }}"
+}
+
+/// What the clicks on the monitor at `node` do now.
+pub fn Grid.dial_help(g: Grid, node: u64) -> str {
+    let watch: u64 = g.graph.nodes[node].watch
+    let locked: bool = g.graph.nodes[node].locked
+    if watch == 0u64 && !locked {
+        return g.graph.nodes[node].kind.usage()
+    }
+    let keep: str = if locked { "Sneak and right-click with an empty hand to unlock it" } else { "An empty hand clears it, or locks it while sneaking" }
+    if g.graph.nodes[node].kind == Kind.Dial || watch == 0u64 {
+        keep
+    } else if g.fluids.contains(watch) {
+        "Left-click fills a bucket, right-click empties one. ${keep}"
+    } else if locked {
+        "Left-click takes a stack, right-click puts in what you hold, or with an empty hand all of it. Sneak to unlock it"
+    } else {
+        "Left-click takes a stack, right-click puts more in. ${keep}"
+    }
+}
+
+/// What is drawn on one screen in the world, worked out once a tick: an item over a text.
+pub struct Face {
+    /// The plain item to draw, or 0 for none, and Marrow's number for its data or 0.
+    pub icon: u64
+    pub meta: u32
+    pub text: str
+    /// How large a pixel of the text is, in blocks.
+    pub pixel: f32
+    pub turn: [f32; 4]
+    pub icon_at: [f64; 3]
+    pub text_at: [f64; 3]
+}
+
+/// The product of two turns: `b` first, then `a`.
+priv fn turn_after(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+/// Where a point counted from the middle of a block ends up after the turn `q`.
+pub fn turned(q: [f32; 4], x: f32, y: f32, z: f32) -> [f32; 3] {
+    let p: [f32; 4] = turn_after(turn_after(q, [x, y, z, 0.0f32]), [-q[0], -q[1], -q[2], q[3]])
+    [p[0], p[1], p[2]]
+}
+
+/// Largest and widest that the amount is written, in blocks: a pixel of it, and all of it.
+priv const DIAL_PIXEL: f32 = 0.0215f32
+priv const DIAL_TEXT_W: f32 = 0.57f32
+/// Size of the item on a monitor, in blocks.
+priv const DIAL_ICON: f32 = 0.36f32
+
+/// The face of a monitor at `pos` that shows `icon` with the data `meta`, and `text` below it, `w`
+/// pixels wide.
+pub fn Face.new(pos: Pos, icon: u64, meta: u32, text: str, w: f32) -> Face {
+    // Just in front of the glass.
+    Face.at(pos, 0.503f32, 0.085f32, -0.2f32, icon, meta, text, DIAL_PIXEL.min(DIAL_TEXT_W / w.max(1.0f32)))
+}
+
+/// A face on the side of the block that `pos` names, `out` from its middle, with the item and the text so far
+/// above that, all in blocks. `pixel` is the size of one of the text.
+pub fn Face.at(pos: Pos, out: f32, icon_up: f32, text_up: f32, icon: u64, meta: u32, text: str, pixel: f32) -> Face {
+    // Everything is built facing north, so its right is at the west.
+    let turn: [f32; 4] = face_turn(pos.side)
+    let at: [f32; 3] = turned(turn, 0.0f32, icon_up, -out)
+    let below: [f32; 3] = turned(turn, 0.0f32, text_up, -out)
+    let x: f64 = pos.x.to_f64() + 0.5f64
+    let y: f64 = pos.y.to_f64() + 0.5f64
+    let z: f64 = pos.z.to_f64() + 0.5f64
+    Face {
+        icon
+        meta
+        text: text.clone()
+        pixel
+        // Items and text look south by themselves.
+        turn: turn_after(turn, [0.0f32, 1.0f32, 0.0f32, 0.0f32])
+        icon_at: [x + at[0].to_f64(), y + at[1].to_f64(), z + at[2].to_f64()]
+        text_at: [x + below[0].to_f64(), y + below[1].to_f64(), z + below[2].to_f64()]
+    }
+}
+
+/// Width of an amount in pixels of the game's font, near enough: only points and gaps are narrower.
+pub fn digits_width(s: str) -> f32 {
+    let w: f32 = 0.0f32
+    for i in 0u64..s.len() {
+        w = w + (if s.byte(i) == 46u8 { 2.0f32 } else if s.byte(i) == 32u8 { 4.0f32 } else { 6.0f32 })
+    }
+    w
+}
+
+/// Lists the face of the monitor at `node` when it works and shows something.
+pub fn Live.list_dial(mut live: Live, node: u64) {
+    let item: u64 = live.grid.graph.nodes[node].watch
+    if item == 0u64 || !live.grid.graph.online(node) {
+        return
+    }
+    let state: u64 = live.grid.graph.nets[live.grid.graph.nodes[node].net].state
+    let stuff: Stuff = live.stuff_of(item)
+    let text: str = "${amount_brief(stuff, live.grid.states[state].ledger.count(item))}${if stuff == Stuff.Fluids { " B" } else { "" }}"
+    // The game draws items here but no fluids, so a fluid is shown as its bucket, and counted in them.
+    let meta: u32 = if live.grid.specials.find(item) is .Some(at) { live.grid.specials.list[at].meta } else { 0u32 }
+    live.dials.push(Face.new(live.grid.graph.nodes[node].pos, live.catalog.icon_of(live.grid.base(item)), meta, text, digits_width(text)))
+}
+
+/// The faces to draw in one frame.
+pub struct FaceBatch {
+    items: Vec<marrow.WorldItemInstance>
+    texts: marrow.WorldTextBuilder
+}
+
+/// Nothing to draw.
+pub fn FaceBatch.new() -> FaceBatch {
+    FaceBatch { items: Vec.new<marrow.WorldItemInstance>(), texts: marrow.WorldTextBuilder.new() }
+}
+
+/// Adds a face, with its item `size` blocks wide and its text in the colour `rgba`.
+pub fn FaceBatch.add(mut b: FaceBatch, f: Face, size: f32, rgba: u32) {
+    if f.icon != 0u64 {
+        b.items.push(marrow.WorldItemInstance {
+            meta_id: f.meta
+            display_ctx: marrow.ITEM_DISPLAY_GUI
+            quat: f.turn
+            // As flat as a picture.
+            scale: [size, size, 0.004f32]
+            flags: marrow.WORLD_ITEM_FLAG_FULLBRIGHT | marrow.WORLD_ITEM_FLAG_FLAT_LIGHT
+            ..marrow.WorldItemInstance.at(f.icon, f.icon_at[0], f.icon_at[1], f.icon_at[2])
+        })
+    }
+    let _: bool = b.texts.push(f.text, f.text_at, f.turn, f.pixel, rgba, marrow.WORLD_TEXT_ALIGN_CENTER | marrow.WORLD_TEXT_FLAG_VCENTER | marrow.WORLD_TEXT_FLAG_FULLBRIGHT | marrow.WORLD_TEXT_FLAG_POLYGON_OFFSET, 15u8, 15u8)
+}
+
+/// Draws them.
+pub fn FaceBatch.draw(b: FaceBatch) needs { marrow.Gpu } {
+    if !b.items.is_empty() {
+        let _: u32 = marrow.Gpu.world_item_draw(b.items.view_of())
+    }
+    if !b.texts.cmds.is_empty() {
+        let _: u32 = marrow.Gpu.world_text_draw(b.texts.cmds.view_of(), b.texts.pool.view_of())
+    }
+}
+
+/// Draws the item and the amount on every monitor near the player.
+pub fn Live.draw_dials(live: Live) needs { marrow.Gpu } {
+    let batch: FaceBatch = FaceBatch.new()
+    for f in live.dials {
+        batch.add(f, DIAL_ICON, 0xFFFFFFFFu32)
+    }
+    batch.draw()
+}

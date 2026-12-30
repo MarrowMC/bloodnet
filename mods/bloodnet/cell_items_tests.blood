@@ -1,0 +1,58 @@
+namespace bloodnet
+
+priv fn stack_held(path: str, aux: u64) -> Held {
+    Held { item: id_of(path), count: 1u64, aux }
+}
+
+test "every cell size has its own item, for items and for fluids" {
+    assert cell_kind_of(id_of("item_cell_1k")) == .Some((0u8, Stuff.Items))
+    assert cell_kind_of(id_of("item_cell_256k")) == .Some((4u8, Stuff.Items))
+    assert cell_kind_of(id_of("fluid_cell_16k")) == .Some((2u8, Stuff.Fluids))
+    assert cell_kind_of(id_of("lattice")) == .None
+    assert plain_item_label("fluid_cell_64k") == "64k Fluid Cell"
+    assert plain_item_stack("item_cell_4k") == 1u16 && plain_item_stack("cell_housing") == 64u16
+}
+
+test "a new cell gets a record when it is first used and a used one keeps its own" {
+    let g: Grid = Grid.unmetered()
+    let .Cell { id } = g.cell_in(stack_held("item_cell_4k", 0u64)) else { assert false; return }
+    g.cells[0u64].force(77u64, 5u64)
+    let aux: u64 = Carried { what: CARRY_CELL, id }.meta().to_u64()
+    assert g.cell_in(stack_held("item_cell_4k", aux)) == CellFound.Cell { id }
+    assert g.cells.len() == 1u64
+}
+
+test "a cell that is not known here is turned away" {
+    let g: Grid = Grid.unmetered()
+    let id: u64 = g.new_cell(1u8, Stuff.Items)
+    let aux: u64 = Carried { what: CARRY_CELL, id }.meta().to_u64()
+    // The game's own data number, a record that does not exist, and one of another size.
+    assert g.cell_in(stack_held("item_cell_4k", 12u64)) == CellFound.Unknown
+    assert g.cell_in(stack_held("item_cell_4k", aux + 1u64)) == CellFound.Unknown
+    assert g.cell_in(stack_held("item_cell_1k", aux)) == CellFound.Unknown
+    assert g.cell_in(stack_held("lattice", 0u64)) == CellFound.Other
+}
+
+test "a blank cell goes back to being a plain item" {
+    let g: Grid = Grid.unmetered()
+    let a: u64 = g.new_cell(0u8, Stuff.Items)
+    let b: u64 = g.new_cell(0u8, Stuff.Items)
+    g.cells[1u64].force(77u64, 5u64)
+    assert g.retire_blank(a) && !g.retire_blank(b)
+    assert g.cells.len() == 1u64 && g.cells[0u64].id == b
+    assert g.cells[0u64].lines() == ["9 of 1,024 bytes", "1 of 63 types"]
+}
+
+test "a View Cell is kept and carried like a storage cell" {
+    let g: Grid = Grid.unmetered()
+    let .Cell { id } = g.cell_in(stack_held("view_cell", 0u64)) else { assert false; return }
+    assert g.cells[0u64].view && g.cells[0u64].item() == id_of("view_cell") && g.cells[0u64].is_blank()
+    let aux: u64 = Carried { what: CARRY_CELL, id }.meta().to_u64()
+    assert g.cell_in(stack_held("view_cell", aux)) == CellFound.Cell { id }
+    assert g.known_cell(stack_held("view_cell", aux)) == .Some(id) && g.known_cell(stack_held("view_cell", 0u64)) is .None
+    // The number of a View Cell on a storage cell's item is not that cell.
+    assert g.cell_in(stack_held("item_cell_1k", aux)) == CellFound.Unknown
+    assert card_of(id_of("card_fuzzy")) == .Some(Card.Fuzzy) && card_of(id_of("lattice")) is .None
+    let .Some(back) = Grid.decode(g.encode().view_of()) else { assert false; return }
+    assert back.cells[0u64].view
+}

@@ -1,0 +1,38 @@
+namespace bloodnet
+
+// The lit lines of the smart cables: one for each channel, or on a Dense Smart Cable for each four.
+// Where cables carry more channels than usual each line stands for more of them.
+
+/// Lines a smart cable has room for.
+pub const LINES_MAX: u64 = 8u64
+
+/// How many channels the arm of the cable at node `at` towards `face` carries: those of what it
+/// leads to, or its own where it leads back to the Controller. Two cables side by side that take
+/// different ways there have none between them. An ad-hoc network has no ways, so there every
+/// arm shows the channels of the whole network.
+pub fn Graph.arm_channels(g: Graph, at: u64, face: u8) -> u64 {
+    let beyond: u64 = g.across(at, face)
+    let next: u64 = if beyond != NONE { beyond } else { g.part_on(at, face) }
+    if next == NONE {
+        0u64
+    } else if g.nets[g.nodes[at].net].hearts == 0u64 {
+        g.nodes[at].channels
+    } else if g.nodes[next].parent == at {
+        g.nodes[next].channels
+    } else if g.nodes[at].parent == next {
+        g.nodes[at].channels
+    } else {
+        0u64
+    }
+}
+
+/// The number of lines lit on that arm. None while the network is not running.
+pub fn Graph.arm_lines(g: Graph, at: u64, face: u8) -> u64 {
+    let kind: Kind = g.nodes[at].kind
+    if !kind.is_smart() || !g.online(at) {
+        return 0u64
+    }
+    let limit: u64 = g.tuning.channels_of(kind)
+    let whole: u64 = if limit == 0u64 { Tuning.usual().channels_of(kind) } else { limit }
+    least((g.arm_channels(at, face) * LINES_MAX + whole - 1u64) / whole, LINES_MAX)
+}

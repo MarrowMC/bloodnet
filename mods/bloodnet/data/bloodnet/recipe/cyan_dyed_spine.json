@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "group": "bloodnet:dyed_spine",
+  "pattern": [
+    "CCC",
+    "CDC",
+    "CCC"
+  ],
+  "key": {
+    "C": "#bloodnet:spine",
+    "D": "minecraft:cyan_dye"
+  },
+  "result": {
+    "id": "bloodnet:cyan_dyed_spine",
+    "count": 8
+  }
+}

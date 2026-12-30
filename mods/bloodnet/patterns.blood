@@ -1,0 +1,232 @@
+namespace bloodnet
+
+/// What a pattern describes.
+@derive(Copy, Eq)
+pub enum PatternKind {
+    /// A crafting table recipe. An Assembler carries it out.
+    Crafting,
+    /// A stonecutter recipe. An Assembler carries it out.
+    Stonecutting,
+    /// A smithing table recipe. An Assembler carries it out.
+    Smithing,
+    /// Any machine: push these in, and at some point those come back.
+    Processing,
+}
+
+/// Slots of a crafting pattern.
+pub const GRID_SLOTS: u64 = 9u64
+/// Most ingredients, and most results, a processing pattern can list.
+pub const PROCESS_INPUTS: u64 = 81u64
+pub const PROCESS_OUTPUTS: u64 = 27u64
+
+/// Stable number for a pattern kind, used in save data. Never reuse one.
+pub fn PatternKind.code(k: PatternKind) -> u8 {
+    match k {
+        .Crafting => 1u8,
+        .Stonecutting => 2u8,
+        .Smithing => 4u8,
+        .Processing => 3u8,
+    }
+}
+
+/// The pattern kind saved as `code`, if there is one.
+pub fn PatternKind.from_code(code: u8) -> Option<PatternKind> {
+    match code {
+        1u8 => .Some(PatternKind.Crafting),
+        2u8 => .Some(PatternKind.Stonecutting),
+        3u8 => .Some(PatternKind.Processing),
+        4u8 => .Some(PatternKind.Smithing),
+        _ => .None,
+    }
+}
+
+/// The name shown to players.
+pub fn PatternKind.label(k: PatternKind) -> str {
+    match k {
+        .Crafting => "Crafting",
+        .Stonecutting => "Stonecutting",
+        .Smithing => "Smithing",
+        .Processing => "Processing",
+    }
+}
+
+/// One ingredient of a pattern.
+pub struct Line {
+    /// The item that was put on the pattern.
+    pub item: u64
+    /// How many one craft uses.
+    pub count: u64
+    /// Other items that do as well, when the pattern allows substitutes.
+    pub others: Vec<u64>
+}
+
+/// A recipe written on a pattern item. The item carries only the pattern's id. A pattern never
+/// changes once it is written, so the same recipe always gets the same id.
+pub struct Pattern {
+    pub id: u64
+    pub kind: PatternKind
+    /// The slots as they were filled in, empty ones included, to show and edit the pattern.
+    pub slots: Vec<Stack>
+    /// True when other items may stand in for the ingredients, as far as the recipe allows.
+    pub swaps: bool
+    /// The ingredients of one craft, the same items added up.
+    pub inputs: Vec<Line>
+    /// What one craft gives. The first is what the pattern is for.
+    pub outputs: Vec<Stack>
+}
+
+/// True for the kinds an Assembler carries out.
+pub fn Pattern.assembled(p: Pattern) -> bool {
+    p.kind != PatternKind.Processing
+}
+
+/// True for a crafting pattern that takes the fluid in place of a full bucket: it asks for something
+/// that lies in none of its squares.
+pub fn Pattern.pours(p: Pattern) -> bool {
+    if p.kind != PatternKind.Crafting {
+        return false
+    }
+    for l in p.inputs {
+        let laid: bool = false
+        for s in p.slots {
+            laid = laid || s.item == l.item
+        }
+        if !laid {
+            return true
+        }
+    }
+    false
+}
+
+/// The crafting pattern `p` with the fluid in place of every full bucket, which then leaves no empty
+/// one behind. Nothing when there is no bucket of a fluid in it.
+pub fn Pattern.poured(p: Pattern, c: Catalog) -> Option<Pattern> {
+    if p.kind != PatternKind.Crafting {
+        return .None
+    }
+    let inputs: Vec<Line> = Vec.new<Line>()
+    let saved: u64 = 0u64
+    let any: bool = false
+    for l in p.inputs {
+        let fluid: u64 = c.fluid_of_bucket(l.item)
+        if fluid == 0u64 {
+            inputs.push(l.clone())
+            continue
+        }
+        any = true
+        inputs.push(Line { item: fluid, count: l.count * BUCKET, others: Vec.new<u64>() })
+        saved = saved + (if left_behind(l.item) == empty_bucket() { l.count } else { 0u64 })
+    }
+    if !any {
+        return .None
+    }
+    let outputs: Vec<Stack> = [p.outputs[0u64]]
+    for i in 1u64..p.outputs.len() {
+        let o: Stack = p.outputs[i]
+        let count: u64 = if o.item == empty_bucket() { minus(o.count, saved) } else { o.count }
+        if count > 0u64 {
+            outputs.push(Stack { item: o.item, count })
+        }
+    }
+    .Some(Pattern { id: 0u64, kind: p.kind, slots: p.slots.clone(), swaps: p.swaps, inputs: move inputs, outputs: move outputs })
+}
+
+/// How many of `item` one craft gives.
+pub fn Pattern.yields(p: Pattern, item: u64) -> u64 {
+    let sum: u64 = 0u64
+    for o in p.outputs {
+        if o.item == item {
+            sum = sum + o.count
+        }
+    }
+    sum
+}
+
+/// Adds up slots into ingredient lines. `options[i]` lists what else fits in slot `i`; slots
+/// that hold the same item and take the same others share a line.
+pub fn lines_of(slots: Vec<Stack>, options: Vec<Vec<u64>>) -> Vec<Line> {
+    let out: Vec<Line> = Vec.new<Line>()
+    for i in 0u64..slots.len() {
+        let st: Stack = slots[i]
+        if st.item == 0u64 || st.count == 0u64 {
+            continue
+        }
+        let others: Vec<u64> = Vec.new<u64>()
+        if i < options.len() {
+            for o in options[i] {
+                if o != st.item {
+                    others.push(o)
+                }
+            }
+        }
+        let at: u64 = NONE
+        for l in 0u64..out.len() {
+            if out[l].item == st.item && out[l].others == others {
+                at = l
+                break
+            }
+        }
+        if at == NONE {
+            out.push(Line { item: st.item, count: st.count, others: move others })
+        } else {
+            out[at].count = out[at].count + st.count
+        }
+    }
+    out
+}
+
+/// Every pattern ever written. Items point into it by id, so nothing is forgotten.
+pub struct PatternBook {
+    pub all: Vec<Pattern>
+    pub slot: Map<u64, u64>
+    /// For a pattern that pours fluids, the same one with buckets, and the other way round. A network
+    /// falls back on the buckets when it runs out of the fluid.
+    pub twin: Map<u64, u64>
+    /// Id the next new pattern gets.
+    pub next: u64
+}
+
+/// A book with no patterns.
+pub fn PatternBook.new() -> PatternBook {
+    PatternBook { all: Vec.new<Pattern>(), slot: Map.new<u64, u64>(), twin: Map.new<u64, u64>(), next: 1u64 }
+}
+
+/// Index in `all` of the pattern `id`, if there is one.
+pub fn PatternBook.find(b: PatternBook, id: u64) -> Option<u64> {
+    b.slot.lookup(id)
+}
+
+/// Adds a pattern that already has an id, as when a save is read.
+pub fn PatternBook.put(mut b: PatternBook, move p: Pattern) {
+    if p.id == 0u64 || b.slot.contains(p.id) {
+        return
+    }
+    b.next = most(b.next, p.id + 1u64)
+    if p.pours() {
+        for old in b.all {
+            if old.kind == p.kind && old.swaps == p.swaps && old.slots == p.slots && !old.pours() {
+                b.twin.insert(p.id, old.id)
+                b.twin.insert(old.id, p.id)
+            }
+        }
+    }
+    b.slot.insert(p.id, b.all.len())
+    b.all.push(move p)
+}
+
+/// Writes a pattern and returns its id: the id it had before if the same one was written once.
+/// Returns 0 for a pattern that has no ingredients or no result.
+pub fn PatternBook.write(mut b: PatternBook, move p: Pattern) -> u64 {
+    if p.inputs.is_empty() || p.outputs.is_empty() || p.outputs[0u64].item == 0u64 {
+        return 0u64
+    }
+    for old in b.all {
+        if old.kind == p.kind && old.swaps == p.swaps && old.slots == p.slots && old.outputs == p.outputs && old.pours() == p.pours() {
+            return old.id
+        }
+    }
+    let id: u64 = b.next
+    p.id = id
+    b.put(move p)
+    id
+}

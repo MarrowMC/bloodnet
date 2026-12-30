@@ -1,0 +1,103 @@
+namespace bloodnet
+
+priv fn card_at(face: u8) -> Pos {
+    Pos.at(0i32, 0i32, 64i32, 0i32).on(face)
+}
+
+/// A cable with an Import Bus on top and an Export Bus below.
+priv fn two_buses() -> Grid {
+    let g: Grid = Grid.new()
+    assert g.place(card_at(FACE_UP).block(), Kind.Capillary)
+    assert g.place(card_at(FACE_UP), Kind.Intake)
+    assert g.place(card_at(FACE_DOWN), Kind.Outlet)
+    g
+}
+
+test "every card has a number, a name and an item of its own" {
+    let cards: Vec<Upgrade> = all_upgrades()
+    assert cards.len() == UPGRADES
+    for i in 0u64..cards.len() {
+        assert cards[i].code() == i
+        assert upgrade_of(id_of(cards[i].path())) == .Some(cards[i])
+        assert plain_item_label(cards[i].path()) == cards[i].label()
+    }
+    assert upgrade_of(id_of("lattice")) is .None
+}
+
+test "a bus holds five cards, and no more than four of them are Acceleration Cards" {
+    let n: Node = Node.new(card_at(FACE_UP), Kind.Intake)
+    let plan: CardPlan = Kind.Intake.card_plan()
+    assert bus_step(0u64) == 1u64 && n.bus.list.len() == 18u64
+    assert n.upgrades.room(plan, Upgrade.Speed) == 4u64 && n.upgrades.room(plan, Upgrade.Capacity) == 5u64
+    assert n.upgrades.room(plan, Upgrade.Energy) == 0u64
+    n.set_cards(Upgrade.Speed, 4u64)
+    assert bus_step(n.upgrades.count(Upgrade.Speed)) == 96u64
+    assert n.upgrades.room(plan, Upgrade.Speed) == 0u64 && n.upgrades.room(plan, Upgrade.Capacity) == 1u64
+    n.set_cards(Upgrade.Speed, 0u64)
+    n.set_cards(Upgrade.Capacity, 5u64)
+    assert n.bus.list.len() == 63u64 && n.upgrades.room(plan, Upgrade.Speed) == 0u64
+    assert n.upgrades.total() == 5u64 && n.upgrades.each().len() == 5u64
+    assert Kind.Heart.card_plan().slots == 0u64
+}
+
+test "a filter that shrinks keeps what still finds a slot" {
+    let n: Node = Node.new(card_at(FACE_UP), Kind.Outlet)
+    n.set_cards(Upgrade.Capacity, 1u64)
+    assert n.bus.set(0u64, 11u64) == 0u64 && n.bus.set(20u64, 22u64) == 20u64 && n.bus.set(26u64, 33u64) == 26u64
+    n.set_cards(Upgrade.Capacity, 0u64)
+    assert n.bus.list.len() == 18u64 && n.bus.lists(11u64) && n.bus.lists(22u64) && n.bus.lists(33u64)
+}
+
+test "the cards of a bus and the slots they add are in the save, with a filter or without" {
+    for full in [false, true] {
+        let g: Grid = two_buses()
+        let outlet: u64 = g.graph.find(card_at(FACE_DOWN)) ?? NONE
+        g.graph.nodes[outlet].set_cards(Upgrade.Speed, 3u64)
+        g.graph.nodes[outlet].set_cards(Upgrade.Capacity, 2u64)
+        if full {
+            assert g.graph.nodes[outlet].bus.set(35u64, 777u64) == 35u64
+        }
+        let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+        let n: Node = back.graph.nodes[back.graph.find(card_at(FACE_DOWN)) ?? NONE]
+        assert n.upgrades.count(Upgrade.Speed) == 3u64 && n.upgrades.count(Upgrade.Capacity) == 2u64
+        assert n.bus.list.len() == 36u64 && n.bus.list[35u64] == (if full { 777u64 } else { 0u64 })
+        assert back.graph.nodes[back.graph.find(card_at(FACE_UP)) ?? NONE].upgrades.total() == 0u64
+    }
+}
+
+test "a bus from an older save keeps its cards and the slots they add" {
+    let n: Node = Node.new(card_at(FACE_UP), Kind.Outlet)
+    // What such a save has for a bus: 127 and its cards, then slot 26 with a fluid in it.
+    let old: Vec<u8> = [127u8]
+    old.push_u64_le(4u64 | (1u64 << 8u64))
+    old.push(26u8 | 128u8)
+    old.push_u64_le(777u64)
+    let fluids: Map<u64, bool> = Map.new<u64, bool>()
+    assert n.decode_bus(old.view_of(), mut fluids) == .Some(true)
+    assert n.upgrades.count(Upgrade.Speed) == 4u64 && n.upgrades.count(Upgrade.Capacity) == 1u64
+    assert n.bus.list.len() == 27u64 && n.bus.list[26u64] == 777u64 && fluids.contains(777u64)
+}
+
+test "more cards in a save than fit are cut down to what fits" {
+    let n: Node = Node.new(card_at(FACE_UP), Kind.Intake)
+    assert n.decode_cards([0u8, 9u8, 1u8, 9u8, 200u8, 1u8, 6u8, 2u8]) == .Some(true)
+    assert n.upgrades.count(Upgrade.Speed) == 4u64 && n.upgrades.count(Upgrade.Capacity) == 1u64
+    assert n.upgrades.total() == 5u64
+}
+
+test "a bus that is taken off drops itself and its cards" {
+    let live: Live = live_fresh()
+    live.grid = two_buses()
+    let at: u64 = live.grid.graph.find(card_at(FACE_UP)) ?? NONE
+    live.grid.graph.nodes[at].set_cards(Upgrade.Speed, 2u64)
+    live.grid.graph.nodes[at].set_cards(Upgrade.Capacity, 1u64)
+    live.take_off(card_at(FACE_UP), false)
+    let quick: u64 = 0u64
+    for d in live.drops {
+        assert d.pos == card_at(FACE_UP)
+        if d.item == id_of("card_acceleration") {
+            quick = quick + 1u64
+        }
+    }
+    assert live.drops.len() == 4u64 && quick == 2u64
+}

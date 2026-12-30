@@ -1,0 +1,576 @@
+namespace bloodnet
+
+// The stack at the mouse pointer on a Terminal, and what clicks do with it.
+//
+// The stack is not taken out when it is picked up. The hand only remembers where it still lies, in
+// storage or in a slot of the inventory, and it moves when it is put down, from the one place to
+// the other in a single step. So nothing is lost or doubled whatever happens while it is held: the
+// game stops, the network goes down, or somebody else takes the items first.
+//
+// Clicks are worked out on a copy of the inventory. Only when all of it is in the game's slots do
+// they count; otherwise the network is put back the way it was.
+
+/// Where the stack in the hand still lies.
+@derive(Copy, Eq)
+pub enum Source {
+    /// Nowhere: it is only to be shown to a square of a pattern.
+    Nowhere,
+    /// In the network's storage.
+    Network,
+    /// In this slot of the inventory, in screen order.
+    Slot { ui: u64 },
+}
+
+/// The stack at the mouse pointer. Empty when `item` is 0.
+@derive(Copy, Eq)
+pub struct Hand {
+    pub from: Source
+    pub item: u64
+    pub count: u64
+    /// What is left of its data, as in `Held`.
+    pub aux: u64
+}
+
+/// Nothing in hand.
+pub fn Hand.empty() -> Hand {
+    Hand { from: Source.Nowhere, item: 0u64, count: 0u64, aux: 0u64 }
+}
+
+/// True with nothing in hand.
+pub fn Hand.is_empty(h: Hand) -> bool {
+    h.item == 0u64
+}
+
+/// One change of the network's stock, to be able to take it back.
+@derive(Copy, Eq)
+priv struct Moved {
+    item: u64
+    count: u64
+    came_in: bool
+}
+
+/// A copy of a player's inventory with the stack in their hand, which clicks are tried out on.
+pub struct Desk {
+    /// The 36 slots in screen order.
+    pub inv: Vec<Held>
+    pub hand: Hand
+    /// What to tell the player, if there is anything.
+    pub note: str
+    priv done: Vec<Moved>
+}
+
+/// A desk with these slots and this in hand.
+pub fn Desk.new(inv: Vec<Held>, hand: Hand) -> Desk {
+    Desk { inv: inv.clone(), hand, note: "", done: Vec.new<Moved>() }
+}
+
+priv fn free_slot() -> Held {
+    Held { item: 0u64, count: 0u64, aux: 0u64 }
+}
+
+priv const NO_ROOM: str = "Your inventory has no room for that."
+
+/// Brings the hand in line with where its stack lies: some of it may be gone by now.
+pub fn Desk.check_hand(mut d: Desk, g: Grid, state: u64) {
+    let h: Hand = d.hand
+    match h.from {
+        .Nowhere => {}
+        .Network => {
+            let have: u64 = if state < g.states.len() { g.states[state].ledger.count(h.item) } else { 0u64 }
+            d.hand.count = least(h.count, have)
+            if d.hand.count == 0u64 {
+                d.hand = Hand.empty()
+            }
+        }
+        .Slot { ui } => {
+            let s: Held = d.inv[ui]
+            if s.count == 0u64 || s.item != h.item || s.aux != h.aux {
+                d.hand = Hand.empty()
+            } else {
+                d.hand.count = least(h.count, s.count)
+            }
+        }
+    }
+}
+
+/// Lets go of `n` of what is in hand, which has gone elsewhere or was put back.
+priv fn Desk.let_go(mut d: Desk, n: u64) {
+    d.hand.count = minus(d.hand.count, n)
+    if d.hand.count == 0u64 {
+        d.hand = Hand.empty()
+    }
+}
+
+/// Takes `n` out of slot `ui`.
+priv fn Desk.slot_less(mut d: Desk, ui: u64, n: u64) {
+    d.inv[ui].count = minus(d.inv[ui].count, n)
+    if d.inv[ui].count == 0u64 {
+        d.inv[ui] = free_slot()
+    }
+}
+
+/// Puts up to `n` of `item` through the device at `node` into storage. Returns how many went in.
+priv fn Desk.bring_in(mut d: Desk, mut g: Grid, node: u64, item: u64, n: u64) -> u64 {
+    let r: Receipt = g.deposit(node, item, n)
+    if r.stored > 0u64 {
+        d.done.push(Moved { item, count: r.stored, came_in: true })
+    }
+    r.stored + r.voided
+}
+
+/// Takes up to `n` of `item` through the device at `node` out of storage. Returns how many came.
+priv fn Desk.bring_out(mut d: Desk, mut g: Grid, node: u64, item: u64, n: u64) -> u64 {
+    let got: u64 = g.withdraw(node, item, n)
+    if got > 0u64 {
+        d.done.push(Moved { item, count: got, came_in: false })
+    }
+    got
+}
+
+/// Puts the network back the way it was before the clicks on this desk. Returns what found no
+/// place in it any more, which only happens when its last cell went away in between.
+pub fn Desk.undo(mut d: Desk, mut g: Grid, state: u64) -> Vec<Stack> {
+    let lost: Vec<Stack> = Vec.new<Stack>()
+    while d.done.len() > 0u64 {
+        let m: Moved = d.done[d.done.len() - 1u64]
+        d.done.truncate(d.done.len() - 1u64)
+        if m.came_in {
+            let _: u64 = g.take(state, m.item, m.count, false)
+        } else {
+            let rest: u64 = g.restore(state, m.item, m.count)
+            if rest > 0u64 {
+                lost.push(Stack { item: m.item, count: rest })
+            }
+        }
+    }
+    lost
+}
+
+/// The slot that one more `item` goes into: onto a stack of it, or else an empty one. The
+/// hotbar comes first, as everywhere.
+pub fn Desk.slot_for(d: Desk, g: Grid, item: u64) -> Option<u64> {
+    let size: u64 = g.stack_size(item)
+    let free: Option<u64> = .None
+    for i in 0u64..INV_SLOTS {
+        let ui: u64 = hand_order(i)
+        let h: Held = d.inv[ui]
+        if h.count > 0u64 && h.item == item && h.aux == 0u64 && h.count < size {
+            return .Some(ui)
+        }
+        if h.count == 0u64 && free is .None {
+            free = .Some(ui)
+        }
+    }
+    free
+}
+
+/// Half of `n`, the larger one.
+priv fn half(n: u64) -> u64 {
+    (n + 1u64) / 2u64
+}
+
+/// A click on slot `ui` of the inventory, where `one` stands for the right button: with an empty
+/// hand it takes the stack or half of it, and otherwise puts down all there is in hand or one.
+pub fn Desk.click_slot(mut d: Desk, mut g: Grid, node: u64, ui: u64, one: bool) {
+    let there: Held = d.inv[ui]
+    let h: Hand = d.hand
+    if h.from == Source.Nowhere {
+        // Something that is only shown makes way.
+        d.hand = if there.count == 0u64 { Hand.empty() } else { Hand { from: Source.Slot { ui }, item: there.item, count: if one { half(there.count) } else { there.count }, aux: there.aux } }
+        return
+    }
+    if h.from != (Source.Slot { ui }) && there.count > 0u64 && (there.item != h.item || there.aux != h.aux) {
+        d.swap_with(mut g, node, ui)
+        return
+    }
+    d.put_down(mut g, node, ui, if one { 1u64 } else { h.count })
+}
+
+/// Shares what is in hand out over the slots in `over`, one bit for each: the same number for every
+/// slot, or with `one` a single one. What does not come out even stays in hand.
+pub fn Desk.spread(mut d: Desk, mut g: Grid, node: u64, over: u64, one: bool) {
+    let slots: Vec<u64> = [ui for ui in 0u64..INV_SLOTS if (over >> ui) & 1u64 == 1u64]
+    if d.hand.from == Source.Nowhere || slots.is_empty() {
+        return
+    }
+    let each: u64 = if one { 1u64 } else { most(d.hand.count / slots.len(), 1u64) }
+    for ui in slots {
+        let there: Held = d.inv[ui]
+        let same: bool = there.count == 0u64 || (there.item == d.hand.item && there.aux == d.hand.aux)
+        if d.hand.count > 0u64 && same {
+            d.put_down(mut g, node, ui, least(each, d.hand.count))
+        }
+    }
+}
+
+/// Puts `n` of what is in hand into slot `ui`, which is empty or holds the same.
+priv fn Desk.put_down(mut d: Desk, mut g: Grid, node: u64, ui: u64, n: u64) {
+    let there: Held = d.inv[ui]
+    let h: Hand = d.hand
+    if h.from == (Source.Slot { ui }) {
+        // It never left.
+        d.let_go(n)
+        return
+    }
+    // A stack that is one already fits into an empty slot, whatever is known about its item.
+    let fits: u64 = if there.count == 0u64 { n } else { least(n, minus(g.stack_size(h.item), there.count)) }
+    if fits == 0u64 {
+        return
+    }
+    let got: u64 = match h.from {
+        .Slot { ui: from } => {
+            d.slot_less(from, fits)
+            fits
+        }
+        _ => d.bring_out(mut g, node, h.item, fits),
+    }
+    if got == 0u64 {
+        d.note = why_not_taken(g, node)
+        return
+    }
+    d.inv[ui] = Held { item: h.item, count: there.count + got, aux: h.aux }
+    d.let_go(got)
+}
+
+/// Puts all there is in hand into slot `ui`, which holds something else, and takes that in hand.
+priv fn Desk.swap_with(mut d: Desk, mut g: Grid, node: u64, ui: u64) {
+    let there: Held = d.inv[ui]
+    let h: Hand = d.hand
+    if h.from is .Slot { ui: from } {
+        if d.inv[from].count == h.count {
+            let mine: Held = d.inv[from]
+            d.inv[ui] = mine
+            d.inv[from] = there
+            d.hand = Hand { from: h.from, item: there.item, count: there.count, aux: there.aux }
+            return
+        }
+    }
+    // What lies there needs a place to wait in until it is put down.
+    let spot: Option<u64> = .None
+    for i in 0u64..INV_SLOTS {
+        if d.inv[hand_order(i)].count == 0u64 && spot is .None {
+            spot = .Some(hand_order(i))
+        }
+    }
+    let .Some(free) = spot else {
+        d.note = NO_ROOM
+        return
+    }
+    let got: u64 = match h.from {
+        .Slot { ui: from } => {
+            d.slot_less(from, h.count)
+            h.count
+        }
+        _ => d.bring_out(mut g, node, h.item, h.count),
+    }
+    if got == 0u64 {
+        d.note = why_not_taken(g, node)
+        return
+    }
+    d.inv[free] = there
+    d.inv[ui] = Held { item: h.item, count: got, aux: h.aux }
+    d.hand = Hand { from: Source.Slot { ui: free }, item: there.item, count: there.count, aux: there.aux }
+}
+
+/// Why nothing came out of storage through the device at `node`.
+priv fn why_not_taken(g: Grid, node: u64) -> str {
+    if !g.graph.online(node) {
+        return g.offline_text(node)
+    }
+    "The network is out of energy for now. An Energy Cell smooths this out."
+}
+
+/// A click on the list of what the network has. `item` is the one under the mouse, or 0 beside
+/// them all, `one` stands for the right button and `quick` for Shift. With an empty hand it takes a
+/// stack or half of one, and with something in hand it puts all of that or one into storage. A
+/// bucket pours its fluid out, or fills up when it is clicked on one.
+pub fn Desk.click_list(mut d: Desk, mut g: Grid, c: Catalog, node: u64, item: u64, one: bool, quick: bool) {
+    let h: Hand = d.hand
+    let fluid: bool = item != 0u64 && (g.fluids.contains(item) || c.is_fluid(item))
+    if h.from == Source.Nowhere {
+        d.hand = Hand.empty()
+        if item == h.item {
+            return
+        }
+        if fluid {
+            d.fill_bucket(mut g, c, node, item, quick)
+        } else if item != 0u64 {
+            d.pick_up(g, node, item, one, quick)
+        }
+        return
+    }
+    if quick && one && h.from == Source.Network && h.item == item {
+        // One more onto what is in hand.
+        d.pick_up(g, node, item, one, quick)
+        return
+    }
+    let full: u64 = c.fluid_of_bucket(h.item)
+    if full != 0u64 && h.aux == 0u64 && (one || fluid) {
+        d.pour_bucket(mut g, node, full)
+        return
+    }
+    if fluid && h.item == empty_bucket() && h.aux == 0u64 {
+        d.fill_bucket(mut g, c, node, item, quick)
+        return
+    }
+    d.put_in(mut g, node, if one { 1u64 } else { h.count })
+}
+
+/// Takes a stack of `item` from storage in hand, or half of one, or one more.
+priv fn Desk.pick_up(mut d: Desk, g: Grid, node: u64, item: u64, one: bool, quick: bool) {
+    if !g.graph.online(node) {
+        d.note = g.offline_text(node)
+        return
+    }
+    let have: u64 = g.states[g.graph.nets[g.graph.nodes[node].net].state].ledger.count(item)
+    let size: u64 = g.stack_size(item)
+    let held: u64 = if quick && one { d.hand.count } else { 0u64 }
+    let n: u64 = if quick && one { least(held + 1u64, least(size, have)) } else if one { half(least(size, have)) } else { least(size, have) }
+    // An item that is not there can still be shown to a square of a pattern.
+    d.hand = if n == 0u64 { Hand { from: Source.Nowhere, item, count: 0u64, aux: 0u64 } } else { Hand { from: Source.Network, item, count: n, aux: 0u64 } }
+}
+
+/// Puts `n` of what is in hand into storage. What came from there is just let go of.
+priv fn Desk.put_in(mut d: Desk, mut g: Grid, node: u64, n: u64) {
+    let h: Hand = d.hand
+    match h.from {
+        .Nowhere => { d.hand = Hand.empty() }
+        // It never left.
+        .Network => d.let_go(n),
+        .Slot { ui } => {
+            let item: u64 = g.number_in(Held { item: h.item, count: h.count, aux: h.aux })
+            if item == 0u64 {
+                d.note = TOO_MUCH_DATA
+                return
+            }
+            let moved: u64 = d.bring_in(mut g, node, item, n)
+            if moved == 0u64 {
+                d.note = why_not_stored(g, node, item)
+                return
+            }
+            d.slot_less(ui, moved)
+            d.let_go(moved)
+        }
+    }
+}
+
+/// Milk and the like are no fluids; this is the one plain bucket.
+pub fn empty_bucket() -> u64 {
+    marrow.channel_hash("minecraft:bucket")
+}
+
+/// Pours the bucket in hand, which has `fluid` in it, into storage. All of it goes in or nothing.
+pub fn Desk.pour_bucket(mut d: Desk, mut g: Grid, node: u64, fluid: u64) {
+    let h: Hand = d.hand
+    let empty: u64 = empty_bucket()
+    g.fluids.insert(fluid, true)
+    if g.intake_want(node, fluid, BUCKET) < BUCKET {
+        d.note = why_not_poured(g, node, fluid)
+        return
+    }
+    let from: Source = h.from
+    if from == Source.Nowhere {
+        d.hand = Hand.empty()
+        return
+    }
+    // The empty one takes the place of the full one; out of a stack, or out of storage, it needs a
+    // place of its own.
+    let to: Option<u64> = .None
+    if from is .Slot { ui } {
+        if d.inv[ui].count == 1u64 {
+            to = .Some(ui)
+        }
+    }
+    if to is .None {
+        to = d.slot_for(g, empty)
+    }
+    let .Some(at) = to else {
+        d.note = NO_ROOM
+        return
+    }
+    let whole: bool = if from == Source.Network { d.bring_out(mut g, node, h.item, 1u64) == 1u64 } else { true }
+    if !whole || d.bring_in(mut g, node, fluid, BUCKET) < BUCKET {
+        // Too little energy: nothing moves.
+        let _: Vec<Stack> = d.undo(mut g, g.graph.nets[g.graph.nodes[node].net].state)
+        d.note = why_not_taken(g, node)
+        return
+    }
+    if from is .Slot { ui } {
+        d.slot_less(ui, 1u64)
+    }
+    d.inv[at] = Held { item: empty, count: d.inv[at].count + 1u64, aux: 0u64 }
+    d.hand = Hand { from: Source.Slot { ui: at }, item: empty, count: 1u64, aux: 0u64 }
+}
+
+/// Fills a bucket with `fluid` out of storage: the one in hand, or else one from storage, or else
+/// one the player carries. It ends up in hand, or with `quick` just in the inventory.
+pub fn Desk.fill_bucket(mut d: Desk, mut g: Grid, c: Catalog, node: u64, fluid: u64, quick: bool) {
+    let empty: u64 = empty_bucket()
+    let full: u64 = c.icon_of(fluid)
+    if !g.graph.online(node) {
+        d.note = g.offline_text(node)
+        return
+    }
+    if full == fluid {
+        d.note = "There is no bucket for this fluid."
+        return
+    }
+    let state: u64 = g.graph.nets[g.graph.nodes[node].net].state
+    if g.states[state].ledger.count(fluid) < BUCKET {
+        d.note = "There is less than a bucket of it."
+        return
+    }
+    let from: Source = Source.Nowhere
+    if d.hand.item == empty {
+        from = d.hand.from
+    } else if g.states[state].ledger.count(empty) > 0u64 {
+        from = Source.Network
+    } else {
+        for ui in 0u64..INV_SLOTS {
+            if d.inv[ui].count > 0u64 && d.inv[ui].item == empty && d.inv[ui].aux == 0u64 {
+                from = Source.Slot { ui }
+            }
+        }
+    }
+    if from == Source.Nowhere {
+        d.note = "That takes an empty bucket, in storage or in your inventory."
+        return
+    }
+    // The full bucket takes the place of a single empty one; otherwise it needs a slot.
+    let to: Option<u64> = .None
+    if from is .Slot { ui } {
+        if d.inv[ui].count == 1u64 {
+            to = .Some(ui)
+        }
+    }
+    if to is .None {
+        for i in 0u64..INV_SLOTS {
+            if d.inv[hand_order(i)].count == 0u64 && to is .None {
+                to = .Some(hand_order(i))
+            }
+        }
+    }
+    let .Some(at) = to else {
+        d.note = NO_ROOM
+        return
+    }
+    let got: u64 = d.bring_out(mut g, node, fluid, BUCKET)
+    if got < BUCKET {
+        // Too little energy for a whole bucket: nothing moves.
+        let _: Vec<Stack> = d.undo(mut g, state)
+        d.note = why_not_taken(g, node)
+        return
+    }
+    match from {
+        .Slot { ui } => d.slot_less(ui, 1u64),
+        _ => {
+            if d.bring_out(mut g, node, empty, 1u64) == 0u64 {
+                let _: Vec<Stack> = d.undo(mut g, state)
+                d.note = why_not_taken(g, node)
+                return
+            }
+        }
+    }
+    d.inv[at] = Held { item: full, count: 1u64, aux: 0u64 }
+    let more: bool = d.hand.item == empty && d.hand.count > 1u64
+    if more {
+        // The rest of a stack of empty ones stays in hand.
+        d.let_go(1u64)
+    } else if !quick {
+        d.hand = Hand { from: Source.Slot { ui: at }, item: full, count: 1u64, aux: 0u64 }
+    } else {
+        d.hand = Hand.empty()
+    }
+}
+
+/// Hands the stack in hand over for good, because the screen it was held on closed. What came from
+/// storage goes into the inventory as far as there is room; the rest never left.
+pub fn Desk.settle(mut d: Desk, mut g: Grid, node: u64) {
+    let h: Hand = d.hand
+    d.hand = Hand.empty()
+    if h.from != Source.Network {
+        return
+    }
+    let size: u64 = g.stack_size(h.item)
+    let left: u64 = h.count
+    while left > 0u64 {
+        let .Some(ui) = d.slot_for(g, h.item) else { return }
+        let have: u64 = d.inv[ui].count
+        let got: u64 = d.bring_out(mut g, node, h.item, least(left, size - have))
+        if got == 0u64 {
+            return
+        }
+        d.inv[ui] = Held { item: h.item, count: have + got, aux: 0u64 }
+        left = left - got
+    }
+}
+
+/// Puts the stack in slot `ui` through the device at `node` into storage. A full bucket of `item`,
+/// the fluid that is wanted there, is poured out.
+pub fn Desk.store_slot(mut d: Desk, mut g: Grid, c: Catalog, node: u64, ui: u64, item: u64) {
+    let h: Held = d.inv[ui]
+    d.hand = Hand { from: Source.Slot { ui }, item: h.item, count: h.count, aux: h.aux }
+    d.click_list(mut g, c, node, item, false, false)
+    d.hand = Hand.empty()
+}
+
+/// Puts every stack of `item` into storage, or every full bucket of it, until no more goes in.
+pub fn Desk.store_every(mut d: Desk, mut g: Grid, c: Catalog, node: u64, item: u64) {
+    let any: bool = false
+    for i in 0u64..INV_SLOTS {
+        let h: Held = d.inv[i]
+        // Buckets that are full can lie in one stack only when another mod lets them.
+        let same: bool = g.number_in(h) == item || c.fluid_of_bucket(h.item) == item
+        if h.count == 0u64 || !same {
+            continue
+        }
+        any = true
+        d.store_slot(mut g, c, node, i, item)
+        if d.note.len() > 0u64 {
+            return
+        }
+    }
+    if !any {
+        d.note = "You carry none of it."
+    }
+}
+
+/// Takes a stack of `item` out of storage into the inventory, or just one, or for a fluid a
+/// bucket of it.
+pub fn Desk.fetch(mut d: Desk, mut g: Grid, c: Catalog, node: u64, item: u64, one: bool) {
+    d.hand = Hand.empty()
+    if g.fluids.contains(item) || c.is_fluid(item) {
+        d.fill_bucket(mut g, c, node, item, true)
+        return
+    }
+    if !g.graph.online(node) {
+        d.note = g.offline_text(node)
+        return
+    }
+    let have: u64 = g.states[g.graph.nets[g.graph.nodes[node].net].state].ledger.count(item)
+    if have == 0u64 {
+        d.note = "There is none of it in storage."
+        return
+    }
+    if d.slot_for(g, item) is .None {
+        d.note = NO_ROOM
+        return
+    }
+    d.hand = Hand { from: Source.Network, item, count: if one { 1u64 } else { least(g.stack_size(item), have) }, aux: 0u64 }
+    let before: u64 = d.done.len()
+    d.settle(mut g, node)
+    if d.done.len() == before {
+        d.note = why_not_taken(g, node)
+    }
+}
+
+/// Why the device at `node` did not take in a bucket of `fluid`.
+priv fn why_not_poured(g: Grid, node: u64, fluid: u64) -> str {
+    if !g.graph.online(node) {
+        return g.offline_text(node)
+    }
+    if g.welcome(g.graph.nets[g.graph.nodes[node].net].state, fluid, BUCKET) < BUCKET {
+        return "No room for a bucket of that fluid. Add a fluid cell."
+    }
+    "The network is out of energy for now. An Energy Cell smooths this out."
+}

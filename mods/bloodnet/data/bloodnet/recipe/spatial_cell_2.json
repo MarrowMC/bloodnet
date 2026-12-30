@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "GLG",
+    "GEG",
+    "III"
+  ],
+  "key": {
+    "G": "minecraft:glass",
+    "L": "bloodnet:circuit_memory",
+    "E": "minecraft:ender_pearl",
+    "I": "minecraft:iron_ingot"
+  },
+  "result": {
+    "id": "bloodnet:spatial_cell_2",
+    "count": 1
+  }
+}

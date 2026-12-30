@@ -1,0 +1,498 @@
+namespace bloodnet
+
+/// Ticks between two tries of a CPU without a job to put away what it still holds.
+priv const CPU_EMPTY_EVERY: u64 = 5u64
+
+// Where autocrafting meets the world: looks at the machines and chests beside the Pattern
+// Providers, puts ingredients in, takes results out, and drops what has no place left.
+//
+// A container of the game is asked itself: what goes in or comes out through a side, and how much
+// of it, is the game's own answer, and a move is done at once or not at all. So nothing here
+// knows what a furnace or a chest is. What did not go in stays in the Provider.
+
+/// Providers looked at in one tick.
+priv const DOCK_PROVIDERS_MAX: u64 = 128u64
+/// Stacks dropped into the world in one tick.
+priv const DROPS_MAX: u64 = 16u64
+/// Ticks between looks for the game's recipes while they are not there yet.
+pub const BOOK_EVERY: u64 = 20u64
+/// How much room is asked for at one side.
+priv const ROOM_ASK: u64 = 4096u64
+
+/// What stands at one side of a Provider.
+@derive(Copy)
+priv enum Beside {
+    Nothing,
+    /// A container of the game: the slots that side reaches, and whether other sides differ.
+    Box(u64, bool),
+    /// Another mod's machine: the face it answers on, and what it allows there.
+    Port(u8, u8),
+    /// An Interface of another network, by its index in `Graph.nodes`.
+    Shelf(u64),
+    /// A machine of a fabrication line or a Mask Writer, by its index in `Graph.nodes`. It makes no difference which
+    /// network it is in.
+    Fab(u64),
+}
+
+/// The face opposite to `face`.
+priv fn facing(face: u8) -> u8 {
+    face ^ 1u8
+}
+
+/// What stands at side `face` of the Provider at `here`. Nothing for a block without slots, a chest
+/// whose loot was not rolled yet, and any bloodnet block but the Interface of another network and the machines of
+/// chip making.
+priv fn Grid.beside(g: Grid, here: Pos, face: u8) -> Beside needs { marrow.WorldRead } {
+    let there: Pos = here.step(face)
+    if g.graph.nook_at(there, facing(face)) is .Some(node) {
+        if g.graph.nodes[node].kind.is_fab() {
+            return if g.fab_head(node) == NONE { .Nothing } else { .Fab(node) }
+        }
+        let own: bool = if g.graph.find(here) is .Some(n) { g.graph.nodes[n].net == g.graph.nodes[node].net } else { true }
+        return if own || !g.graph.nodes[node].kind.is_interface() { .Nothing } else { .Shelf(node) }
+    }
+    if g.graph.index.contains(there) {
+        return .Nothing
+    }
+    if marrow.WorldRead.port_info(there.dim, there.x, there.y, there.z, facing(face)) is .Some(p) {
+        return if p.slot_count > 0u16 { .Box(p.slot_count.to_u64(), p.sided) } else { .Nothing }
+    }
+    let nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(here.dim, here.x, here.y, here.z, face, marrow.PORT_DOMAIN_ITEM)
+    if nb.present { .Port(nb.face, nb.access) } else { .Nothing }
+}
+
+/// Moves `delta` of `item` into the block at side `face` of `here`, or out of it when `delta` is
+/// below zero, and returns how many moved. Only asks when `ask` is set.
+priv fn shift(mut g: Grid, here: Pos, face: u8, b: Beside, item: u64, delta: i64, ask: bool) -> u64 needs { marrow.WorldWrite } {
+    let there: Pos = here.step(face)
+    let .Some(r) = g.real(item) else { return 0u64 }
+    match b {
+        .Nothing => 0u64,
+        .Shelf(node) => if delta < 0i64 { 0u64 } else { g.shelf_shift(here, node, item, to_count(delta), ask) },
+        .Fab(node) => if delta < 0i64 { g.fab_pull(node, item, to_count(0i64 - delta), ask) } else { g.fab_add(node, item, to_count(delta), ask) },
+        .Box(_, _) => {
+            let t: marrow.TransferResult = marrow.WorldWrite.storage_transfer_ex(there.dim, there.x, there.y, there.z, facing(face), marrow.STORAGE_SLOT_ANY, r.item, r.meta, delta, 0u16, ask)
+            to_count(if delta < 0i64 { 0i64 - t.moved } else { t.moved })
+        },
+        .Port(side, access) => if delta < 0i64 {
+            if (access & marrow.PORT_ACCESS_EXTRACT) == 0u8 { 0u64 } else { to_count(marrow.WorldWrite.port_extract(there.dim, there.x, there.y, there.z, side, marrow.PORT_DOMAIN_ITEM, r.item, r.meta, 0i64 - delta, ask)) }
+        } else {
+            if (access & marrow.PORT_ACCESS_INSERT) == 0u8 { 0u64 } else { to_count(marrow.WorldWrite.port_insert(there.dim, there.x, there.y, there.z, side, marrow.PORT_DOMAIN_ITEM, r.item, r.meta, delta, ask)) }
+        },
+    }
+}
+
+/// Puts `amount` of `item` from the Provider at `here` into the Interface at `node`, or only asks. One
+/// that is not set passes it straight on into the storage of its network.
+priv fn Grid.shelf_shift(mut g: Grid, here: Pos, node: u64, item: u64, amount: u64, ask: bool) -> u64 needs { marrow.WorldWrite } {
+    if !g.graph.nodes[node].bus.is_open() {
+        return g.shelf_put(node, item, amount, ask)
+    }
+    let .Some(from) = g.state_at(here) else { return 0u64 }
+    let .Some(to) = g.behind_shelf(node) else { return 0u64 }
+    if ask { g.link_fits(from, to, item, amount) } else { g.link_put(from, to, item, amount) }
+}
+
+/// The ingredients of the Provider at `here` that are in the Interface at `node`, or in its network
+/// if it is not set.
+priv fn Grid.shelf_holds(g: Grid, here: Pos, node: u64) -> Bag {
+    let out: Bag = Bag.new()
+    let .Some(s) = g.crafts.supply_of.lookup(here) else { return out }
+    let near: Vec<Stack> = g.shelf_stacks(node, Stuff.Items)
+    for id in g.crafts.supplies[s].cards {
+        let .Some(at) = g.crafts.book.find(id) else { continue }
+        for l in g.crafts.book.all[at].inputs {
+            for i in 0u64..l.others.len() + 1u64 {
+                let item: u64 = if i == 0u64 { l.item } else { l.others[i - 1u64] }
+                if out.count(item) == 0u64 {
+                    out.add(item, if g.behind_shelf(node) is .Some(to) { g.states[to].ledger.count(item) } else { count_in(near, item) })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The block at side `face` of the Provider at `here`: what is in it as far as that side shows
+/// it, and the room it has for each of `items`.
+priv fn Grid.look_at(mut g: Grid, here: Pos, face: u8, items: Vec<u64>) -> Option<Dock> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let there: Pos = here.step(face)
+    let b: Beside = g.beside(here, face)
+    let d: Dock = Dock { pos: here, face, fits: Bag.new(), blanks: 0u64, room: Bag.new(), held: Bag.new() }
+    match b {
+        .Nothing => return .None,
+        .Shelf(node) => {
+            d.blanks = ROOM_ASK
+            d.held = g.shelf_holds(here, node)
+        },
+        .Fab(node) => {
+            // It has a place for everything it takes, so what fits of each says it all.
+            d.blanks = ROOM_ASK
+            d.fab = g.fab_head(node)
+            d.held = Bag.of(g.fab_holds(node).1)
+        },
+        .Port(_, _) => {
+            // How its slots are shared out is its own affair.
+            d.blanks = ROOM_ASK
+            let nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(here.dim, here.x, here.y, here.z, face, marrow.PORT_DOMAIN_ITEM)
+            let item: u64 = g.number(nb.resource_hash, nb.meta_id)
+            if item != 0u64 {
+                d.held.add(item, to_count(nb.amount))
+            }
+        },
+        .Box(slots, sided) => {
+            let all: u64 = if sided {
+                if marrow.WorldRead.port_info(there.dim, there.x, there.y, there.z, prim.FACE_NONE) is .Some(p) { p.slot_count.to_u64() } else { slots }
+            } else {
+                slots
+            }
+            for i in 0u64..all {
+                let h: marrow.StackHandle = marrow.WorldRead.container_slot_get(there.dim, there.x, there.y, there.z, i.to_u16())
+                if marrow.stack_handle_is_empty(h) || h.amount <= 0i64 {
+                    d.blanks = d.blanks + 1u64
+                } else {
+                    let item: u64 = g.number_of(h)
+                    if item == 0u64 {
+                        continue
+                    }
+                    // The top of a furnace does not reach its fuel.
+                    let seen: u64 = if sided {
+                        to_count(0i64 - marrow.WorldWrite.storage_transfer_ex(there.dim, there.x, there.y, there.z, facing(face), i.to_u16(), h.key.bits, h.aux_val.to_u32(), 0i64 - h.amount, 0u16, true).moved)
+                    } else {
+                        to_count(h.amount)
+                    }
+                    if seen > 0u64 {
+                        d.held.add(item, seen)
+                        d.room.add(item, minus(stack_max(g.crafts.sizes, item), seen))
+                    }
+                }
+            }
+            d.blanks = least(d.blanks, slots)
+        },
+    }
+    for item in items {
+        if d.fits.count(item) == 0u64 {
+            d.fits.add(item, shift(mut g, here, face, b, item, to_delta(ROOM_ASK), true))
+        }
+    }
+    .Some(move d)
+}
+
+/// The patterns of Provider `s` that some machine carries out and a CPU has work left for.
+priv fn Grid.wanted_cards(g: Grid, s: u64) -> Vec<u64> {
+    let home: u64 = g.home_of(g.crafts.supplies[s].pos)
+    let out: Vec<u64> = Vec.new<u64>()
+    for id in g.crafts.supplies[s].cards {
+        let .Some(at) = g.crafts.book.find(id) else { continue }
+        if g.crafts.book.all[at].assembled() {
+            continue
+        }
+        for c in g.crafts.cpus {
+            if c.busy && c.home == home {
+                for t in c.job.tasks {
+                    if t.pattern == id && t.left > 0u64 {
+                        out.push(at)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// True when `item` is an ingredient of a pattern in any Provider that touches the block at
+/// `there`. Such an item may be on its way through that block, so it is left where it is.
+pub fn Grid.goes_in(g: Grid, there: Pos, item: u64) -> bool {
+    for face in 0u8..6u8 {
+        let next: Pos = there.step(face)
+        for pos in [next, next.on(facing(face))] {
+            let .Some(s) = g.crafts.supply_of.lookup(pos) else { continue }
+            for id in g.crafts.supplies[s].cards {
+                let .Some(at) = g.crafts.book.find(id) else { continue }
+                for l in g.crafts.book.all[at].inputs {
+                    if l.item == item || l.others.contains(item) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Takes the results a CPU waits for, and those that would unlock it, out of the machines and
+/// chests beside Provider `s`.
+priv fn Grid.fetch(mut g: Grid, s: u64, state: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let here: Pos = g.crafts.supplies[s].pos
+    let due: Bag = g.all_due(state)
+    if g.crafts.supplies[s].hold is .Back(item, left) {
+        due.add(item, minus(left, due.count(item)))
+    }
+    if due.is_empty() {
+        return false
+    }
+    let any: bool = false
+    let node: u64 = g.graph.find(here) ?? NONE
+    for face in g.crafts.supplies[s].returns() {
+        let there: Pos = here.step(face)
+        let b: Beside = g.beside(here, face)
+        if b is .Nothing | .Shelf(_) {
+            continue
+        }
+        for st in due.stacks {
+            let want: u64 = g.welcome(state, st.item, st.count)
+            if want < st.count {
+                g.ready_in(state, st.item, st.count)
+                want = g.welcome(state, st.item, st.count)
+            }
+            // Out of a line comes only what is finished, even if a Provider beside it needs that for something else.
+            if want == 0u64 || (!(b is .Fab(_)) && g.goes_in(there, st.item)) {
+                continue
+            }
+            let got: u64 = shift(mut g, here, face, b, st.item, 0i64 - to_delta(want), false)
+            if got > 0u64 {
+                any = true
+                g.graph.note_passed(node, got)
+                g.result_out(there, st.item, got, s)
+                let r: Receipt = g.store(state, st.item, got)
+                g.crafts.supplies[s].back.add(st.item, minus(got, r.stored + r.voided))
+            }
+        }
+        // What is still due changed; the next side sees that on the next tick.
+        if any {
+            break
+        }
+    }
+    any
+}
+
+/// The blocks beside the Providers that have something to hand out.
+priv fn Grid.survey(mut g: Grid, order: Vec<u64>) -> Vec<Dock> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let docks: Vec<Dock> = Vec.new<Dock>()
+    for s in order {
+        if !g.crafts.supplies[s].out.is_empty() || g.crafts.supplies[s].is_locked() {
+            continue
+        }
+        let cards: Vec<u64> = g.wanted_cards(s)
+        if cards.is_empty() {
+            continue
+        }
+        let items: Vec<u64> = Vec.new<u64>()
+        for at in cards {
+            for l in g.crafts.book.all[at].inputs {
+                for i in 0u64..l.others.len() + 1u64 {
+                    let item: u64 = if i == 0u64 { l.item } else { l.others[i - 1u64] }
+                    if !items.contains(item) {
+                        items.push(item)
+                    }
+                }
+            }
+        }
+        let here: Pos = g.crafts.supplies[s].pos
+        for face in g.sides_of(s) {
+            if g.look_at(here, face, items) is .Some(d) {
+                docks.push(move d)
+            }
+        }
+    }
+    docks
+}
+
+/// Puts the ingredients that wait in Provider `s` into the machine they are for.
+priv fn Grid.send_out(mut g: Grid, s: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.crafts.supplies[s].out.is_empty() {
+        return false
+    }
+    let here: Pos = g.crafts.supplies[s].pos
+    if g.state_at(here) is .None {
+        return false
+    }
+    let node: u64 = g.graph.find(here) ?? NONE
+    let left: Vec<Parcel> = Vec.new<Parcel>()
+    let any: bool = false
+    for p in g.crafts.supplies[s].out.clone() {
+        let b: Beside = g.beside(here, p.face)
+        let went: u64 = shift(mut g, here, p.face, b, p.item, to_delta(p.count), false)
+        any = any || went > 0u64
+        g.graph.note_passed(node, went)
+        if went < p.count {
+            left.push(Parcel { face: p.face, item: p.item, count: p.count - went })
+        }
+    }
+    g.crafts.supplies[s].out = move left
+    any
+}
+
+/// Drops what has no block left to hold it, a few stacks each tick. What the game does not take
+/// just now is kept for later.
+pub fn Grid.drop_loose(mut g: Grid) -> bool needs { marrow.WorldWrite } {
+    let drops: u64 = 0u64
+    let kept: Vec<Spill> = Vec.new<Spill>()
+    for s in std.mem.replace<Vec<Spill>>(mut g.crafts.spill, Vec.new<Spill>()) {
+        if g.fluids.contains(s.item) {
+            // Nothing holds a fluid that is let out.
+            continue
+        }
+        let n: u64 = least(s.count, stack_max(g.crafts.sizes, s.item))
+        let goes: bool = drops < DROPS_MAX && g.real(s.item) is .Some(_)
+        if goes {
+            g.drop_stack(s.pos, s.item, n)
+            drops = drops + 1u64
+        }
+        let left: u64 = if goes { s.count - n } else { s.count }
+        if left > 0u64 {
+            kept.push(Spill { count: left, ..s })
+        }
+    }
+    g.crafts.spill = move kept
+    while drops < DROPS_MAX && !g.crafts.loose.is_empty() {
+        let at: u64 = g.crafts.loose.len() - 1u64
+        let l: LooseCard = g.crafts.loose[at]
+        g.crafts.loose.truncate(at)
+        if g.crafts.book.find(l.pattern) is .Some(b) {
+            drop_carried(l.pos, g.crafts.book.all[b].kind.item(), Carried { what: CARRY_PATTERN, id: l.pattern })
+        }
+        drops = drops + 1u64
+    }
+    drops > 0u64
+}
+
+/// Where Marrow keeps the game's recipes.
+pub const BOOK_KEY: str = "ui.vanilla_recipes_mrc2_hex"
+
+/// Reads the game's recipes and stack sizes once they are there, which is some time after a
+/// world was loaded.
+pub fn Live.read_cookbook(mut live: Live) needs { marrow.Core } {
+    if live.cookbook.ready || live.grid.tick % BOOK_EVERY != 0u64 {
+        return
+    }
+    let hex: str = marrow.Core.cfg_get_str(BOOK_KEY, "")
+    if hex.len() == 0u64 {
+        return
+    }
+    let raw: Vec<u8> = from_hex(hex)
+    live.cookbook = Cookbook.read(raw.view_of())
+    live.ready_names()
+    let names: str = marrow.Core.cfg_get_str("ui.vanilla_catalog_vcat_hex", "")
+    let list: Vec<u8> = from_hex(names)
+    let sizes: Map<u64, u64> = read_sizes(list.view_of())
+    for e in live.grid.specials.list {
+        sizes.insert(e.id, e.facts.size)
+    }
+    live.grid.crafts.sizes = move sizes
+    if live.cookbook.ready {
+        marrow.Core.log(marrow.LogLevel.Info, "bloodnet: read ${live.cookbook.crafting.len()} crafting, ${live.cookbook.cutting.len()} stonecutting and ${live.cookbook.smithing.len()} smithing recipes, ${live.grid.crafts.sizes.len()} stack sizes")
+    }
+}
+
+/// Tells the Providers that are locked by redstone what signal they have. Every tick, as a pulse
+/// can be that short.
+priv fn Grid.hear_redstone(mut g: Grid) -> bool needs { marrow.WorldRead } {
+    let changed: bool = false
+    for s in 0u64..g.crafts.supplies.len() {
+        if g.crafts.supplies[s].lock is .WhileOn | .WhileOff | .UntilPulse {
+            if signal_at(g.crafts.supplies[s].pos.block()) is .Some(on) {
+                changed = g.crafts.supplies[s].hear(on) || changed
+            }
+        }
+    }
+    changed
+}
+
+/// Makes room outside the cells for what waits in Providers and in CPUs that are done.
+priv fn Grid.ready_results(mut g: Grid) needs { marrow.WorldWrite } {
+    if g.annexes.is_empty() {
+        return
+    }
+    for s in 0u64..g.crafts.supplies.len() {
+        if g.crafts.supplies[s].back.is_empty() {
+            continue
+        }
+        let .Some(state) = g.state_at(g.crafts.supplies[s].pos) else { continue }
+        for st in g.crafts.supplies[s].back.stacks.clone() {
+            g.ready_in(state, st.item, st.count)
+        }
+    }
+    for c in 0u64..g.crafts.cpus.len() {
+        if g.crafts.cpus[c].busy || g.crafts.cpus[c].held.is_empty() || g.tick % CPU_EMPTY_EVERY != 0u64 {
+            continue
+        }
+        let home: u64 = g.crafts.cpus[c].home
+        if g.state_at(g.crafts.cpus[c].low) == .Some(home) {
+            for st in g.crafts.cpus[c].held.stacks.clone() {
+                g.ready_in(home, st.item, st.count)
+            }
+            g.empty_cpu(c, false)
+            g.put_away(home)
+        }
+    }
+}
+
+/// Fetches what the order that starts this tick needs from Storage Buses. Returns the network it is
+/// for, or `NONE`.
+priv fn Grid.ready_orders(mut g: Grid) -> u64 needs { marrow.WorldWrite } {
+    if g.annexes.is_empty() {
+        return NONE
+    }
+    let .Some((state, needs)) = g.order_needs() else { return NONE }
+    for u in needs {
+        g.ready_out(state, u.item, u.count)
+    }
+    state
+}
+
+/// Lets the CPUs and Assemblers work for one tick, with what Storage Buses have within reach.
+pub fn Grid.work_crafts(mut g: Grid, mut docks: Vec<Dock>) needs { marrow.WorldWrite } {
+    g.ready_results()
+    let state: u64 = g.ready_orders()
+    g.run_crafts(mut docks)
+    g.put_away(state)
+}
+
+/// One tick of autocrafting.
+pub fn Live.run_autocraft(mut live: Live) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    live.read_cookbook()
+    live.read_fabs()
+    if live.grid.run_docks() {
+        live.dirty = true
+    }
+}
+
+/// The part of it that needs no recipes. Returns whether anything changed.
+pub fn Grid.run_docks(mut g: Grid) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let busy: bool = false
+    for c in g.crafts.cpus {
+        busy = busy || c.busy
+    }
+    let count: u64 = g.crafts.supplies.len()
+    let order: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..least(count, DOCK_PROVIDERS_MAX) {
+        order.push((g.tick * DOCK_PROVIDERS_MAX + i) % count)
+    }
+    if count <= DOCK_PROVIDERS_MAX {
+        order.clear()
+        for i in 0u64..count {
+            order.push(i)
+        }
+    }
+    let changed: bool = g.hear_redstone() || busy
+    for s in order {
+        if !busy && !(g.crafts.supplies[s].hold is .Back(_, _)) {
+            continue
+        }
+        if g.state_at(g.crafts.supplies[s].pos) is .Some(state) {
+            changed = g.fetch(s, state) || changed
+        }
+    }
+    let docks: Vec<Dock> = if busy { g.survey(order) } else { Vec.new<Dock>() }
+    g.work_crafts(mut docks)
+    for s in 0u64..count {
+        changed = g.send_out(s) || changed
+    }
+    changed = g.send_made() || changed
+    changed = g.run_fabs() || changed
+    changed = g.send_dies() || changed
+    changed = g.drop_loose() || changed
+    changed
+}

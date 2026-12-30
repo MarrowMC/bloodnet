@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "RLR",
+    "CGC",
+    "RCR"
+  ],
+  "key": {
+    "R": "minecraft:amethyst_shard",
+    "L": "bloodnet:circuit_dense_memory",
+    "C": "bloodnet:cell_component_64k",
+    "G": "minecraft:diamond"
+  },
+  "result": {
+    "id": "bloodnet:cell_component_256k",
+    "count": 1
+  }
+}

@@ -1,0 +1,167 @@
+namespace bloodnet
+
+// The Drive in use: which way it faces, putting cells in and taking them out, its priority, and
+// dropping its cells when it is broken.
+
+/// `UiAction.kind`: put the cell in inventory slot `slot` into the open Drive.
+pub const ACT_CELL_IN: u8 = 10u8
+/// `UiAction.kind`: hand the cell in slot `slot` of the open Drive to the player.
+pub const ACT_CELL_OUT: u8 = 11u8
+
+/// Highest and lowest storage priority a Drive can be set to.
+pub const RANK_LIMIT: i32 = 1000000i32
+
+/// Ticks to go on looking for the state of a block.
+priv const FRONT_TICKS: u64 = 40u64
+
+/// Turns the new block at `pos` towards the player, who sees its side `front` and clicked the block on the side
+/// opposite to `clicked`. The game turns a Drive by itself; saying it again makes sure that both know of the same
+/// side. A machine of a line looks the way the one beside it does.
+pub fn Live.turn_placed(mut live: Live, pos: Pos, front: u8, clicked: u8) {
+    let .Some(node) = live.grid.graph.find(pos) else { return }
+    let kind: Kind = live.grid.graph.nodes[node].kind
+    if kind.in_line() {
+        // It is drawn with the blocks around it, which it joins.
+        let _: bool = live.grid.set_front(node, live.grid.graph.row_front(pos, front, facing_back(clicked)))
+        return
+    }
+    let _: bool = live.grid.set_front(node, front)
+    if live.shapes.turned(kind, front) is .Some(state) {
+        live.hung.push(Reshape { pos, state })
+    }
+}
+
+/// The side opposite to `face`, or the top when there is no such side.
+priv fn facing_back(face: u8) -> u8 {
+    if face < SIDE_WHOLE { face_opposite(face) } else { FACE_UP }
+}
+
+/// Finds out which way the Drives clicked lately face, for those that were not placed by hand.
+pub fn Live.run_fronts(mut live: Live) needs { marrow.WorldRead } {
+    if live.fronts.is_empty() {
+        return
+    }
+    let later: Vec<Reshape> = Vec.new<Reshape>()
+    for r in live.fronts {
+        let .Some(node) = live.grid.graph.find(r.pos) else { continue }
+        let state: u32 = marrow.WorldRead.get_block(r.pos.dim, r.pos.x, r.pos.y, r.pos.z)
+        if live.shapes.front(live.grid.graph.nodes[node].kind, state) is .Some(face) {
+            if live.grid.set_front(node, face) {
+                live.touched.push(r.pos)
+                live.dirty = true
+            }
+        } else if r.state.to_u64() < FRONT_TICKS {
+            later.push(Reshape { pos: r.pos, state: r.state + 1u32 })
+        }
+    }
+    live.fronts = move later
+}
+
+/// Notes which way the open side of the block at `node` looks. Returns false when that is what
+/// was known already.
+pub fn Grid.set_front(mut g: Grid, node: u64, face: u8) -> bool {
+    if g.graph.nodes[node].front == face {
+        return false
+    }
+    g.graph.nodes[node].front = face
+    g.graph.dirty = true
+    g.rebuild()
+    true
+}
+
+/// The first empty slot of the block at `node` that a player can put a cell into: any of a
+/// Drive's, and those on the input side of an IO Port.
+pub fn Graph.free_slot(g: Graph, node: u64) -> Option<u64> {
+    let last: u64 = if g.nodes[node].kind == Kind.IoPort { PORT_SIDE } else { g.nodes[node].slots.len() }
+    for s in 0u64..last {
+        if g.nodes[node].slots[s] == 0u64 {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Moves the cell in the player's slot `slot` into the first free slot of the block at `node`.
+/// Returns false when the player holds no cell there; anything else that stops it is said.
+pub fn Live.cell_from_slot(mut live: Live, node: u64, player: u32, slot: u16) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let h: Held = held_of(marrow.WorldRead.player_slot_get(player, slot))
+    if h.count == 0u64 || cell_kind_of(h.item) is .None {
+        return false
+    }
+    live.move_cell_in(node, player, slot, h)
+}
+
+/// Moves the cell `h`, a storage cell or a View Cell, out of the player's slot `slot` into the first
+/// free slot of the block at `node`. Whatever stops it is said.
+pub fn Live.move_cell_in(mut live: Live, node: u64, player: u32, slot: u16, h: Held) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(bay) = live.grid.graph.free_slot(node) else {
+        live.say("There is no free slot for a cell.")
+        return true
+    }
+    let .Cell { id } = live.grid.cell_in(h) else {
+        live.say(CELL_UNKNOWN)
+        return true
+    }
+    if !marrow.WorldWrite.set_player_slot(player, slot, stack_of(h.item, h.count - 1u64)) {
+        let _: bool = live.grid.retire_blank(id)
+        return true
+    }
+    let _: u64 = live.grid.slot_put(node, bay, id)
+    live.dirty = true
+    true
+}
+
+/// Moves the cell a player clicked with into the block at `node`. Returns false when it was no
+/// cell.
+pub fn Live.cell_from_hand(mut live: Live, node: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(slot) = hand_slot(live.want_player, live.want_item) else { return false }
+    live.cell_from_slot(node, live.want_player, slot)
+}
+
+/// Hands the cell in slot `bay` of the block at `node` to the player.
+pub fn Live.cell_from_bay(mut live: Live, node: u64, player: u32, bay: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let id: u64 = live.grid.slot_take(node, bay)
+    if id == 0u64 {
+        return
+    }
+    if live.cell_to_player(player, id) {
+        return
+    }
+    let _: u64 = live.grid.slot_put(node, bay, id)
+    live.say("Your inventory has no room for the cell.")
+}
+
+/// Takes every cell out of the block at `node`, which is about to go, and returns their ids.
+pub fn Grid.strip_slots(mut g: Grid, node: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for s in 0u64..g.graph.nodes[node].slots.len() {
+        let id: u64 = g.graph.nodes[node].slots[s]
+        if id != 0u64 {
+            g.graph.nodes[node].slots[s] = 0u64
+            out.push(id)
+        }
+    }
+    out
+}
+
+/// Changes the priority of the Drive at `node` by `by`.
+pub fn Live.shift_rank(mut live: Live, node: u64, by: i32) {
+    let now: i32 = live.grid.graph.nodes[node].rank + by
+    let kept: i32 = if now > RANK_LIMIT { RANK_LIMIT } else if now < -RANK_LIMIT { -RANK_LIMIT } else { now }
+    live.grid.set_rank(node, kept)
+    live.dirty = true
+}
+
+/// Carries out what the player asked for on a storage screen.
+pub fn Live.run_storage_action(mut live: Live, node: u64, a: UiAction) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let player: u32 = live.screen_player
+    if live.grid.graph.nodes[node].kind == Kind.Workbench {
+        live.run_bench_action(node, a)
+    } else if a.kind == ACT_CELL_IN {
+        if !live.cell_from_slot(node, player, inv_slot(a.slot)) {
+            live.say("Only storage cells go in here.")
+        }
+    } else if a.kind == ACT_CELL_OUT {
+        live.cell_from_bay(node, player, a.slot)
+    }
+}

@@ -1,0 +1,279 @@
+namespace bloodnet
+
+// An Assembler that works alone, as in AE2. With a pattern in its own slot it takes nothing from
+// Pattern Providers. Hoppers, buses and players fill its nine squares, each with the one item that
+// the pattern has there, and what it makes goes into anything beside it that takes it.
+
+/// `UiAction.kind`: put what is in inventory slot `slot` into the open Assembler: a pattern into its
+/// slot, anything else into the squares that need it.
+pub const ACT_BENCH_IN: u8 = 102u8
+/// `UiAction.kind`: hand back what is in square `slot`, or in one of the two places that follow.
+pub const ACT_BENCH_OUT: u8 = 103u8
+/// `UiAction.slot` for what it made, and for its pattern.
+pub const BENCH_MADE: u64 = GRID_SLOTS
+pub const BENCH_CARD: u64 = GRID_SLOTS + 1u64
+
+/// Set in the saved `work` of an Assembler with things of its own, which then follow.
+priv const OWN_THINGS: u64 = 1u64 << 63u64
+/// Ticks it waits after nothing beside it had room.
+priv const BENCH_REST: u64 = 10u64
+
+/// True when a Pattern Provider can give it work.
+pub fn Assembler.is_free(a: Assembler) -> bool {
+    a.pattern == 0u64 && a.card == 0u64 && !a.has_things()
+}
+
+/// True when there is something in its squares or waiting to go out.
+pub fn Assembler.has_things(a: Assembler) -> bool {
+    for item in a.squares {
+        if item != 0u64 {
+            return true
+        }
+    }
+    !a.out.is_empty()
+}
+
+/// Everything in its squares and waiting to go out.
+pub fn Assembler.things(a: Assembler) -> Vec<Stack> {
+    let out: Vec<Stack> = a.out.clone()
+    for item in a.squares {
+        if item != 0u64 {
+            out.push(Stack { item, count: 1u64 })
+        }
+    }
+    out
+}
+
+/// Writes its own pattern and things behind the rest of its record, if there are any.
+pub fn Assembler.put_own(a: Assembler, mut out: Vec<u8>) {
+    if !a.owns() {
+        return
+    }
+    out.push_u64_le(a.card)
+    for item in a.squares {
+        out.push_u64_le(item)
+    }
+    put_stacks(mut out, a.out)
+}
+
+/// The work done, as it is saved: it also says whether things of its own follow.
+pub fn Assembler.work_code(a: Assembler) -> u64 {
+    a.work | (if a.owns() { OWN_THINGS } else { 0u64 })
+}
+
+priv fn Assembler.owns(a: Assembler) -> bool {
+    a.card != 0u64 || a.has_things()
+}
+
+/// Takes in the saved `work`, and reads what follows it if there is more.
+pub fn Assembler.get_own(mut a: Assembler, code: u64, mut r: std.bytes.Reader, batch: Vec<Stack>) -> Option<bool> {
+    a.batch = batch.clone()
+    a.work = code & (OWN_THINGS - 1u64)
+    if (code & OWN_THINGS) == 0u64 {
+        return .Some(true)
+    }
+    a.card = r.u64_le()?
+    for i in 0u64..GRID_SLOTS {
+        a.squares[i] = r.u64_le()?
+    }
+    a.out = get_stacks(mut r)?
+    .Some(true)
+}
+
+/// The pattern in the book that the Assembler at `b` goes by when it works alone. Nobody pours fluids
+/// into its squares, so of a pattern with fluids it is the one with full buckets.
+pub fn Grid.own_plan(g: Grid, b: u64) -> Option<u64> {
+    let at: u64 = g.crafts.book.find(g.crafts.benches[b].card)?
+    if g.crafts.book.all[at].pours() { g.crafts.book.find(g.crafts.book.twin.lookup(g.crafts.benches[b].card)?) } else { .Some(at) }
+}
+
+/// True when `item` may lie in square `i` for this pattern.
+pub fn Pattern.takes(p: Pattern, i: u64, item: u64) -> bool {
+    if i >= p.slots.len() || p.slots[i].item == 0u64 || item == 0u64 {
+        return false
+    }
+    if p.slots[i].item == item {
+        return true
+    }
+    let known: bool = false
+    for l in p.inputs {
+        if l.item == p.slots[i].item {
+            if !l.others.contains(item) {
+                return false
+            }
+            known = true
+        }
+    }
+    p.swaps && known
+}
+
+/// The first square that still needs its item; `NONE` when all are there.
+pub fn Pattern.lacks(p: Pattern, squares: [u64; 9]) -> u64 {
+    for i in 0u64..least(p.slots.len(), GRID_SLOTS) {
+        if p.slots[i].item != 0u64 && squares[i] == 0u64 {
+            return i
+        }
+    }
+    NONE
+}
+
+/// Lays up to `amount` of `item` into the empty squares of the Assembler at `b` that need it. Returns
+/// how many, or with `dry` how many would go there.
+pub fn Grid.lay_in(mut g: Grid, b: u64, item: u64, amount: u64, dry: bool) -> u64 {
+    let .Some(at) = g.own_plan(b) else { return 0u64 }
+    let done: u64 = 0u64
+    for i in 0u64..GRID_SLOTS {
+        if done < amount && g.crafts.benches[b].squares[i] == 0u64 && g.crafts.book.all[at].takes(i, item) {
+            if !dry {
+                g.crafts.benches[b].squares[i] = item
+            }
+            done = done + 1u64
+        }
+    }
+    done
+}
+
+/// One tick of work of the Assembler at `b` for itself.
+pub fn Grid.work_alone(mut g: Grid, b: u64) {
+    if !g.crafts.benches[b].out.is_empty() || !g.crafts.benches[b].owns() {
+        return
+    }
+    let plan: u64 = g.own_plan(b) ?? NONE
+    for i in 0u64..GRID_SLOTS {
+        // What the pattern has no use for goes out.
+        let item: u64 = g.crafts.benches[b].squares[i]
+        if item != 0u64 && (plan == NONE || !g.crafts.book.all[plan].takes(i, item)) {
+            g.crafts.benches[b].squares[i] = 0u64
+            g.crafts.benches[b].out.push(Stack { item, count: 1u64 })
+            return
+        }
+    }
+    if plan == NONE || g.crafts.book.all[plan].lacks(g.crafts.benches[b].squares) != NONE || !g.bench_step(b) {
+        return
+    }
+    let made: Vec<Stack> = g.crafts.book.all[plan].outputs.clone()
+    g.crafts.benches[b].work = 0u64
+    g.crafts.benches[b].squares = [0u64; 9]
+    g.crafts.benches[b].out.push(made[0u64])
+    for i in 1u64..made.len() {
+        // What is left of an ingredient stays if the next craft needs it.
+        let kept: u64 = g.lay_in(b, made[i].item, made[i].count, false)
+        if kept < made[i].count {
+            g.crafts.benches[b].out.push(Stack { item: made[i].item, count: made[i].count - kept })
+        }
+    }
+}
+
+/// Hands on what Assemblers made for themselves to whatever beside them takes it. Returns true when
+/// one of them did anything since the last tick.
+pub fn Grid.send_made(mut g: Grid) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let changed: bool = false
+    for b in 0u64..g.crafts.benches.len() {
+        changed = changed || (g.crafts.benches[b].card != 0u64 && g.crafts.benches[b].work > 0u64)
+        if g.crafts.benches[b].out.is_empty() || g.tick < g.crafts.benches[b].rest {
+            continue
+        }
+        let here: Pos = g.crafts.benches[b].pos
+        for face in 0u8..6u8 {
+            let front: Front = front_of(mut g, here, face, Stuff.Items)
+            for st in g.crafts.benches[b].out.clone() {
+                let sent: u64 = if front.takes { front.put(mut g, st.item, st.count) } else { 0u64 }
+                if sent > 0u64 {
+                    changed = true
+                    g.crafts.benches[b].take_made(st.item, sent)
+                }
+            }
+        }
+        if !g.crafts.benches[b].out.is_empty() {
+            g.crafts.benches[b].rest = g.tick + BENCH_REST
+        }
+    }
+    changed
+}
+
+/// Takes `count` of `item` off what waits to go out. Returns how many there were.
+pub fn Assembler.take_made(mut a: Assembler, item: u64, count: u64) -> u64 {
+    let all: Bag = Bag.of(a.out)
+    let got: u64 = all.sub(item, count)
+    a.out = all.stacks.clone()
+    got
+}
+
+/// Carries out what the player did on the screen of the Assembler at `node`.
+pub fn Live.bench_action(mut live: Live, node: u64, a: UiAction) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(b) = live.grid.crafts.bench_of.lookup(live.grid.graph.nodes[node].pos) else { return }
+    if a.kind == ACT_BENCH_IN {
+        live.bench_in(b, inv_slot(a.slot), a.one)
+        return
+    }
+    let done: bool = false
+    if a.slot == BENCH_CARD {
+        let id: u64 = live.grid.crafts.benches[b].card
+        if id == 0u64 {
+            return
+        }
+        done = live.hand_pattern(id)
+        if done {
+            live.grid.crafts.benches[b].card = 0u64
+            live.grid.crafts.benches[b].work = if live.grid.crafts.benches[b].pattern == 0u64 { 0u64 } else { live.grid.crafts.benches[b].work }
+        }
+    } else if a.slot == BENCH_MADE {
+        if live.grid.crafts.benches[b].out.is_empty() {
+            return
+        }
+        let st: Stack = live.grid.crafts.benches[b].out[0u64]
+        let got: u64 = hand_over(mut live, st.item, st.count)
+        done = live.grid.crafts.benches[b].take_made(st.item, got) > 0u64
+    } else if a.slot < GRID_SLOTS {
+        let item: u64 = live.grid.crafts.benches[b].squares[a.slot]
+        if item == 0u64 {
+            return
+        }
+        done = hand_over(mut live, item, 1u64) == 1u64
+        if done {
+            live.grid.crafts.benches[b].squares[a.slot] = 0u64
+        }
+    }
+    if done {
+        live.dirty = true
+    } else {
+        live.say("Your inventory has no room for that.")
+    }
+}
+
+/// Puts what is in the player's slot `slot` into the Assembler at `b`.
+priv fn Live.bench_in(mut live: Live, b: u64, slot: u16, one: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let h: Held = live.grid.held(marrow.WorldRead.player_slot_get(live.screen_player, slot))
+    if h.count == 0u64 {
+        return
+    }
+    let left: u64 = h.count
+    if live.grid.crafts.book.of_stack(h) is .Some(at) {
+        if !live.grid.crafts.book.all[at].assembled() {
+            live.say("An Assembler does not carry out Processing Patterns.")
+            return
+        }
+        if live.grid.crafts.benches[b].card != 0u64 {
+            live.say("There is a pattern in it already. Take that out first.")
+            return
+        }
+        left = h.count - 1u64
+    } else {
+        let item: u64 = live.grid.number_in(h)
+        let laid: u64 = if item == 0u64 { 0u64 } else { live.grid.lay_in(b, item, if one { 1u64 } else { h.count }, true) }
+        if laid == 0u64 {
+            live.say(if live.grid.crafts.benches[b].card == 0u64 { "Put a pattern in first. Then it takes what that needs." } else { "Its pattern has no empty square for that." })
+            return
+        }
+        left = h.count - laid
+    }
+    if !live.grid.set_slot(live.screen_player, slot, Held { count: left, ..h }) {
+        return
+    }
+    if live.grid.crafts.book.of_stack(h) is .Some(at) {
+        live.grid.crafts.benches[b].card = live.grid.crafts.book.all[at].id
+    } else {
+        let _: u64 = live.grid.lay_in(b, live.grid.number_in(h), h.count - left, false)
+    }
+    live.dirty = true
+}

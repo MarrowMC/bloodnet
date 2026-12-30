@@ -1,0 +1,105 @@
+{
+  "multipart": [
+    {
+      "when": {
+        "on_down": "facade"
+      },
+      "apply": {
+        "model": "bloodnet:block/facade_down"
+      }
+    },
+    {
+      "when": {
+        "on_down": "part"
+      },
+      "apply": {
+        "model": "bloodnet:block/stand_in_bolt",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "on_up": "facade"
+      },
+      "apply": {
+        "model": "bloodnet:block/facade_up"
+      }
+    },
+    {
+      "when": {
+        "on_up": "part"
+      },
+      "apply": {
+        "model": "bloodnet:block/stand_in_bolt",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "on_north": "facade"
+      },
+      "apply": {
+        "model": "bloodnet:block/facade_north"
+      }
+    },
+    {
+      "when": {
+        "on_north": "part"
+      },
+      "apply": {
+        "model": "bloodnet:block/stand_in_bolt"
+      }
+    },
+    {
+      "when": {
+        "on_south": "facade"
+      },
+      "apply": {
+        "model": "bloodnet:block/facade_south"
+      }
+    },
+    {
+      "when": {
+        "on_south": "part"
+      },
+      "apply": {
+        "model": "bloodnet:block/stand_in_bolt",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "on_west": "facade"
+      },
+      "apply": {
+        "model": "bloodnet:block/facade_west"
+      }
+    },
+    {
+      "when": {
+        "on_west": "part"
+      },
+      "apply": {
+        "model": "bloodnet:block/stand_in_bolt",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "on_east": "facade"
+      },
+      "apply": {
+        "model": "bloodnet:block/facade_east"
+      }
+    },
+    {
+      "when": {
+        "on_east": "part"
+      },
+      "apply": {
+        "model": "bloodnet:block/stand_in_bolt",
+        "y": 90
+      }
+    }
+  ]
+}

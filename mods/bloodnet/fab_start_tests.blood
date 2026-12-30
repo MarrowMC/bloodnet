@@ -1,0 +1,41 @@
+namespace bloodnet
+
+// The first line of a new world, with nothing in it that a circuit is needed for.
+
+priv fn fs_at(x: i32) -> Pos {
+    Pos.at(0i32, x, 64i32, 0i32)
+}
+
+priv fn fs_ticks(mut g: Grid, n: u64) {
+    for _ in 0u64..n {
+        g.begin_tick()
+        let _: bool = g.run_generators()
+        g.settle_power()
+        let _: bool = g.run_fabs()
+    }
+}
+
+test "a Generator with five coals writes the first mask and makes the first circuits, without a Controller or a cell" {
+    let g: Grid = Grid.new()
+    g.fabs.book = FabBook.sample()
+    // From left to right, seen from the front: the Mask Writer, the Generator, and the line.
+    for (x, kind) in [(1i32, Kind.MaskWriter), (0i32, Kind.Burner), (-1i32, Kind.Litho), (-2i32, Kind.Etcher), (-3i32, Kind.Deposition)] {
+        assert g.place(fs_at(x), kind) && (!kind.in_line() || g.set_front(g.graph.find(fs_at(x)) ?? NONE, FACE_NORTH))
+    }
+    let burner: u64 = g.graph.find(fs_at(0i32)) ?? NONE
+    assert g.fuel_add(burner, marrow.channel_hash("minecraft:coal"), 5u64) == 5u64
+    let (blank, mask, die): (u64, u64, u64) = (id_of("blank_mask"), id_of("mask_logic"), id_of("die_logic"))
+    assert g.desk_put(0u64, blank, 1u64, false) == 1u64
+    g.desk_want(0u64, mask)
+    fs_ticks(mut g, 1300u64)
+    assert g.desk_pull(0u64, mask, 1u64, false) == 1u64
+    assert g.line_mask(0u64, 0u64, mask) == .Some(0u64)
+    // What one boule makes.
+    for st in g.fabs.book.takes(0u64) {
+        assert g.line_put(0u64, st.item, st.count * 4u64, false) == st.count * 4u64
+    }
+    fs_ticks(mut g, 3010u64)
+    assert g.line_pull(0u64, die, 64u64, false) == 8u64
+    // No more coal was put on, and there is still some of it left.
+    assert g.graph.nodes[burner].burn > 0u64 || g.energy_of(g.graph.nets[g.graph.nodes[burner].net].state) > 0u64
+}

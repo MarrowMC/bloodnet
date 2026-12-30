@@ -1,0 +1,203 @@
+namespace bloodnet
+
+/// What a network does with items it has no room for.
+@derive(Copy, Eq)
+pub enum Overflow {
+    /// Leave them where they are. The sender keeps them.
+    Refuse,
+    /// Accept and destroy them, so the line feeding the network never backs up.
+    Void,
+}
+
+/// One line of a network's storage plan.
+@derive(Copy)
+pub struct Rule {
+    /// The item the rule is about.
+    pub item: u64
+    /// The most of this item to keep; 0 means no limit.
+    pub limit: u64
+    /// Stock that buses and crafting must leave alone; only players may dip into it.
+    pub keep: u64
+    /// What to do with more of this item than fits.
+    pub overflow: Overflow
+}
+
+/// A rule for `item` that changes nothing until its fields are set.
+pub fn Rule.of(item: u64) -> Rule {
+    Rule { item, limit: 0u64, keep: 0u64, overflow: Overflow.Refuse }
+}
+
+/// An amount of one item.
+@derive(Copy, Eq)
+pub struct Stack {
+    pub item: u64
+    pub count: u64
+}
+
+/// What happened to items offered to a network.
+@derive(Copy, Eq)
+pub struct Receipt {
+    /// Items now in storage.
+    pub stored: u64
+    /// Items destroyed by a `Void` rule.
+    pub voided: u64
+    /// Items left with the sender.
+    pub refused: u64
+}
+
+/// What one network holds, added up over all its cells, and the plan for its storage.
+///
+/// The items themselves are in the cells. This is the list a Terminal shows, kept up to date as
+/// items move, so nothing has to search the cells to know what there is.
+pub struct Ledger {
+    pub stacks: Vec<Stack>
+    pub slot: Map<u64, u64>
+    pub rules: Vec<Rule>
+    pub rule_slot: Map<u64, u64>
+    /// Items in storage, all kinds together.
+    pub total: u64
+    /// Size of all cells together, in bytes, and how much of it is in use.
+    pub capacity: u64
+    pub used: u64
+    /// Cells in the network's Drives.
+    pub cells: u64
+    /// Goes up whenever the stock changes, so that another network can tell that it did. Not saved.
+    pub turn: u64
+    /// Cap for each item that has no rule of its own; 0 means no cap.
+    pub default_limit: u64
+    /// What to do with excess of an item that has no rule of its own.
+    pub default_overflow: Overflow
+}
+
+/// An empty ledger with no storage and no rules.
+pub fn Ledger.new() -> Ledger {
+    Ledger {
+        stacks: Vec.new<Stack>()
+        slot: Map.new<u64, u64>()
+        rules: Vec.new<Rule>()
+        rule_slot: Map.new<u64, u64>()
+        total: 0u64
+        capacity: 0u64
+        used: 0u64
+        cells: 0u64
+        turn: 0u64
+        default_limit: 0u64
+        default_overflow: Overflow.Refuse
+    }
+}
+
+/// How many of `item` are in storage.
+pub fn Ledger.count(l: Ledger, item: u64) -> u64 {
+    if l.slot.lookup(item) is .Some(at) { l.stacks[at].count } else { 0u64 }
+}
+
+/// The rule for `item`, if the plan has one.
+pub fn Ledger.rule(l: Ledger, item: u64) -> Option<Rule> {
+    if l.rule_slot.lookup(item) is .Some(at) { .Some(l.rules[at]) } else { .None }
+}
+
+/// Adds `rule` to the plan, replacing any rule for the same item.
+pub fn Ledger.set_rule(mut l: Ledger, rule: Rule) {
+    if l.rule_slot.lookup(rule.item) is .Some(at) {
+        l.rules[at] = rule
+    } else {
+        l.rule_slot.insert(rule.item, l.rules.len())
+        l.rules.push(rule)
+    }
+}
+
+/// Drops the rule for `item`. Returns false when there was none.
+pub fn Ledger.clear_rule(mut l: Ledger, item: u64) -> bool {
+    let .Some(at) = l.rule_slot.lookup(item) else { return false }
+    let last: u64 = l.rules.len() - 1u64
+    if at != last {
+        let moved: u64 = l.rules[last].item
+        l.rules.swap(at, last)
+        l.rule_slot.insert(moved, at)
+    }
+    l.rules.truncate(last)
+    let _: Option<u64> = l.rule_slot.remove(item)
+    true
+}
+
+/// How many more of `item` the plan allows, whatever room there is.
+pub fn Ledger.allowed(l: Ledger, item: u64) -> u64 {
+    let limit: u64 = if l.rule(item) is .Some(r) { r.limit } else { l.default_limit }
+    if limit == 0u64 { NONE } else { minus(limit, l.count(item)) }
+}
+
+/// True when the plan destroys what does not fit of `item`.
+pub fn Ledger.voids(l: Ledger, item: u64) -> bool {
+    let overflow: Overflow = if l.rule(item) is .Some(r) { r.overflow } else { l.default_overflow }
+    overflow == Overflow.Void
+}
+
+/// How many of `item` may be taken. Automation must leave the rule's working stock in place.
+pub fn Ledger.available(l: Ledger, item: u64, automated: bool) -> u64 {
+    let have: u64 = l.count(item)
+    if !automated {
+        return have
+    }
+    let keep: u64 = if l.rule(item) is .Some(r) { r.keep } else { 0u64 }
+    minus(have, keep)
+}
+
+/// Notes that `amount` of `item` went into a cell.
+pub fn Ledger.add(mut l: Ledger, item: u64, amount: u64) {
+    if amount == 0u64 {
+        return
+    }
+    l.turn = l.turn + 1u64
+    if l.slot.lookup(item) is .Some(at) {
+        l.stacks[at].count = l.stacks[at].count + amount
+    } else {
+        l.slot.insert(item, l.stacks.len())
+        l.stacks.push(Stack { item, count: amount })
+    }
+    l.total = l.total + amount
+}
+
+/// Notes that `amount` of `item` came out of a cell.
+pub fn Ledger.sub(mut l: Ledger, item: u64, amount: u64) {
+    let .Some(at) = l.slot.lookup(item) else { return }
+    let gone: u64 = least(amount, l.stacks[at].count)
+    if gone > 0u64 {
+        l.turn = l.turn + 1u64
+    }
+    l.stacks[at].count = l.stacks[at].count - gone
+    l.total = l.total - gone
+    if l.stacks[at].count == 0u64 {
+        let last: u64 = l.stacks.len() - 1u64
+        if at != last {
+            let moved: u64 = l.stacks[last].item
+            l.stacks.swap(at, last)
+            l.slot.insert(moved, at)
+        }
+        l.stacks.truncate(last)
+        let _: Option<u64> = l.slot.remove(item)
+    }
+}
+
+/// Forgets the stock and keeps the plan, before the cells are added up again.
+pub fn Ledger.clear_stock(mut l: Ledger) {
+    l.turn = l.turn + 1u64
+    l.stacks.clear()
+    l.slot = Map.new<u64, u64>()
+    l.total = 0u64
+    l.capacity = 0u64
+    l.used = 0u64
+    l.cells = 0u64
+}
+
+/// Takes over the plan of `from`. Rules this ledger already has for an item win.
+pub fn Ledger.adopt_plan(mut l: Ledger, from: Ledger, with_default: bool) {
+    for r in from.rules {
+        if !l.rule_slot.contains(r.item) {
+            l.set_rule(r)
+        }
+    }
+    if with_default {
+        l.default_limit = from.default_limit
+        l.default_overflow = from.default_overflow
+    }
+}

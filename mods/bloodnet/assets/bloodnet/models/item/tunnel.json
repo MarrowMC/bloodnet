@@ -1,0 +1,68 @@
+{
+  "parent": "bloodnet:block/tunnel",
+  "display": {
+    "gui": {
+      "rotation": [
+        20,
+        235,
+        0
+      ],
+      "scale": [
+        1.167,
+        1.167,
+        1.167
+      ],
+      "translation": [
+        -6.692,
+        1.603,
+        0
+      ]
+    },
+    "fixed": {
+      "rotation": [
+        0,
+        180,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ]
+    },
+    "firstperson_righthand": {
+      "rotation": [
+        0,
+        200,
+        0
+      ],
+      "translation": [
+        0,
+        3,
+        2
+      ],
+      "scale": [
+        0.5,
+        0.5,
+        0.5
+      ]
+    },
+    "firstperson_lefthand": {
+      "rotation": [
+        0,
+        200,
+        0
+      ],
+      "translation": [
+        0,
+        3,
+        2
+      ],
+      "scale": [
+        0.5,
+        0.5,
+        0.5
+      ]
+    }
+  }
+}

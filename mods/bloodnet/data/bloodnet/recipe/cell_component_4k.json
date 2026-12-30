@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "RLR",
+    "CGC",
+    "RCR"
+  ],
+  "key": {
+    "R": "minecraft:redstone",
+    "L": "bloodnet:circuit_memory",
+    "C": "bloodnet:cell_component_1k",
+    "G": "minecraft:glass"
+  },
+  "result": {
+    "id": "bloodnet:cell_component_4k",
+    "count": 1
+  }
+}

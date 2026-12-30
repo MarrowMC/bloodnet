@@ -1,0 +1,378 @@
+namespace bloodnet
+
+/// Samples one network keeps per series: one a second, so a minute of history.
+pub const SERIES_LEN: u64 = 60u64
+/// Most items a network keeps a separate history for.
+pub const TRACKED_ITEMS_MAX: u64 = 512u64
+/// Entries the event log holds before the oldest drop off.
+pub const EVENT_LOG_LEN: u64 = 512u64
+/// Ticks within which the same thing happening again is added to its line in the log.
+pub const EVENT_JOIN_TICKS: u64 = 200u64
+
+/// A fixed-length history of counts; pushing onto a full series drops the oldest sample.
+pub struct Series {
+    pub vals: Vec<u64>
+    /// Where the next sample goes.
+    pub head: u64
+    /// Samples recorded so far, up to the length.
+    pub filled: u64
+}
+
+/// An empty series that holds `len` samples.
+pub fn Series.new(len: u64) -> Series {
+    Series { vals: Vec.filled<u64>(len, 0u64), head: 0u64, filled: 0u64 }
+}
+
+/// Records one sample.
+pub fn Series.push(mut s: Series, v: u64) {
+    let len: u64 = s.vals.len()
+    if len == 0u64 {
+        return
+    }
+    s.vals[s.head] = v
+    s.head = (s.head + 1u64) % len
+    if s.filled < len {
+        s.filled = s.filled + 1u64
+    }
+}
+
+/// Sample `i`, counted from the oldest one still held.
+pub fn Series.at(s: Series, i: u64) -> u64 {
+    let len: u64 = s.vals.len()
+    if i >= s.filled || len == 0u64 {
+        return 0u64
+    }
+    s.vals[(s.head + len - s.filled + i) % len]
+}
+
+/// The newest sample, or 0 when there is none.
+pub fn Series.last(s: Series) -> u64 {
+    if s.filled == 0u64 { 0u64 } else { s.at(s.filled - 1u64) }
+}
+
+/// All held samples added up.
+pub fn Series.sum(s: Series) -> u64 {
+    let t: u64 = 0u64
+    for i in 0u64..s.filled {
+        t = t + s.at(i)
+    }
+    t
+}
+
+/// The largest held sample.
+pub fn Series.peak(s: Series) -> u64 {
+    let m: u64 = 0u64
+    for i in 0u64..s.filled {
+        m = most(m, s.at(i))
+    }
+    m
+}
+
+/// The held samples, oldest first.
+pub fn Series.to_vec(s: Series) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(s.filled)
+    for i in 0u64..s.filled {
+        out.push(s.at(i))
+    }
+    out
+}
+
+/// Movement and stock history of one item in one network.
+pub struct ItemMeter {
+    pub item: u64
+    /// Items that came in during the current second.
+    pub in_now: u64
+    /// Items that went out during the current second.
+    pub out_now: u64
+    pub ins: Series
+    pub outs: Series
+    pub stock: Series
+}
+
+/// Everything one network measures about itself.
+pub struct Meter {
+    pub in_now: u64
+    pub out_now: u64
+    pub void_now: u64
+    pub refuse_now: u64
+    pub flow_now: u64
+    pub made_now: u64
+    pub spent_now: u64
+    /// Items stored per second.
+    pub ins: Series
+    /// Items taken out per second.
+    pub outs: Series
+    /// Items destroyed by `Void` rules per second.
+    pub voids: Series
+    /// Items turned away for lack of room per second.
+    pub refusals: Series
+    /// Items moved per second, in and out.
+    pub flow: Series
+    /// Bytes of storage in use, sampled each second.
+    pub fill: Series
+    /// Energy that came in per second.
+    pub made: Series
+    /// Energy used per second.
+    pub spent: Series
+    /// Energy stored, sampled each second.
+    pub energy: Series
+    pub items: Vec<ItemMeter>
+    pub item_slot: Map<u64, u64>
+    pub total_in: u64
+    pub total_out: u64
+    pub total_voided: u64
+    /// The same figures further back.
+    pub long: History
+}
+
+/// A meter with no history.
+pub fn Meter.new() -> Meter {
+    Meter {
+        in_now: 0u64
+        out_now: 0u64
+        void_now: 0u64
+        refuse_now: 0u64
+        flow_now: 0u64
+        made_now: 0u64
+        spent_now: 0u64
+        ins: Series.new(SERIES_LEN)
+        outs: Series.new(SERIES_LEN)
+        voids: Series.new(SERIES_LEN)
+        refusals: Series.new(SERIES_LEN)
+        flow: Series.new(SERIES_LEN)
+        fill: Series.new(SERIES_LEN)
+        made: Series.new(SERIES_LEN)
+        spent: Series.new(SERIES_LEN)
+        energy: Series.new(SERIES_LEN)
+        items: Vec.new<ItemMeter>()
+        item_slot: Map.new<u64, u64>()
+        total_in: 0u64
+        total_out: 0u64
+        total_voided: 0u64
+        long: History.new()
+    }
+}
+
+priv fn meter_item_slot(mut m: Meter, item: u64) -> u64 {
+    if m.item_slot.lookup(item) is .Some(at) {
+        return at
+    }
+    if m.items.len() >= TRACKED_ITEMS_MAX {
+        return NONE
+    }
+    let at: u64 = m.items.len()
+    m.items.push(ItemMeter {
+        item
+        in_now: 0u64
+        out_now: 0u64
+        ins: Series.new(SERIES_LEN)
+        outs: Series.new(SERIES_LEN)
+        stock: Series.new(SERIES_LEN)
+    })
+    m.item_slot.insert(item, at)
+    at
+}
+
+/// Counts `amount` of `item` stored. `units` is the same amount as networks count what they move.
+pub fn Meter.note_in(mut m: Meter, item: u64, amount: u64, units: u64) {
+    if amount == 0u64 {
+        return
+    }
+    m.in_now = m.in_now + units
+    m.total_in = m.total_in + units
+    let at: u64 = meter_item_slot(mut m, item)
+    if at != NONE {
+        m.items[at].in_now = m.items[at].in_now + amount
+    }
+}
+
+/// Counts `amount` of `item` taken out, which is `units` as networks count what they move.
+pub fn Meter.note_out(mut m: Meter, item: u64, amount: u64, units: u64) {
+    if amount == 0u64 {
+        return
+    }
+    m.out_now = m.out_now + units
+    m.total_out = m.total_out + units
+    let at: u64 = meter_item_slot(mut m, item)
+    if at != NONE {
+        m.items[at].out_now = m.items[at].out_now + amount
+    }
+}
+
+/// Counts items destroyed by a `Void` rule.
+pub fn Meter.note_void(mut m: Meter, amount: u64) {
+    m.void_now = m.void_now + amount
+    m.total_voided = m.total_voided + amount
+}
+
+/// Counts items turned away for lack of room.
+pub fn Meter.note_refused(mut m: Meter, amount: u64) {
+    m.refuse_now = m.refuse_now + amount
+}
+
+/// Counts the items moved in one tick.
+pub fn Meter.note_flow(mut m: Meter, moved: u64) {
+    m.flow_now = m.flow_now + moved
+}
+
+/// Counts one tick of energy: what came in and what was used.
+pub fn Meter.note_power(mut m: Meter, made: u64, spent: u64) {
+    m.made_now = m.made_now + made
+    m.spent_now = m.spent_now + spent
+}
+
+/// Closes the current second: every running count becomes one sample of its series.
+pub fn Meter.roll(mut m: Meter, ledger: Ledger, energy: u64) {
+    m.remember(ledger.used, energy)
+    m.ins.push(m.in_now)
+    m.outs.push(m.out_now)
+    m.voids.push(m.void_now)
+    m.refusals.push(m.refuse_now)
+    m.flow.push(m.flow_now)
+    m.fill.push(ledger.used)
+    m.made.push(m.made_now)
+    m.spent.push(m.spent_now)
+    m.energy.push(energy)
+    m.made_now = 0u64
+    m.spent_now = 0u64
+    m.in_now = 0u64
+    m.out_now = 0u64
+    m.void_now = 0u64
+    m.refuse_now = 0u64
+    m.flow_now = 0u64
+    for i in 0u64..m.items.len() {
+        let came: u64 = m.items[i].in_now
+        let went: u64 = m.items[i].out_now
+        let have: u64 = ledger.count(m.items[i].item)
+        m.items[i].ins.push(came)
+        m.items[i].outs.push(went)
+        m.items[i].stock.push(have)
+        m.items[i].in_now = 0u64
+        m.items[i].out_now = 0u64
+    }
+}
+
+/// How many of `item` came in over the last minute.
+pub fn Meter.inflow(m: Meter, item: u64) -> u64 {
+    if m.item_slot.lookup(item) is .Some(at) { m.items[at].ins.sum() } else { 0u64 }
+}
+
+/// How many of `item` went out over the last minute.
+pub fn Meter.outflow(m: Meter, item: u64) -> u64 {
+    if m.item_slot.lookup(item) is .Some(at) { m.items[at].outs.sum() } else { 0u64 }
+}
+
+/// What kind of thing happened.
+@derive(Copy, Eq)
+pub enum EventKind {
+    /// A block was placed.
+    Placed,
+    /// A block was removed.
+    Removed,
+    /// A network came up.
+    Online,
+    /// A network went down.
+    Offline,
+    /// A fault appeared.
+    Fault,
+    /// A fault went away.
+    Cleared,
+    /// Items were destroyed by a `Void` rule.
+    Voided,
+    /// A network ran out of energy.
+    PowerLost,
+    /// A network has energy again.
+    PowerBack,
+    /// Two networks started trading.
+    Peered,
+    /// Two networks stopped trading.
+    Unpeered,
+    /// A production job was accepted.
+    JobStarted,
+    /// A production job delivered everything.
+    JobDone,
+    /// A production job gave up.
+    JobFailed,
+    /// Every cell of a Drive filled up.
+    DriveFull,
+}
+
+/// One line of the event log.
+@derive(Copy)
+pub struct Event {
+    pub tick: u64
+    pub kind: EventKind
+    pub pos: Pos
+    /// Detail that depends on `kind`: a block-kind code, a fault code, an item.
+    pub a: u64
+    /// Second detail: an amount.
+    pub b: u64
+    /// The network it happened in, as an index in `Grid.states`, or `NONE`.
+    pub net: u64
+}
+
+/// The last things that happened, newest last.
+pub struct EventLog {
+    pub items: Vec<Event>
+    pub head: u64
+    pub filled: u64
+}
+
+/// An empty log.
+pub fn EventLog.new() -> EventLog {
+    EventLog { items: Vec.new<Event>(), head: 0u64, filled: 0u64 }
+}
+
+/// Adds a line, dropping the oldest when the log is full. Items destroyed again and again share
+/// one line, so that they do not push everything else out.
+pub fn EventLog.push(mut l: EventLog, e: Event) {
+    if e.kind == EventKind.Voided && l.filled > 0u64 {
+        let last: u64 = (l.head + l.items.len() - 1u64) % l.items.len()
+        let p: Event = l.items[last]
+        if p.kind == e.kind && p.pos == e.pos && p.a == e.a && e.tick < p.tick + EVENT_JOIN_TICKS {
+            l.items[last].b = p.b + e.b
+            return
+        }
+    }
+    if l.items.len() < EVENT_LOG_LEN {
+        l.items.push(e)
+        l.filled = l.items.len()
+        l.head = l.filled % EVENT_LOG_LEN
+        return
+    }
+    l.items[l.head] = e
+    l.head = (l.head + 1u64) % EVENT_LOG_LEN
+}
+
+/// Line `i`, counted from the oldest one still held.
+pub fn EventLog.at(l: EventLog, i: u64) -> Option<Event> {
+    if i >= l.filled {
+        return .None
+    }
+    if l.filled < EVENT_LOG_LEN {
+        return .Some(l.items[i])
+    }
+    .Some(l.items[(l.head + i) % EVENT_LOG_LEN])
+}
+
+/// Cuts the lines of network `net` loose, before its records are used for another network.
+pub fn EventLog.forget(mut l: EventLog, net: u64) {
+    for i in 0u64..l.items.len() {
+        if l.items[i].net == net {
+            l.items[i].net = NONE
+        }
+    }
+}
+
+/// Files the newest line about `pos` that has no network yet under `net`.
+pub fn EventLog.claim(mut l: EventLog, pos: Pos, net: u64) {
+    let i: u64 = l.filled
+    while i > 0u64 {
+        i = i - 1u64
+        let at: u64 = if l.filled < EVENT_LOG_LEN { i } else { (l.head + i) % EVENT_LOG_LEN }
+        if l.items[at].pos == pos && l.items[at].net == NONE {
+            l.items[at].net = net
+            return
+        }
+    }
+}

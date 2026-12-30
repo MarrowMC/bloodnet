@@ -1,0 +1,88 @@
+namespace bloodnet
+
+priv const VS_STONE: u64 = 7001u64
+priv const VS_DIRT: u64 = 7002u64
+
+priv fn vs_at() -> Pos {
+    Pos.at(0i32, 0i32, 64i32, 0i32)
+}
+
+/// A Terminal on a cable, with a View Cell in its second slot that lists stone.
+priv fn viewed() -> (Live, u64) {
+    let live: Live = live_fresh()
+    assert live.grid.place(vs_at(), Kind.Vein)
+    assert live.grid.place(vs_at().on(FACE_UP), Kind.Console)
+    let node: u64 = live.grid.graph.find(vs_at().on(FACE_UP)) ?? NONE
+    let id: u64 = live.grid.new_view()
+    let at: u64 = live.grid.cell_of.lookup(id) ?? NONE
+    live.grid.cells[at].program = Program.of_items([VS_STONE])
+    assert live.grid.slot_put(node, 1u64, id) == id
+    (move live, id)
+}
+
+test "a Terminal has five slots for View Cells and other parts have none" {
+    for k in all_kinds() {
+        if k.is_terminal() {
+            assert k.bays() == 5u64 && k.is_part()
+        }
+    }
+    assert Kind.Console.is_terminal() && Kind.CraftDesk.is_terminal() && Kind.PatternDesk.is_terminal()
+    assert !Kind.PatternIndex.is_terminal() && Kind.PatternIndex.bays() == 0u64 && Kind.Monitor.bays() == 0u64
+}
+
+test "View Cells in a Terminal decide what its list shows, and are no storage" {
+    let (live, id): (Live, u64) = viewed()
+    let node: u64 = live.grid.graph.find(vs_at().on(FACE_UP)) ?? NONE
+    live.grid.rebuild()
+    assert live.grid.view_slots(ViewPlace.Block { node }) == [0u64, id, 0u64, 0u64, 0u64]
+    assert live.grid.view_shows([id], VS_STONE) && !live.grid.view_shows([id], VS_DIRT)
+    assert live.grid.states[live.grid.graph.nets[live.grid.graph.nodes[node].net].state].mounts.is_empty()
+    // The screen follows the block it belongs to; without a Terminal there it shows everything.
+    live.screen_pos = vs_at().on(FACE_UP)
+    assert live.view_cells() == [id]
+    live.screen_pos = vs_at()
+    assert live.view_cells().is_empty()
+    live.screen_pos = vs_at().on(FACE_DOWN)
+    assert live.view_cells().is_empty()
+}
+
+test "View Cells stay in a Terminal over a save" {
+    let (live, id): (Live, u64) = viewed()
+    let .Some(back) = Grid.decode(live.grid.encode()) else { assert false; return }
+    let node: u64 = back.graph.find(vs_at().on(FACE_UP)) ?? NONE
+    assert back.graph.nodes[node].slots == [0u64, id, 0u64, 0u64, 0u64]
+    let at: u64 = back.cell_of.lookup(id) ?? NONE
+    assert back.cells[at].view && back.cells[at].program.lists(VS_STONE)
+}
+
+test "View Cells drop when their Terminal is taken off" {
+    let (live, id): (Live, u64) = viewed()
+    live.take_off(vs_at().on(FACE_UP), true)
+    assert live.drops.len() == 1u64 && live.drops[0u64].cell == id && live.drops[0u64].pos == vs_at().on(FACE_UP)
+    // Its record stays for the item that goes on the ground.
+    assert live.grid.cell_of.contains(id)
+    let (next, _): (Live, u64) = viewed()
+    next.take_off(vs_at().on(FACE_UP), false)
+    assert next.drops.len() == 2u64 && next.drops[1u64].item == id_of("console") && next.drops[1u64].cell == 0u64
+}
+
+test "a Wireless Terminal has View Cells of its own, also over a save" {
+    let (live, id): (Live, u64) = viewed()
+    let phone: u64 = live.grid.new_handset()
+    let _: u64 = live.grid.new_handset()
+    // It works through a block that has none, or through a Terminal that has others.
+    live.screen_pos = vs_at().on(FACE_UP)
+    live.reach.handset = phone
+    assert live.view_cells().is_empty() && live.grid.view_slots(live.view_place()).len() == VIEW_SLOTS
+    let own: u64 = live.grid.new_view()
+    live.grid.set_view(live.view_place(), 3u64, own)
+    assert live.view_cells() == [own]
+    let .Some(back) = Grid.decode(live.grid.encode()) else { assert false; return }
+    let at: u64 = back.handset_at(phone) ?? NONE
+    assert back.view_slots(ViewPlace.Handset { at }) == [0u64, 0u64, 0u64, own, 0u64]
+    assert back.cell_of.contains(own) && !back.reach.handsets[at + 1u64].has_views()
+    live.grid.set_view(live.view_place(), 3u64, 0u64)
+    assert live.view_cells().is_empty()
+    live.close_local()
+    assert live.view_cells() == [id]
+}

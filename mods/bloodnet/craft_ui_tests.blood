@@ -1,0 +1,133 @@
+namespace bloodnet
+
+test "amounts are read from what is typed" {
+    assert read_amount("64") == 64u64 && read_amount("1,000") == 1000u64 && read_amount("") == 0u64
+    assert read_amount("12x") == 12u64 && read_amount("99999999999999999999") == REQUEST_MAX
+}
+
+test "clicks on a slot with an amount" {
+    let none: Stack = Stack { item: 0u64, count: 0u64 }
+    let one: Stack = dab(none, 5u64, false, 1u64, 999999u64)
+    assert one == Stack { item: 5u64, count: 1u64 }
+    assert dab(one, 5u64, false, 8u64, 999999u64).count == 9u64
+    assert dab(one, 6u64, false, 8u64, 999999u64) == Stack { item: 6u64, count: 8u64 }
+    assert dab(one, 6u64, true, 1u64, 999999u64) == none && dab(one, 0u64, false, 1u64, 999999u64) == none
+    assert dab(none, 6u64, true, 1u64, 999999u64) == none
+}
+
+test "a pattern shown on the screen writes the same pattern again" {
+    let c: Cookbook = ck_all()
+    let u: CraftUi = CraftUi.new()
+    u.mode = PatternKind.Crafting
+    u.swaps = true
+    u.grid[1u64] = CK_OAK
+    u.grid[4u64] = CK_BIRCH
+    u.redraft(c, Catalog.empty())
+    let .Some(p) = u.draft.clone() else { assert false; return }
+    let b: PatternBook = PatternBook.new()
+    let id: u64 = b.write(p)
+    u.clear_draft()
+    u.redraft(c, Catalog.empty())
+    assert u.draft is .None
+    let .Some(at) = b.find(id) else { assert false; return }
+    u.show_pattern(b.all[at])
+    u.redraft(c, Catalog.empty())
+    let .Some(q) = u.draft.clone() else { assert false; return }
+    assert b.write(q) == id
+    // The same for the two other kinds.
+    u.clear_draft()
+    u.mode = PatternKind.Processing
+    u.inputs[3u64] = Stack { item: 9u64, count: 3u64 }
+    u.outputs[1u64] = Stack { item: 8u64, count: 2u64 }
+    u.redraft(c, Catalog.empty())
+    let .Some(r) = u.draft.clone() else { assert false; return }
+    let rid: u64 = b.write(r)
+    u.show_pattern(b.all[b.find(rid) ?? 0u64])
+    u.redraft(c, Catalog.empty())
+    let .Some(r2) = u.draft.clone() else { assert false; return }
+    assert b.write(r2) == rid
+    u.clear_draft()
+    u.mode = PatternKind.Stonecutting
+    u.cut_from = CK_STONE
+    u.cut_to = CK_SLAB
+    u.redraft(c, Catalog.empty())
+    let .Some(s) = u.draft.clone() else { assert false; return }
+    let sid: u64 = b.write(s)
+    u.show_pattern(b.all[b.find(sid) ?? 0u64])
+    assert u.cut_from == CK_STONE && u.cut_to == CK_SLAB
+    u.clear_draft()
+    u.mode = PatternKind.Smithing
+    u.smith = [CK_DYE, CK_AXE, CK_STONE]
+    u.redraft(c, Catalog.empty())
+    let .Some(t) = u.draft.clone() else { assert false; return }
+    let tid: u64 = b.write(t)
+    u.show_pattern(b.all[b.find(tid) ?? 0u64])
+    u.redraft(c, Catalog.empty())
+    let .Some(t2) = u.draft.clone() else { assert false; return }
+    assert b.write(t2) == tid
+}
+
+test "crafting out of storage takes everything or nothing" {
+    let g: Grid = ct_grid()
+    assert g.store(ct_state(g), CT_ORE, 5u64).stored == 5u64
+    let p: Pattern = Pattern {
+        id: 0u64
+        kind: PatternKind.Crafting
+        slots: []
+        swaps: false
+        inputs: [Line { item: CT_ORE, count: 2u64, others: [] }, Line { item: CT_LOG, count: 1u64, others: [] }]
+        outputs: [Stack { item: CT_IRON, count: 1u64 }]
+    }
+    assert !g.craft_once(ct_state(g), p)
+    assert ct_count(g, CT_ORE) == 5u64
+    assert g.store(ct_state(g), CT_LOG, 1u64).stored == 1u64
+    assert g.craft_once(ct_state(g), p)
+    assert ct_count(g, CT_ORE) == 3u64 && ct_count(g, CT_LOG) == 0u64
+    assert !g.craft_once(ct_state(g), p)
+}
+
+test "the lines of a job say what is inside, on its way and still to do" {
+    let g: Grid = ct_grid()
+    assert g.store(ct_state(g), CT_LOG, 10u64).stored == 10u64
+    assert g.store(ct_state(g), CT_ORE, 100u64).stored == 100u64
+    assert g.start_job(0u64, ct_plan(g, CT_LADDER, 30u64)) is .None
+    let lines: Vec<JobLine> = g.crafts.cpus[0u64].lines(g.crafts.book)
+    assert !lines.is_empty()
+    for l in lines {
+        assert l.item == CT_LOG || l.item == CT_ORE || l.later > 0u64
+    }
+    let (pm, secs): (u64, u64) = g.crafts.cpus[0u64].progress(g.crafts.book)
+    assert pm == 0u64 && secs == 0u64
+}
+
+test "a job in a slow machine is not done until the machine gives something back" {
+    let g: Grid = ct_grid()
+    assert g.store(ct_state(g), CT_ORE, 4u64).stored == 4u64
+    assert g.start_job(0u64, ct_plan(g, CT_IRON, 4u64)) is .None
+    // All four crafts were handed out, one came back.
+    g.crafts.cpus[0u64].job.tasks[0u64].left = 0u64
+    g.crafts.cpus[0u64].due.add(CT_IRON, 3u64)
+    g.crafts.cpus[0u64].job.age = 200u64
+    assert g.crafts.cpus[0u64].progress(g.crafts.book) == (250u64, 30u64)
+}
+
+test "a negative priority survives a save" {
+    let g: Grid = ct_grid()
+    let at: u64 = g.graph.find(cw(1i32, -1i32, 0i32)) ?? NONE
+    g.graph.nodes[at].rank = -5i32
+    let bytes: Vec<u8> = g.encode()
+    let .Some(h) = Grid.decode(bytes.view_of()) else { assert false; return }
+    assert h.graph.nodes[h.graph.find(cw(1i32, -1i32, 0i32)) ?? 0u64].rank == -5i32
+}
+
+test "an amount is typed in items or in buckets" {
+    assert read_typed("1,250", Stuff.Items) == 1250u64 && read_typed("", Stuff.Items) == 0u64
+    assert read_typed("12345678", Stuff.Items) == 999999u64
+    assert read_typed("2.5", Stuff.Fluids) == 2500u64 && read_typed("0,125", Stuff.Fluids) == 125u64
+    assert read_typed("3", Stuff.Fluids) == 3000u64 && read_typed("1.23456", Stuff.Fluids) == 1234u64
+    assert read_typed("9999999", Stuff.Fluids) == 999999000u64 && read_typed(".", Stuff.Fluids) == 0u64
+    for n in [1u64, 144u64, 1000u64, 2500u64, 40050u64] {
+        assert read_typed(typed_text(n, Stuff.Items), Stuff.Items) == n
+        assert read_typed(typed_text(n, Stuff.Fluids), Stuff.Fluids) == n
+    }
+}

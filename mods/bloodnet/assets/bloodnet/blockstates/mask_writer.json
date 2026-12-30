@@ -1,0 +1,19 @@
+{
+  "variants": {
+    "facing=north": {
+      "model": "bloodnet:block/mask_writer"
+    },
+    "facing=south": {
+      "model": "bloodnet:block/mask_writer",
+      "y": 180
+    },
+    "facing=west": {
+      "model": "bloodnet:block/mask_writer",
+      "y": 270
+    },
+    "facing=east": {
+      "model": "bloodnet:block/mask_writer",
+      "y": 90
+    }
+  }
+}

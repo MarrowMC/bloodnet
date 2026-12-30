@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "RLR",
+    "CGC",
+    "RCR"
+  ],
+  "key": {
+    "R": "minecraft:glowstone_dust",
+    "L": "bloodnet:circuit_dense_memory",
+    "C": "bloodnet:cell_component_4k",
+    "G": "minecraft:glass"
+  },
+  "result": {
+    "id": "bloodnet:cell_component_16k",
+    "count": 1
+  }
+}

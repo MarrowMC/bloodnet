@@ -1,0 +1,387 @@
+namespace bloodnet
+
+// Spatial storage: Spatial Pylons frame a box, and a Spatial IO Port lifts what is inside into a
+// spatial cell. The blocks themselves are kept in the strip: a row of plots at the far edge of
+// the dimension they come from, loaded only while something is being moved.
+
+/// The three sizes of spatial cell: the longest side of what fits in each.
+pub fn jar_side(tier: u8) -> i32 {
+    match tier {
+        1u8 => 2i32,
+        2u8 => 16i32,
+        3u8 => 128i32,
+        _ => 0i32,
+    }
+}
+
+/// Registry path of the spatial cell of size `tier`: 1, 2 or 3.
+pub fn jar_path(tier: u8) -> str {
+    "spatial_cell_${jar_side(tier)}"
+}
+
+/// Which size of spatial cell `item` is; 0 when it is none.
+pub fn jar_tier(item: u64) -> u8 {
+    for t in 1u8..4u8 {
+        if item == id_of(jar_path(t)) {
+            return t
+        }
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------- the frame
+
+/// What is wrong with the pylons of a network.
+@derive(Copy, Eq)
+pub enum FrameFault {
+    None,
+    /// There are none.
+    Missing,
+    /// They span less than three blocks some way, so nothing is inside.
+    Flat,
+    /// This one is not on the outside of the box they span.
+    Inside { at: Pos },
+    /// This one touches no other.
+    Lone { at: Pos },
+    /// They are in more than one dimension. Cannot happen as networks are now.
+    Apart,
+}
+
+/// The box a network's pylons frame.
+@derive(Copy)
+pub struct PylonFrame {
+    /// What is inside.
+    pub inner: Bounds
+    pub fault: FrameFault
+    pub pylons: u64
+    /// Pylons at which moving a piece this size costs the least.
+    pub wanted: u64
+}
+
+/// Looks at the pylons of network `net`. They must all lie on the outside of the box they span,
+/// and each must touch another.
+pub fn Graph.frame(g: Graph, net: u64) -> PylonFrame {
+    let count: u64 = 0u64
+    let lo: Pos = Pos.at(0i32, 0i32, 0i32, 0i32)
+    let hi: Pos = lo
+    let fault: FrameFault = FrameFault.None
+    for n in g.nodes {
+        if n.net != net || n.kind != Kind.SpatialPylon {
+            continue
+        }
+        let p: Pos = n.pos
+        if count == 0u64 {
+            lo = p
+            hi = p
+        }
+        if p.dim != lo.dim {
+            fault = FrameFault.Apart
+        }
+        count = count + 1u64
+        lo = Pos { x: if p.x < lo.x { p.x } else { lo.x }, y: if p.y < lo.y { p.y } else { lo.y }, z: if p.z < lo.z { p.z } else { lo.z }, ..lo }
+        hi = Pos { x: if p.x > hi.x { p.x } else { hi.x }, y: if p.y > hi.y { p.y } else { hi.y }, z: if p.z > hi.z { p.z } else { hi.z }, ..hi }
+    }
+    let inner: Bounds = Bounds { dim: lo.dim, x: lo.x + 1i32, y: lo.y + 1i32, z: lo.z + 1i32, w: hi.x - lo.x - 1i32, h: hi.y - lo.y - 1i32, d: hi.z - lo.z - 1i32 }
+    if count == 0u64 {
+        return PylonFrame { inner: Bounds.none(), fault: FrameFault.Missing, pylons: 0u64, wanted: 0u64 }
+    }
+    if fault == FrameFault.None && (inner.w < 1i32 || inner.h < 1i32 || inner.d < 1i32) {
+        fault = FrameFault.Flat
+    }
+    if fault == FrameFault.None {
+        for n in g.nodes {
+            if n.net != net || n.kind != Kind.SpatialPylon {
+                continue
+            }
+            let p: Pos = n.pos
+            if inner.has(p) {
+                fault = FrameFault.Inside { at: p }
+                break
+            }
+            let touches: bool = false
+            for face in 0u8..6u8 {
+                if g.index.lookup(p.step(face)) is .Some(next) {
+                    touches = touches || (g.nodes[next].kind == Kind.SpatialPylon && g.nodes[next].net == net)
+                }
+            }
+            if !touches {
+                fault = FrameFault.Lone { at: p }
+                break
+            }
+        }
+    }
+    if fault != FrameFault.None {
+        return PylonFrame { inner, fault, pylons: count, wanted: 0u64 }
+    }
+    PylonFrame { inner, fault, pylons: count, wanted: pylons_wanted(inner) }
+}
+
+/// Pylons round a box of this size at which nothing is wasted.
+pub fn pylons_wanted(inner: Bounds) -> u64 {
+    let x: u64 = inner.w.to_u64() + 1u64
+    let y: u64 = inner.h.to_u64() + 1u64
+    let z: u64 = inner.d.to_u64() + 1u64
+    most(6u64, (x * z + x * y + y * z) * 3u64 / 8u64)
+}
+
+/// How well the pylons do, in thousandths.
+pub fn PylonFrame.efficiency(f: PylonFrame) -> u64 {
+    if f.wanted == 0u64 { 0u64 } else { least(1000u64, f.pylons * 1000u64 / f.wanted) }
+}
+
+/// Energy it takes to move a box of this size with pylons that are `efficiency` thousandths of
+/// the best.
+pub fn Tuning.move_cost_of(t: Tuning, inner: Bounds, efficiency: u64) -> u64 {
+    let base: f64 = (inner.w.to_f64() + 1.0f64) * (inner.h.to_f64() + 1.0f64) * (inner.d.to_f64() + 1.0f64) * t.spatial.to_f64() / 1000.0f64
+    let up: f64 = 1.0f64 + (t.spatial_power.to_f64() / 1000.0f64 - 1.0f64) * (1.0f64 - efficiency.to_f64() / 1000.0f64)
+    let total: f64 = if up <= 1.0f64 { base } else { std.f64.pow(base, up) }
+    t.used(total.floor().to_u64() * MILLI)
+}
+
+/// What to tell the player about pylons that do not work.
+pub fn FrameFault.text(f: FrameFault) -> str {
+    match f {
+        .None => "",
+        .Missing => "No Spatial Pylons in this network. Run lines of them along three edges of a box.",
+        .Flat => "The pylons lie flat. Run a line along the height, the width and the depth of a box.",
+        .Inside { at } => "The Spatial Pylon at ${at.x} ${at.y} ${at.z} is inside the box the others frame. Take it away.",
+        .Lone { at } => "The Spatial Pylon at ${at.x} ${at.y} ${at.z} stands alone. A line needs at least two.",
+        .Apart => "The pylons are in different worlds.",
+    }
+}
+
+// ---------------------------------------------------------------- the strip
+
+/// Where the plots begin, on x and z alike, and how far apart they are.
+pub const STRIP_START: i32 = 29000000i32
+pub const STRIP_PITCH: i32 = 160i32
+/// Plots in one row along x. The next row lies one step further on z.
+pub const STRIP_ROW: u64 = 6000u64
+/// Rows that fit before the edge of the world.
+pub const STRIP_ROWS: u64 = 6000u64
+/// Blocks between the edge of a plot and the piece in it. The seals of a move go here.
+pub const STRIP_MARGIN: i32 = 8i32
+
+/// Height of the bottom of the plots in `dim`: above what the game builds there. Nothing in a
+/// dimension that is not one of the game's own.
+pub fn strip_floor(dim: i32) -> Option<i32> {
+    match dim {
+        0i32 => .Some(190i32),
+        -1i32 => .Some(128i32),
+        1i32 => .Some(128i32),
+        _ => .None,
+    }
+}
+
+/// Where the strip of `dim` counts its plots: 0, 1 or 2.
+priv fn strip_index(dim: i32) -> u64 {
+    match dim {
+        0i32 => 0u64,
+        -1i32 => 1u64,
+        _ => 2u64,
+    }
+}
+
+/// The lowest corner of plot `plot` in `dim`, as a block.
+pub fn plot_corner(dim: i32, plot: u64) -> Pos {
+    let x: i32 = STRIP_START + (plot % STRIP_ROW).to_i32() * STRIP_PITCH
+    let z: i32 = STRIP_START + (plot / STRIP_ROW).to_i32() * STRIP_PITCH
+    Pos.at(dim, x, strip_floor(dim) ?? 0i32, z)
+}
+
+/// Where the marks of the questions go that a move asks: the first plot of the Overworld, which is
+/// never given to a piece.
+pub fn desk_corner() -> Pos {
+    plot_corner(0i32, 0u64)
+}
+
+/// True for the desk and the plots around it. The desk is loaded during a move, and the game does
+/// not write a chunk to disk and let go of it while one within 13 chunks has to stay loaded.
+pub fn near_desk(dim: i32, plot: u64) -> bool {
+    dim == 0i32 && plot % STRIP_ROW < 2u64 && plot / STRIP_ROW < 2u64
+}
+
+/// Where a piece this size lies in plot `plot` of `dim`.
+pub fn plot_span(dim: i32, plot: u64, size: Bounds) -> Bounds {
+    let c: Pos = plot_corner(dim, plot)
+    Bounds { dim, x: c.x + STRIP_MARGIN, y: c.y, z: c.z + STRIP_MARGIN, w: size.w, h: size.h, d: size.d }
+}
+
+/// True for a place in some strip.
+pub fn in_strip(p: Pos) -> bool {
+    p.x >= STRIP_START && p.z >= STRIP_START
+}
+
+// ---------------------------------------------------------------- pieces
+
+/// bloodnet's own blocks in a piece, with all they remember. Their positions count from the
+/// lowest corner of the piece as it was lifted.
+pub struct Crew {
+    pub nodes: Vec<Node>
+    /// The Dashboards' tiles, by the position of each Dashboard.
+    pub boards: Vec<(Pos, Board)>
+    /// The storage plan of each network the blocks were in; `Node.home` counts in this list.
+    pub plans: Vec<Ledger>
+    /// The name of the block each facade looks like, by the place of the facade.
+    pub facades: Vec<(Pos, str)>
+    /// What the Pattern Providers, the Assemblers and the crafting CPUs hold and do.
+    pub supplies: Vec<Supply>
+    pub benches: Vec<Assembler>
+    pub cpus: Vec<Cpu>
+    /// The fabrication lines, with the wafers under way, and the Mask Writers.
+    pub lines: Vec<FabLine>
+    pub desks: Vec<MaskDesk>
+}
+
+/// Nobody.
+pub fn Crew.none() -> Crew {
+    Crew {
+        nodes: Vec.new<Node>()
+        boards: Vec.new<(Pos, Board)>()
+        plans: Vec.new<Ledger>()
+        facades: Vec.new<(Pos, str)>()
+        supplies: Vec.new<Supply>()
+        benches: Vec.new<Assembler>()
+        cpus: Vec.new<Cpu>()
+        lines: Vec.new<FabLine>()
+        desks: Vec.new<MaskDesk>()
+    }
+}
+
+/// A piece of the world in a spatial cell.
+pub struct Piece {
+    pub id: u64
+    /// Its size as it was lifted. Position and dimension are left at nought.
+    pub size: Bounds
+    /// Where it lies in the strip, and the quarter turns it has there since it was lifted.
+    pub dim: i32
+    pub plot: u64
+    pub turned: u8
+    /// Blocks in it that are not air.
+    pub solid: u64
+    /// True when something alive or loose came along.
+    pub beasts: bool
+    /// Which way each block of ours that hangs on a face looked when it was lifted, by its
+    /// position from the lowest corner. The game does not turn those itself.
+    pub hung: Vec<(Pos, u8)>
+    /// A small picture of it.
+    pub mini: Mini
+    pub crew: Crew
+}
+
+/// The box a piece takes up in the strip.
+pub fn Piece.home(p: Piece) -> Bounds {
+    plot_span(p.dim, p.plot, p.size.turned(p.turned))
+}
+
+/// A Spatial IO Port's spatial cell and what is set on its screen.
+@derive(Copy)
+pub struct Berth {
+    pub pos: Pos
+    /// Size of the cell in it; 0 for none.
+    pub tier: u8
+    /// The piece in the cell; 0 for none.
+    pub piece: u64
+    /// Quarter turns the player asked for.
+    pub turn: u8
+    /// The lowest corner of the place where the piece will land, once one was picked.
+    pub corner: Pos
+    pub aimed: bool
+}
+
+/// A port without a cell.
+pub fn Berth.empty(pos: Pos) -> Berth {
+    Berth { pos, tier: 0u8, piece: 0u64, turn: 0u8, corner: pos, aimed: false }
+}
+
+/// What spatial storage keeps in the save.
+pub struct Spatial {
+    pub pieces: Vec<Piece>
+    pub next_piece: u64
+    pub berths: Vec<Berth>
+    /// The next plot that was never used, in the Overworld, the Nether and the End.
+    pub plots: Vec<u64>
+    /// The move that is going on, if any. There is never more than one in a world.
+    pub haul: Option<Haul>
+    /// Boxes that moves kept loaded and let go of, and whether one save has gone by since. The
+    /// game notes what is kept loaded only when it saves, and may have stopped before that.
+    pub loose: Vec<(Bounds, bool)>
+    /// Just read from the save, so what is loose has to be let go of once more. Not saved.
+    pub sweep: bool
+    /// The tick at which the game will next save by itself, as far as is known. Not saved.
+    pub due: u64
+}
+
+/// Nothing yet.
+pub fn Spatial.new() -> Spatial {
+    Spatial {
+        pieces: Vec.new<Piece>()
+        next_piece: 1u64
+        berths: Vec.new<Berth>()
+        plots: [1u64, 0u64, 0u64]
+        haul: .None
+        loose: Vec.new<(Bounds, bool)>()
+        sweep: false
+        due: 0u64
+    }
+}
+
+/// Where the piece `id` is in `pieces`, or `NONE`.
+pub fn Spatial.piece_at(s: Spatial, id: u64) -> u64 {
+    for i in 0u64..s.pieces.len() {
+        if s.pieces[i].id == id {
+            return i
+        }
+    }
+    NONE
+}
+
+/// Where the record of the port at `pos` is in `berths`, or `NONE`.
+pub fn Spatial.berth_at(s: Spatial, pos: Pos) -> u64 {
+    for i in 0u64..s.berths.len() {
+        if s.berths[i].pos == pos {
+            return i
+        }
+    }
+    NONE
+}
+
+/// The record of the port at `pos`, made now if it has none.
+pub fn Spatial.berth(mut s: Spatial, pos: Pos) -> u64 {
+    let at: u64 = s.berth_at(pos)
+    if at != NONE {
+        return at
+    }
+    s.berths.push(Berth.empty(pos))
+    s.berths.len() - 1u64
+}
+
+/// Takes the next plot of `dim` that was never used. Plots are not used twice, so the last copy
+/// of everything that was ever moved stays in the strip.
+pub fn Spatial.new_plot(mut s: Spatial, dim: i32) -> u64 {
+    let i: u64 = strip_index(dim)
+    while near_desk(dim, s.plots[i]) {
+        s.plots[i] = s.plots[i] + 1u64
+    }
+    let plot: u64 = s.plots[i]
+    s.plots[i] = plot + 1u64
+    plot
+}
+
+/// The next `n` plots of `dim` that will be given out.
+pub fn Spatial.next_plots(s: Spatial, dim: i32, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let plot: u64 = s.plots[strip_index(dim)]
+    while out.len() < n {
+        if !near_desk(dim, plot) {
+            out.push(plot)
+        }
+        plot = plot + 1u64
+    }
+    out
+}
+
+/// Plots of `dim` that were given out so far.
+pub fn Spatial.plots_used(s: Spatial, dim: i32) -> u64 {
+    s.plots[strip_index(dim)]
+}

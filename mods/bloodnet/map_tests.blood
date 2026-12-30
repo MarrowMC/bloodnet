@@ -1,0 +1,177 @@
+namespace bloodnet
+
+priv fn mp(x: i32, y: i32, z: i32) -> Pos {
+    Pos.at(0i32, x, y, z)
+}
+
+priv fn scanned(mut g: Grid, at: Pos) -> Scan {
+    let s: Scan = Scan.new()
+    s.anchor = .Some(at)
+    g.begin_tick()
+    s.run(mut g)
+    s
+}
+
+priv fn place_of(m: Sheet, s: Scan, p: Pos) -> Place {
+    m.places[s.at.lookup(p) ?? NONE]
+}
+
+/// A Controller with twelve Covered Cables east of it, a Drive south of the sixth, a Glass Cable
+/// up from the last, and an Import Bus on the fourth.
+priv fn map_grid() -> Grid {
+    let g: Grid = Grid.unmetered()
+    assert g.place(mp(0i32, 64i32, 0i32), Kind.Heart)
+    for x in 1i32..13i32 {
+        assert g.place(mp(x, 64i32, 0i32), Kind.Vein)
+    }
+    assert g.place(mp(6i32, 64i32, 1i32), Kind.Drive)
+    assert g.place(mp(12i32, 65i32, 0i32), Kind.Capillary)
+    assert g.place(mp(4i32, 64i32, 0i32).on(FACE_NORTH), Kind.Intake)
+    g
+}
+
+test "a straight stretch of cable is one line, and views turn the network" {
+    let g: Grid = map_grid()
+    let s: Scan = scanned(mut g, mp(1i32, 64i32, 0i32))
+    let m: Sheet = Sheet.new()
+    m.update(s, View.Top, Layer.Health)
+    // The stretch, the Drive's link and the bus's link. The Glass Cable goes straight up.
+    assert m.runs.len() == 3u64
+    let long: u64 = 0u64
+    for r in m.runs {
+        if r.u1 - r.u0 == 12.0f32 {
+            long = long + 1u64
+            assert r.wide == 2u8 && r.v0 == 0.0f32
+        }
+    }
+    assert long == 1u64
+    let drive: Place = place_of(m, s, mp(6i32, 64i32, 1i32))
+    assert drive.u == 6.0f32 && drive.v == 1.0f32
+    assert place_of(m, s, mp(4i32, 64i32, 0i32).on(FACE_NORTH)).v < 0.0f32
+    assert m.u0 == 0.0f32 && m.u1 == 12.0f32
+    m.update(s, View.South, Layer.Health)
+    // Seen from the side the Glass Cable shows, and the Drive is behind nothing.
+    assert place_of(m, s, mp(12i32, 65i32, 0i32)).v == -1.0f32
+    assert m.runs.len() == 2u64
+    m.update(s, View.East, Layer.Health)
+    assert place_of(m, s, mp(6i32, 64i32, 1i32)).u == -1.0f32
+    assert m.near(s, -1.0f32, 0.0f32, 0.4f32)[0u64] == (s.at.lookup(mp(6i32, 64i32, 1i32)) ?? NONE)
+}
+
+test "the tree keeps the longest route straight and hangs the rest below without overlap" {
+    let g: Grid = map_grid()
+    for x in 1i32..12i32 {
+        if x != 6i32 {
+            assert g.place(mp(x, 64i32, 1i32), Kind.EnergyCell)
+        }
+        assert g.place(mp(x, 63i32, 0i32), Kind.EnergyCell)
+    }
+    let s: Scan = scanned(mut g, mp(1i32, 64i32, 0i32))
+    let m: Sheet = Sheet.new()
+    m.update(s, View.Tree, Layer.Health)
+    assert place_of(m, s, mp(12i32, 65i32, 0i32)).v == 0.0f32
+    assert place_of(m, s, mp(0i32, 64i32, 0i32)).u == 0.0f32
+    for a in 0u64..m.places.len() {
+        for b in 0u64..a {
+            assert m.places[a].u != m.places[b].u || m.places[a].v != m.places[b].v
+        }
+    }
+    assert m.v1 <= 4.0f32
+}
+
+test "traffic splits a stretch where it changes" {
+    let g: Grid = map_grid()
+    let drive: u64 = g.graph.find(mp(6i32, 64i32, 1i32)) ?? NONE
+    let id: u64 = g.new_cell(2u8, Stuff.Items)
+    assert g.slot_put(drive, 0u64, id) == id
+    let s: Scan = Scan.new()
+    s.anchor = .Some(mp(1i32, 64i32, 0i32))
+    for _ in 0u64..60u64 {
+        g.begin_tick()
+        s.run(mut g)
+        let bus: u64 = g.graph.find(mp(4i32, 64i32, 0i32).on(FACE_NORTH)) ?? NONE
+        assert g.deposit(bus, 7u64, 3u64).stored == 3u64
+    }
+    let m: Sheet = Sheet.new()
+    m.update(s, View.Top, Layer.Traffic)
+    let busy: u64 = 0u64
+    for r in m.runs {
+        if r.along > 0u64 && r.against > 0u64 {
+            busy = busy + 1u64
+            assert r.u0 == 0.0f32 && r.u1 == 4.0f32
+            assert r.item == 7u64 && r.along == 600u64
+        }
+    }
+    assert busy == 1u64
+}
+
+test "the map stays where it is when the block to show is in view already" {
+    let a: Analyser = Analyser.new()
+    a.zoom = SHOW_ZOOM
+    a.cu = 0.0f32
+    a.cv = 0.0f32
+    a.bring(Place { u: 2.0f32, v: 1.0f32, w: 0i32 }, 300.0f32, 200.0f32)
+    assert a.cu == 0.0f32 && a.cv == 0.0f32
+    a.bring(Place { u: 90.0f32, v: 1.0f32, w: 0i32 }, 300.0f32, 200.0f32)
+    assert a.cu == 90.0f32 && a.cv == 1.0f32
+    // From afar it comes closer even to what is in view.
+    a.zoom = 1u64
+    a.bring(Place { u: 91.0f32, v: 1.0f32, w: 0i32 }, 300.0f32, 200.0f32)
+    assert a.zoom == SHOW_ZOOM && a.cu == 91.0f32
+}
+
+test "the map moves only as far as it takes to keep the selected block in sight" {
+    let a: Analyser = Analyser.new()
+    a.nudge(Place { u: 5.0f32, v: 1.0f32, w: 0i32 }, 200.0f32, 200.0f32)
+    assert a.cu == 0.0f32 && a.cv == 0.0f32
+    // 8 pixels to a block: 76 pixels from the middle is as far as it may be.
+    a.nudge(Place { u: 20.0f32, v: 1.0f32, w: 0i32 }, 200.0f32, 200.0f32)
+    assert a.cu == 10.5f32 && a.cv == 0.0f32
+}
+
+test "the way through a channel tunnel is a thin line in the tree and no cable on the map" {
+    let g: Grid = Grid.unmetered()
+    assert g.place(mp(0i32, 64i32, 0i32), Kind.Heart)
+    assert g.place(mp(1i32, 64i32, 0i32), Kind.Vein)
+    // The tunnel leads from the first cable to the second; its ends sit on a network of their own.
+    for x in 1i32..11i32 {
+        assert g.place(mp(x, 65i32, 0i32), Kind.Capillary)
+    }
+    for (x, output) in [(1i32, false), (10i32, true)] {
+        let end: Pos = mp(x, 65i32, 0i32).on(FACE_DOWN)
+        assert g.place(end, Kind.Tunnel)
+        let at: u64 = g.graph.find(end) ?? NONE
+        g.graph.nodes[at].end.link = 5u32
+        g.graph.nodes[at].end.output = output
+        g.graph.nodes[at].end.live = true
+    }
+    for x in 10i32..13i32 {
+        assert g.place(mp(x, 64i32, 0i32), Kind.Vein)
+    }
+    g.rebuild()
+    let s: Scan = scanned(mut g, mp(1i32, 64i32, 0i32))
+    assert s.spots.len() == 5u64
+    let far: u64 = s.at.lookup(mp(10i32, 64i32, 0i32)) ?? NONE
+    assert s.spots[far].parent == (s.at.lookup(mp(1i32, 64i32, 0i32)) ?? NONE)
+    assert s.hops(far) && !s.hops(s.at.lookup(mp(11i32, 64i32, 0i32)) ?? NONE)
+    let m: Sheet = Sheet.new()
+    m.update(s, View.Top, Layer.Health)
+    // The two short cables, and between them the link through the tunnel.
+    assert m.runs.len() == 3u64
+    for r in m.runs {
+        assert r.hop == (r.u1 - r.u0 == 9.0f32)
+    }
+    m.update(s, View.Tree, Layer.Health)
+    // Every step of the way has its line, and only the one through the tunnel is thin.
+    let drawn: f32 = 0.0f32
+    let thin: u64 = 0u64
+    for r in m.runs {
+        drawn = drawn + (r.u1 - r.u0)
+        if r.hop {
+            assert r.wide == 1u8 && r.limit == CHANNELS_DENSE
+            thin = thin + 1u64
+        }
+    }
+    assert thin == 1u64
+    assert drawn == place_of(m, s, mp(12i32, 64i32, 0i32)).u
+}

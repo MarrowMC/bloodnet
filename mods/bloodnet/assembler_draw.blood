@@ -1,0 +1,367 @@
+namespace bloodnet
+
+// What an Assembler shows in the world. Its block is an empty room with a window on every side. While
+// it works, the thing it makes hangs in the middle, small ones of what goes in drift towards it, and
+// the line round every window is lit. Without work it stands empty and dark.
+
+/// How far away the lines, the thing that is made and its ingredients are drawn, in blocks. The
+/// ingredients shrink over the last two blocks.
+priv const GLOW_REACH: f64 = 48.0f64
+priv const MADE_REACH: f64 = 32.0f64
+priv const PARTS_REACH: f64 = 7.0f64
+/// How far behind the camera's plane an Assembler still counts as in view, in blocks.
+priv const ROOM_BEHIND: f64 = 1.0f64
+/// Most different ingredients that drift in at a time.
+pub const PARTS_SHOWN: u64 = 4u64
+/// Ticks that everything stays as it is after a craft. The next one often starts a moment later, and
+/// the room must not go dark in between.
+pub const REST_TICKS: u64 = 10u64
+/// Seconds that the light takes to come on and to go out, and the thing to appear and to vanish.
+priv const RISE_SECS: f32 = 0.2f32
+priv const FALL_SECS: f32 = 0.45f32
+/// Seconds that a block takes to turn round once, and an ingredient to reach the middle.
+priv const SPIN_SECS: f32 = 9.0f32
+priv const DRIFT_SECS: f32 = 1.5f32
+/// How large things are drawn, as a part of what the game draws in an item frame or a slot.
+priv const MADE_SOLID: f32 = 0.7f32
+priv const MADE_FLAT: f32 = 0.46f32
+priv const PART_SOLID: f32 = 0.2f32
+priv const PART_FLAT: f32 = 0.14f32
+/// Where an ingredient starts: so far out from the middle, and so far above or below it.
+priv const DRIFT_OUT: f32 = 0.33f32
+priv const DRIFT_UP: f32 = 0.16f32
+/// The least light that falls on things in the room, as the game counts it.
+priv const ROOM_LIGHT: u8 = 12u8
+priv const LINE_DRAW: u16 = marrow.MESH_FLAG_CUTOUT | marrow.MESH_FLAG_UNSHADED
+priv const TAU: f32 = 6.2831855f32
+
+/// What there is to see in an Assembler.
+pub struct Making {
+    /// What comes out.
+    pub item: u64
+    /// The different things that go in, at most `PARTS_SHOWN`.
+    pub parts: Vec<u64>
+    /// False when it stands still: for want of power, or because nothing takes what it made.
+    pub busy: bool
+}
+
+/// What the Assembler at `b` in the list works on or still holds. Nothing for an idle one, and for
+/// one that waits for more ingredients.
+pub fn Grid.making(g: Grid, b: u64) -> Option<Making> {
+    let node: u64 = g.graph.find(g.crafts.benches[b].pos)?
+    let parts: Vec<u64> = Vec.new<u64>()
+    let given: u64 = g.crafts.benches[b].pattern
+    if given != 0u64 {
+        let at: u64 = g.crafts.book.find(given)?
+        for st in g.crafts.benches[b].batch {
+            add_part(mut parts, st.item)
+        }
+        return .Some(Making { item: g.crafts.book.all[at].outputs[0u64].item, parts: move parts, busy: g.graph.online(node) })
+    }
+    if !g.crafts.benches[b].out.is_empty() {
+        return .Some(Making { item: g.crafts.benches[b].out[0u64].item, parts: move parts, busy: false })
+    }
+    let plan: u64 = g.own_plan(b)?
+    if g.crafts.book.all[plan].lacks(g.crafts.benches[b].squares) != NONE {
+        return .None
+    }
+    for item in g.crafts.benches[b].squares {
+        add_part(mut parts, item)
+    }
+    .Some(Making { item: g.crafts.book.all[plan].outputs[0u64].item, parts: move parts, busy: g.graph.online(node) })
+}
+
+priv fn add_part(mut parts: Vec<u64>, item: u64) {
+    if item != 0u64 && parts.len() < PARTS_SHOWN && !parts.contains(item) {
+        parts.push(item)
+    }
+}
+
+/// An item as the game draws it.
+@derive(Copy)
+pub struct Prop {
+    pub icon: u64
+    /// Marrow's number for its data, or 0.
+    pub meta: u32
+    /// It is a block and not a flat picture.
+    pub solid: bool
+}
+
+/// The room of one Assembler near the player.
+pub struct Room {
+    pub pos: Pos
+    pub made: Prop
+    pub parts: Vec<Prop>
+    /// Whether the light is to be on, and the thing to be there.
+    pub lit: bool
+    pub there: bool
+    /// The last tick with work.
+    pub last: u64
+    /// How far the light is on and the thing has appeared, 0 to 1.
+    pub glow: f32
+    pub size: f32
+    /// Still there when the Assemblers were last looked through.
+    seen: u64
+}
+
+/// The rooms to draw, and what they are drawn with.
+pub struct Rooms {
+    pub all: Vec<Room>
+    pub at: Map<Pos, u64>
+    /// Which items are blocks, looked up once each.
+    pub solid: Map<u64, bool>
+    listed: u64
+    /// When the last frame was drawn, in nanoseconds.
+    clock: u64
+    lines: u32
+    halves: u32
+    tried: bool
+}
+
+pub fn Rooms.new() -> Rooms {
+    Rooms { all: Vec.new<Room>(), at: Map.new<Pos, u64>(), solid: Map.new<u64, bool>(), listed: NONE, clock: 0u64, lines: 0u32, halves: 1u32, tried: false }
+}
+
+/// A dark and empty room.
+pub fn Room.new(pos: Pos) -> Room {
+    Room { pos, made: Prop { icon: 0u64, meta: 0u32, solid: false }, parts: Vec.new<Prop>(), lit: false, there: false, last: 0u64, glow: 0.0f32, size: 0.0f32, seen: 0u64 }
+}
+
+/// Notes at `tick` whether there is something to see, and whether it is worked on. Returns false once
+/// the room is empty and dark again.
+pub fn Room.follow(mut s: Room, there: bool, busy: bool, tick: u64) -> bool {
+    if busy {
+        s.last = tick
+    }
+    let resting: bool = s.last != 0u64 && tick <= s.last + REST_TICKS
+    s.lit = busy || (resting && s.lit)
+    s.there = there || resting
+    s.lit || s.there || s.glow > 0.0f32 || s.size > 0.0f32
+}
+
+/// Moves the light and the size on by `secs` seconds.
+pub fn Room.step(mut s: Room, secs: f32) {
+    s.glow = eased(s.glow, s.lit, secs)
+    s.size = eased(s.size, s.there, secs)
+}
+
+priv fn eased(now: f32, on: bool, secs: f32) -> f32 {
+    if on { (now + secs / RISE_SECS).min(1.0f32) } else { (now - secs / FALL_SECS).max(0.0f32) }
+}
+
+/// Whether the game draws an item as a block, by the text of its file in `items`.
+pub fn is_solid_item(text: str) -> bool {
+    text.contains(":block/") || text.contains("\"block/") || text.contains(":special\"")
+}
+
+/// The turn that shows the front of something, which looks south by itself, to a camera that lies in
+/// the direction `(x, y, z)` from it. `sway` turns it a little further to the side.
+pub fn turn_to(x: f32, y: f32, z: f32, sway: f32) -> [f32; 4] {
+    let yaw: f64 = std.f64.atan2(x.to_f64(), z.to_f64()) + sway.to_f64()
+    let flat: f64 = (x * x + z * z).to_f64().sqrt()
+    let up: f64 = std.f64.atan2(y.to_f64(), flat).max(-1.05f64).min(1.05f64)
+    let (sy, cy): (f64, f64) = (std.f64.sin(yaw * 0.5f64), std.f64.cos(yaw * 0.5f64))
+    let (sx, cx): (f64, f64) = (std.f64.sin(up * -0.5f64), std.f64.cos(up * -0.5f64))
+    [(cy * sx).to_f32(), (sy * cx).to_f32(), (-(sy * sx)).to_f32(), (cy * cx).to_f32()]
+}
+
+/// Where an ingredient is, counted from the middle of the room, and how large, after `part` of its way
+/// from 0 to 1. `turn` is the direction it comes from, in radians, and `high` says from above.
+pub fn drift(part: f32, turn: f32, high: bool) -> ([f32; 3], f32) {
+    // Slow at first, then faster, as if drawn in.
+    let left: f32 = 1.0f32 - part * part
+    let grown: f32 = (part * 5.0f32).min(1.0f32) * ((1.0f32 - part) * 4.0f32).min(1.0f32)
+    let up: f32 = if high { DRIFT_UP } else { -DRIFT_UP }
+    ([std.f64.cos(turn.to_f64()).to_f32() * DRIFT_OUT * left, up * left, std.f64.sin(turn.to_f64()).to_f32() * DRIFT_OUT * left], grown)
+}
+
+/// A different start for every place, so that a wall of them does not move as one.
+priv fn offset_of(pos: Pos) -> f32 {
+    let n: i64 = (pos.x.to_i64() * 7i64 + pos.y.to_i64() * 13i64 + pos.z.to_i64() * 29i64) % 16i64
+    (n + 16i64).to_f32() / 16.0f32
+}
+
+/// The part of `secs` that is left after taking off whole turns of `each` seconds, as 0 to 1.
+priv fn turns(secs: f64, each: f32, from: f32) -> f32 {
+    let t: f64 = secs / each.to_f64() + from.to_f64()
+    (t - std.f64.floor(t)).to_f32()
+}
+
+priv fn Live.prop_of(mut live: Live, item: u64) -> Prop needs { marrow.Data } {
+    let icon: u64 = live.catalog.icon_of(live.grid.base(item))
+    let meta: u32 = if live.grid.specials.find(item) is .Some(at) { live.grid.specials.list[at].meta } else { 0u32 }
+    if live.rooms.solid.lookup(icon) is .Some(solid) {
+        return Prop { icon, meta, solid }
+    }
+    let solid: bool = false
+    if live.catalog.thing_at.lookup(icon) is .Some(at) {
+        if pack_file(file_of("items", live.catalog.things[at].path)) is .Some(text) {
+            solid = is_solid_item(std.text.from_utf8_lossy(text))
+        }
+        live.rooms.solid.insert(icon, solid)
+    }
+    Prop { icon, meta, solid }
+}
+
+/// True when the Assembler at `pos` has a Provider on every side, so that nobody can look in.
+priv fn Graph.walled_in(g: Graph, pos: Pos) -> bool {
+    for face in 0u8..6u8 {
+        let .Some(at) = g.find(pos.step(face)) else { return false }
+        if g.nodes[at].kind != Kind.Provider {
+            return false
+        }
+    }
+    true
+}
+
+/// Looks through the Assembler near the camera, once a tick.
+priv fn Live.list_rooms(mut live: Live, cam: marrow.CameraPose) needs { marrow.Data } {
+    let tick: u64 = live.grid.tick
+    for b in 0u64..live.grid.crafts.benches.len() {
+        let pos: Pos = live.grid.crafts.benches[b].pos
+        let x: f64 = pos.x.to_f64() + 0.5f64 - cam.x
+        let y: f64 = pos.y.to_f64() + 0.5f64 - cam.y
+        let z: f64 = pos.z.to_f64() + 0.5f64 - cam.z
+        if pos.dim != cam.dim || x * x + y * y + z * z > GLOW_REACH * GLOW_REACH {
+            continue
+        }
+        let making: Option<Making> = live.grid.making(b)
+        let at: u64 = live.rooms.at.lookup(pos) ?? NONE
+        if (making is .None && at == NONE) || live.grid.graph.walled_in(pos) {
+            continue
+        }
+        if at == NONE {
+            at = live.rooms.all.len()
+            live.rooms.at.insert(pos, at)
+            live.rooms.all.push(Room.new(pos))
+        }
+        let there: bool = making is .Some(_)
+        let busy: bool = false
+        if making is .Some(m) {
+            busy = m.busy
+            let made: Prop = live.prop_of(m.item)
+            let parts: Vec<Prop> = Vec.new<Prop>()
+            for item in m.parts {
+                parts.push(live.prop_of(item))
+            }
+            live.rooms.all[at].made = made
+            // A result that waits keeps what was drawn beside it until the light is out.
+            if !parts.is_empty() {
+                live.rooms.all[at].parts = move parts
+            }
+        }
+        if live.rooms.all[at].follow(there, busy, tick) {
+            live.rooms.all[at].seen = tick
+        }
+    }
+    // Those that are done, too far away or gone.
+    let kept: Vec<Room> = Vec.new<Room>()
+    let where_: Map<Pos, u64> = Map.new<Pos, u64>()
+    for s in live.rooms.all {
+        if s.seen == tick {
+            where_.insert(s.pos, kept.len())
+            kept.push(s.clone())
+        }
+    }
+    live.rooms.all = move kept
+    live.rooms.at = move where_
+}
+
+/// Draws the rooms of the Assemblers near the camera that have something to show.
+pub fn Live.draw_benches(mut live: Live) needs { marrow.Core, marrow.Data, marrow.Gpu, marrow.Assets } {
+    if live.grid.crafts.benches.is_empty() {
+        return
+    }
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    if live.rooms.listed != live.grid.tick {
+        live.rooms.listed = live.grid.tick
+        live.list_rooms(cam)
+    }
+    let now: u64 = marrow.Core.wall_time_ns()
+    // A pause of the game must not count as time that went by.
+    let step: f32 = (minus(now, live.rooms.clock) / 1000000u64).to_f32().min(100.0f32) / 1000.0f32
+    live.rooms.clock = now
+    if live.rooms.all.is_empty() {
+        return
+    }
+    let secs: f64 = ((now / 1000000u64) % 36000000u64).to_f64() / 1000.0f64
+    let turn: f64 = cam.yaw.to_f64() * 0.017453292519943295f64
+    let tilt: f64 = cam.pitch.to_f64() * 0.017453292519943295f64
+    let (dx, dy, dz): (f64, f64, f64) = (-std.f64.sin(turn) * std.f64.cos(tilt), -std.f64.sin(tilt), std.f64.cos(turn) * std.f64.cos(tilt))
+    let lines: Vec<marrow.MeshInstance> = Vec.new<marrow.MeshInstance>()
+    let items: Vec<marrow.WorldItemInstance> = Vec.new<marrow.WorldItemInstance>()
+    for i in 0u64..live.rooms.all.len() {
+        live.rooms.all[i].step(step)
+        let s: Room = live.rooms.all[i]
+        let x: f64 = s.pos.x.to_f64() + 0.5f64 - cam.x
+        let y: f64 = s.pos.y.to_f64() + 0.5f64 - cam.y
+        let z: f64 = s.pos.z.to_f64() + 0.5f64 - cam.z
+        let far: f64 = x * x + y * y + z * z
+        if x * dx + y * dy + z * dz < -ROOM_BEHIND {
+            continue
+        }
+        let from: f32 = offset_of(s.pos)
+        if s.glow > 0.0f32 {
+            // Breathes a little, and starts out as dim as the line that is painted on the block.
+            let breath: f32 = std.f64.sin(turns(secs, 3.0f32, from).to_f64() * TAU.to_f64()).to_f32()
+            let level: f32 = (0.35f32 + 0.65f32 * s.glow) * (0.95f32 + 0.05f32 * breath)
+            let v: u32 = (level * 255.0f32).to_u32()
+            lines.push(marrow.MeshInstance {
+                rel_pos_sx: [x.to_f32(), y.to_f32(), z.to_f32(), 1.0f32]
+                quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                scale_yz: [1.0f32, 1.0f32]
+                uv_rect: [0u16, 0u16, 65535u16, (65535u32 / live.rooms.halves).to_u16()]
+                rgba_le: 0xFF000000u32 | v << 16u32 | v << 8u32 | v
+                light_mat: [0u8, 0u8, 0u8, 255u8]
+                meta: [0u16, 0u16, LINE_DRAW, 0u16]
+            })
+        }
+        if far > MADE_REACH * MADE_REACH || s.size == 0.0f32 {
+            continue
+        }
+        let sway: f32 = std.f64.sin(turns(secs, SPIN_SECS * 0.5f32, from).to_f64() * TAU.to_f64()).to_f32() * 0.3f32
+        let face: [f32; 4] = turn_to(-x.to_f32(), -y.to_f32(), -z.to_f32(), sway)
+        let half: f64 = turns(secs, SPIN_SECS, from).to_f64() * 3.141592653589793f64
+        let spin: [f32; 4] = [0.0f32, std.f64.sin(half).to_f32(), 0.0f32, std.f64.cos(half).to_f32()]
+        items.push(prop_at(s.made, s.pos, [0.0f32, 0.0f32, 0.0f32], face, spin, s.size * (if s.made.solid { MADE_SOLID } else { MADE_FLAT })))
+        if far > PARTS_REACH * PARTS_REACH || s.glow == 0.0f32 {
+            continue
+        }
+        let near: f32 = s.glow * ((PARTS_REACH - far.sqrt()) * 0.5f64).min(1.0f64).to_f32()
+        for p in 0u64..s.parts.len() {
+            let share: f32 = p.to_f32() / s.parts.len().to_f32()
+            let (at, grown): ([f32; 3], f32) = drift(turns(secs, DRIFT_SECS, from + share), (share + from) * TAU + 0.785f32, p % 2u64 == 0u64)
+            let size: f32 = grown * near * (if s.parts[p].solid { PART_SOLID } else { PART_FLAT })
+            if size > 0.01f32 {
+                items.push(prop_at(s.parts[p], s.pos, at, face, spin, size))
+            }
+        }
+    }
+    if !lines.is_empty() {
+        if !live.rooms.tried {
+            live.rooms.tried = true
+            let skin: Skin = load_skin("workcell_light")
+            live.rooms.lines = skin.mesh
+            live.rooms.halves = if skin.lights { 2u32 } else { 1u32 }
+        }
+        if live.rooms.lines != 0u32 {
+            marrow.Gpu.mesh_draw_instanced(live.rooms.lines, lines)
+        }
+    }
+    if !items.is_empty() {
+        let _: u32 = marrow.Gpu.world_item_draw(items.view_of())
+    }
+}
+
+/// One thing in the room at `pos`: a block turns by itself, and a flat picture shows its `face`.
+priv fn prop_at(p: Prop, pos: Pos, at: [f32; 3], face: [f32; 4], spin: [f32; 4], size: f32) -> marrow.WorldItemInstance {
+    marrow.WorldItemInstance {
+        meta_id: p.meta
+        display_ctx: if p.solid { marrow.ITEM_DISPLAY_FIXED } else { marrow.ITEM_DISPLAY_GUI }
+        block_light: ROOM_LIGHT
+        quat: if p.solid { spin } else { face }
+        scale: [size, size, size]
+        flags: marrow.WORLD_ITEM_FLAG_AUTO_LIGHT | marrow.WORLD_ITEM_FLAG_MIN_LIGHT
+        ..marrow.WorldItemInstance.at(p.icon, pos.x.to_f64() + 0.5f64 + at[0].to_f64(), pos.y.to_f64() + 0.5f64 + at[1].to_f64(), pos.z.to_f64() + 0.5f64 + at[2].to_f64())
+    }
+}

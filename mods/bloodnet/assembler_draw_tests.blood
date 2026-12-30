@@ -1,0 +1,115 @@
+namespace bloodnet
+
+priv const AD_PLANK: u64 = 301u64
+priv const AD_STICK: u64 = 302u64
+priv const AD_IRON: u64 = 303u64
+priv const AD_PICK: u64 = 304u64
+
+/// A network with power, a Provider and an Assembler beside it.
+priv fn ad_grid() -> Grid {
+    let g: Grid = Grid.unmetered()
+    assert g.place(cw(0i32, 0i32, 0i32), Kind.Heart) && g.place(cw(1i32, 0i32, 0i32), Kind.Provider) && g.place(cw(2i32, 0i32, 0i32), Kind.Workcell)
+    g
+}
+
+/// A pickaxe from three iron and two sticks.
+priv fn ad_pick(mut g: Grid) -> u64 {
+    let i: Stack = Stack { item: AD_IRON, count: 1u64 }
+    let s: Stack = Stack { item: AD_STICK, count: 1u64 }
+    let o: Stack = Stack { item: 0u64, count: 0u64 }
+    g.crafts.book.write(Pattern {
+        id: 0u64, kind: PatternKind.Crafting, slots: [i, i, i, o, s, o, o, s, o], swaps: false
+        inputs: [Line { item: AD_IRON, count: 3u64, others: Vec.new<u64>() }, Line { item: AD_STICK, count: 2u64, others: Vec.new<u64>() }]
+        outputs: [Stack { item: AD_PICK, count: 1u64 }, Stack { item: AD_PLANK, count: 1u64 }]
+    })
+}
+
+test "an Assembler shows what a Provider has it make, from the first tick to the last" {
+    let g: Grid = ad_grid()
+    assert g.making(0u64) is .None
+    let at: u64 = g.crafts.book.find(ad_pick(mut g)) ?? NONE
+    let docks: Vec<Dock> = Vec.new<Dock>()
+    assert g.hand_out(0u64, at, [Stack { item: AD_IRON, count: 3u64 }, Stack { item: AD_STICK, count: 2u64 }], mut docks)
+    for _ in 0u64..10u64 {
+        let .Some(m) = g.making(0u64) else { assert false; return }
+        // The thing itself, not what is left over, and each ingredient once.
+        assert m.item == AD_PICK && m.busy && m.parts == [AD_IRON, AD_STICK]
+        g.begin_tick()
+        g.run_benches()
+    }
+    assert g.making(0u64) is .None
+}
+
+test "an Assembler that works alone shows nothing while it waits and its result until that is gone" {
+    let g: Grid = ad_grid()
+    g.crafts.benches[0u64].card = ad_pick(mut g)
+    assert g.making(0u64) is .None
+    assert g.lay_in(0u64, AD_IRON, 3u64, false) == 3u64 && g.lay_in(0u64, AD_STICK, 1u64, false) == 1u64
+    assert g.making(0u64) is .None
+    assert g.lay_in(0u64, AD_STICK, 1u64, false) == 1u64
+    let .Some(now) = g.making(0u64) else { assert false; return }
+    assert now.item == AD_PICK && now.busy && now.parts == [AD_IRON, AD_STICK]
+    for _ in 0u64..10u64 {
+        g.begin_tick()
+        g.run_benches()
+    }
+    let .Some(done) = g.making(0u64) else { assert false; return }
+    assert done.item == AD_PICK && !done.busy && done.parts.is_empty()
+    assert g.crafts.benches[0u64].take_made(AD_PICK, 1u64) == 1u64 && g.crafts.benches[0u64].take_made(AD_PLANK, 1u64) == 1u64
+    assert g.making(0u64) is .None
+}
+
+test "without power an Assembler shows its work, but no light" {
+    let g: Grid = ad_grid()
+    g.crafts.benches[0u64].pattern = ad_pick(mut g)
+    let node: u64 = g.graph.find(cw(2i32, 0i32, 0i32)) ?? NONE
+    g.graph.nets[g.graph.nodes[node].net].powered = false
+    let .Some(m) = g.making(0u64) else { assert false; return }
+    assert m.item == AD_PICK && !m.busy
+}
+
+test "the light in an Assembler stays on between two crafts and goes out softly after the last" {
+    let r: Room = Room.new(cw(2i32, 0i32, 0i32))
+    assert r.follow(true, true, 100u64) && r.lit && r.there
+    r.step(0.1f32)
+    assert r.glow > 0.4f32 && r.glow < 0.6f32
+    r.step(1.0f32)
+    assert r.glow == 1.0f32 && r.size == 1.0f32
+    // A gap no longer than the rest changes nothing.
+    for tick in 101u64..=100u64 + REST_TICKS {
+        assert r.follow(false, false, tick) && r.lit && r.there
+    }
+    assert r.follow(true, true, 111u64) && r.lit
+    let end: u64 = 111u64 + REST_TICKS + 1u64
+    assert r.follow(false, false, end) && !r.lit && !r.there
+    r.step(0.2f32)
+    assert r.glow > 0.0f32 && r.glow < 1.0f32 && r.follow(false, false, end + 4u64)
+    r.step(1.0f32)
+    assert !r.follow(false, false, end + 20u64)
+    // A result that waits is there without light, however long it takes.
+    assert r.follow(true, false, 500u64) && r.there && !r.lit
+}
+
+test "ingredients come in from the side, small at both ends of their way" {
+    let (from, small): ([f32; 3], f32) = drift(0.0f32, 0.0f32, true)
+    let (_, whole): ([f32; 3], f32) = drift(0.5f32, 0.0f32, true)
+    let (to, none): ([f32; 3], f32) = drift(1.0f32, 0.0f32, true)
+    assert from[0] > 0.3f32 && from[1] > 0.1f32 && small == 0.0f32
+    assert whole == 1.0f32
+    assert to == [0.0f32, 0.0f32, 0.0f32] && none == 0.0f32
+}
+
+test "a flat item turns its front to whoever looks" {
+    // From the south it is as it stands; from the east its front, which is south, comes to the east.
+    assert turn_to(0.0f32, 0.0f32, 3.0f32, 0.0f32) == [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let east: [f32; 3] = turned(turn_to(3.0f32, 0.0f32, 0.0f32, 0.0f32), 0.0f32, 0.0f32, 1.0f32)
+    assert east[0] > 0.999f32
+    let above: [f32; 3] = turned(turn_to(0.0f32, 2.0f32, 2.0f32, 0.0f32), 0.0f32, 0.0f32, 1.0f32)
+    assert above[1] > 0.7f32 && above[2] > 0.7f32
+}
+
+test "an item is a block when its file names the model of one" {
+    assert is_solid_item("{\"model\":{\"type\":\"minecraft:model\",\"model\":\"minecraft:block/piston_inventory\"}}")
+    assert is_solid_item("{\"model\":{\"type\":\"minecraft:special\",\"base\":\"minecraft:item/chest\"}}")
+    assert !is_solid_item("{\"model\":{\"type\":\"minecraft:model\",\"model\":\"minecraft:item/iron_pickaxe\"}}")
+}

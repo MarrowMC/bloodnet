@@ -1,0 +1,87 @@
+namespace bloodnet
+
+// The map of a cell: every item in it as a tile, as large as the bytes it takes.
+
+/// One item on the map.
+@derive(Copy)
+pub struct Tile {
+    pub item: u64
+    /// What it takes, with what the cell charges for each different item.
+    pub bytes: u64
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// Bytes that `item` takes up in the cell.
+pub fn Cell.bytes_of(c: Cell, item: u64) -> u64 {
+    let n: u64 = c.count(item)
+    let per: u64 = c.per_byte()
+    if n == 0u64 { 0u64 } else { c.type_bytes() + (n + per - 1u64) / per }
+}
+
+/// How far from square a tile is that is `a` by `b`: 1 for a square, more for a strip.
+priv fn stretch(a: f32, b: f32) -> f32 {
+    if a <= 0.0f32 || b <= 0.0f32 {
+        return 1000000.0f32
+    }
+    if a > b { a / b } else { b / a }
+}
+
+/// Lays the cell's items out on `w` by `h`, the largest first, in tiles as near to squares as
+/// they come. Each row of tiles goes along the shorter side of the space that is left, and takes
+/// one more tile for as long as that makes its tiles squarer.
+pub fn Cell.tiles(c: Cell, w: f32, h: f32) -> Vec<Tile> {
+    let out: Vec<Tile> = Vec.new<Tile>()
+    let left: u64 = 0u64
+    for st in c.stacks {
+        let bytes: u64 = c.bytes_of(st.item)
+        left = left + bytes
+        out.push(Tile { item: st.item, bytes, x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 })
+    }
+    out.sort_by { (a: Tile, b: Tile) -> std.Ordering => if a.bytes == b.bytes { a.item.cmp(b.item) } else { b.bytes.cmp(a.bytes) } }
+    let (x, y, rw, rh): (f32, f32, f32, f32) = (0.0f32, 0.0f32, w, h)
+    let i: u64 = 0u64
+    while i < out.len() && left > 0u64 {
+        let side: f32 = if rw < rh { rw } else { rh }
+        let scale: f32 = rw * rh / left.to_f32()
+        let sum: u64 = 0u64
+        let worst: f32 = 1000000.0f32
+        let end: u64 = i
+        while end < out.len() {
+            let more: u64 = sum + out[end].bytes
+            let deep: f32 = more.to_f32() * scale / side
+            let big: f32 = stretch(deep, out[i].bytes.to_f32() * scale / deep)
+            let small: f32 = stretch(deep, out[end].bytes.to_f32() * scale / deep)
+            let now: f32 = if big > small { big } else { small }
+            if end > i && now > worst {
+                break
+            }
+            worst = now
+            sum = more
+            end = end + 1u64
+        }
+        let deep: f32 = sum.to_f32() * scale / side
+        let along: f32 = 0.0f32
+        for t in i..end {
+            let long: f32 = out[t].bytes.to_f32() * scale / deep
+            if rw < rh {
+                out[t] = Tile { x: x + along, y, w: long, h: deep, ..out[t] }
+            } else {
+                out[t] = Tile { x, y: y + along, w: deep, h: long, ..out[t] }
+            }
+            along = along + long
+        }
+        if rw < rh {
+            y = y + deep
+            rh = rh - deep
+        } else {
+            x = x + deep
+            rw = rw - deep
+        }
+        left = left - sum
+        i = end
+    }
+    out
+}

@@ -1,0 +1,90 @@
+namespace bloodnet
+
+// What the game's own tooltip says about a cell: how full it is and what it is set to.
+
+/// One line of a tooltip.
+pub struct TipLine {
+    pub text: str
+    pub color: u32
+}
+
+/// Lines of a program that a tooltip names before it only counts the rest.
+priv const TIP_ENTRIES: u64 = 5u64
+
+priv fn tip(text: str, color: u32) -> TipLine {
+    TipLine { text: text.clone(), color }
+}
+
+/// What the lines of the cell's program do, in the words the Workbench and the tooltip share.
+pub fn Cell.mode_text(c: Cell) -> str {
+    if c.program.entries.is_empty() {
+        if c.view { "Shows everything" } else { "Takes anything" }
+    } else if c.view {
+        if c.deny { "Hides these" } else { "Shows only these" }
+    } else if c.deny {
+        "Refuses these"
+    } else {
+        "Takes only these"
+    }
+}
+
+/// Everything a tooltip says about the cell.
+pub fn Cell.tip(c: Cell, names: Names) -> Vec<TipLine> {
+    let out: Vec<TipLine> = Vec.new<TipLine>()
+    if !c.view {
+        let lines: Vec<str> = c.lines()
+        out.push(tip(lines[0], light_color(c.light())))
+        out.push(tip(lines[1], UI_DIM))
+    }
+    let n: u64 = c.program.entries.len()
+    if c.view || n > 0u64 {
+        out.push(tip(if n == 0u64 { c.mode_text() } else { "${c.mode_text()}:" }, UI_TEXT))
+    }
+    // One more line is as long as saying that there is one more.
+    let shown: u64 = if n > TIP_ENTRIES + 1u64 { TIP_ENTRIES } else { n }
+    for i in 0u64..shown {
+        out.push(tip("  ${c.program.entries[i].text(names)}", UI_DIM))
+    }
+    if n > shown {
+        out.push(tip("  and ${n - shown} more", UI_DIM))
+    }
+    for card in all_cards() {
+        if c.has(card) {
+            out.push(tip(card.label(), UI_TEXT))
+        }
+    }
+    out
+}
+
+/// What the tooltip of the stack `h` says. Nothing when it is no cell.
+pub fn Grid.tip(g: Grid, h: Held, names: Names) -> Vec<TipLine> {
+    if g.known_cell(h) is .Some(id) {
+        if g.cell_of.lookup(id) is .Some(at) {
+            return g.cells[at].tip(names)
+        }
+    }
+    if h.aux != 0u64 || !is_cell_item(h.item) {
+        return Vec.new<TipLine>()
+    }
+    let fresh: Cell = if cell_kind_of(h.item) is .Some((tier, stuff)) { Cell.new(0u64, tier, stuff) } else { Cell.new_view(0u64) }
+    fresh.tip(names)
+}
+
+/// Adds the lines for the stack that the game shows a tooltip of.
+pub fn add_tip() needs { marrow.Core, marrow.Ui } {
+    let .Some(c) = marrow.Ui.tooltip_context() else { return }
+    if c.kind != marrow.TOOLTIP_KIND_LINES || !is_cell_item(c.item_hash) {
+        return
+    }
+    match live_acquire_wait() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let live: Live = move slot
+            defer live_release(handle, persisted, move live)
+            live.ready_names()
+            for line in live.grid.tip(Held { item: c.item_hash, count: c.count.to_u64(), aux: c.meta_id.to_u64() }, live.names) {
+                let _: bool = marrow.Ui.tooltip_add_line(line.text, line.color, 0u8)
+            }
+        }
+    }
+}

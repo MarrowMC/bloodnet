@@ -1,0 +1,296 @@
+namespace bloodnet
+
+// Finds out from the game's own files whether a facade can look like a block.
+//
+// A plate of a facade shows the whole picture that the block has on that side. That is what a player
+// sees on most blocks, but not on one whose model is made of many boxes: its picture is a sheet with
+// a small patch for each of them, and a plate would show the sheet. So a block is only taken when
+// each side of its model is one square that fills the side with the whole of a picture.
+
+/// Most models that build on each other, most packs with the same file, and most bytes of one file.
+priv const PARENTS_MAX: u32 = 16u32
+priv const PACKS_MAX: u32 = 64u32
+priv const PACK_FILE_MAX: i64 = 1048576i64
+
+/// One side of one box in a block's model.
+@derive(Copy)
+pub struct ModelSide {
+    /// The game leaves it out when a block covers this face, if any.
+    pub hidden_by: Option<u8>
+    pub face: u8
+    /// It fills the side of the block, and with the whole of its picture.
+    pub whole: bool
+}
+
+/// A model that a block consists of.
+pub struct ModelPiece {
+    /// False when the game may take another one in its place.
+    pub sure: bool
+    pub sides: Vec<ModelSide>
+}
+
+/// The text of a file of the resource packs, with those of other mods. `id` is `ns:path`. When
+/// several packs have it, the game uses the last one.
+pub fn pack_file(id: str) -> Option<Vec<u8>> needs { marrow.Data } {
+    let none: [u8; 0] = []
+    let len: i64 = -1i64
+    let last: u32 = 0u32
+    for i in 0u32..PACKS_MAX {
+        let next: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_CLIENT, id, i, mut none)
+        if next == marrow.DATA_RES_ERR_NOT_FOUND {
+            break
+        }
+        len = next
+        last = i
+    }
+    if len <= 0i64 || len > PACK_FILE_MAX {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(len.to_u64(), 0u8)
+    if marrow.Data.read_data_resource(marrow.DATA_DOMAIN_CLIENT, id, last, mut buf.view_of_mut()) != len {
+        return .None
+    }
+    .Some(buf)
+}
+
+/// The file `<folder>/<path>.json` for the thing called `name`; without a namespace it is the game's own.
+pub fn file_of(folder: str, name: str) -> str {
+    let full: str = if name.contains(":") { name.clone() } else { "minecraft:${name}" }
+    "${full.replace(":", ":${folder}/")}.json"
+}
+
+/// The face called `name` in a model file.
+priv fn face_called(name: str) -> Option<u8> {
+    let names: Vec<str> = ["down", "up", "north", "south", "west", "east"]
+    for i in 0u8..6u8 {
+        if names[i.to_u64()] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Where `face` ends up when a block state turns its model by `x` and then by `y` degrees.
+pub fn model_turned(face: u8, x: i64, y: i64) -> u8 {
+    let out: u8 = face
+    for _ in 0i64..(x / 90i64) % 4i64 {
+        out = if out == FACE_UP { FACE_NORTH } else if out == FACE_NORTH { FACE_DOWN } else if out == FACE_DOWN { FACE_SOUTH } else if out == FACE_SOUTH { FACE_UP } else { out }
+    }
+    for _ in 0i64..(y / 90i64) % 4i64 {
+        out = if out == FACE_NORTH { FACE_EAST } else if out == FACE_EAST { FACE_SOUTH } else if out == FACE_SOUTH { FACE_WEST } else if out == FACE_WEST { FACE_NORTH } else { out }
+    }
+    out
+}
+
+/// The numbers of a list.
+priv fn numbers(list: std.json.Cursor) -> Vec<f64> fails { std.json.Bad } {
+    let out: Vec<f64> = Vec.new<f64>()
+    let it: std.json.Cursor = list
+    while it.next_elem()? is .Some(n) {
+        out.push(n.as_f64()?)
+    }
+    out
+}
+
+priv fn spans(a: f64, b: f64) -> bool {
+    let d: f64 = if a < b { b - a } else { a - b }
+    d > 15.99f64
+}
+
+/// The sides of all boxes in the text of a model, turned by `x` and `y`. `.None` when it has no
+/// boxes of its own but may get them from its parent.
+pub fn sides_in_model(text: [u8], x: i64, y: i64) -> Option<Vec<ModelSide>> fails { std.json.Bad } {
+    let .Some(boxes) = std.json.Cursor.new(text).get_field("elements")? else { return .None }
+    let out: Vec<ModelSide> = Vec.new<ModelSide>()
+    let it: std.json.Cursor = boxes
+    while it.next_elem()? is .Some(e) {
+        let lo: Vec<f64> = numbers(e.field("from")?)?
+        let hi: Vec<f64> = numbers(e.field("to")?)?
+        // Some editors write a turn by nothing on every box.
+        let straight: bool = match e.get_field("rotation")? {
+            .Some(turn) => turn.f64_or("angle", 1.0f64)? == 0.0f64,
+            .None => true,
+        }
+        let faces: std.json.Cursor = e.field("faces")?
+        while faces.next_field()? is .Some(f) {
+            let .Some(face) = face_called(f.key_str()?) else { continue }
+            // The two directions that this side stretches in.
+            let (a, b): (u64, u64) = if face < 2u8 { (0u64, 2u64) } else if face < 4u8 { (0u64, 1u64) } else { (2u64, 1u64) }
+            let whole: bool = straight && lo.len() == 3u64 && hi.len() == 3u64 && spans(lo[a], hi[a]) && spans(lo[b], hi[b])
+            // Without a rectangle of its own a side shows the part of the picture that it covers.
+            if f.value.get_field("uv")? is .Some(uv) {
+                let r: Vec<f64> = numbers(uv)?
+                whole = whole && r.len() == 4u64 && spans(r[0], r[2]) && spans(r[1], r[3])
+            }
+            let hidden_by: Option<u8> = match face_called(f.value.str_or("cullface", "")?) {
+                .Some(c) => .Some(model_turned(c, x, y)),
+                .None => .None,
+            }
+            out.push(ModelSide { hidden_by, face: model_turned(face, x, y), whole })
+        }
+    }
+    .Some(out)
+}
+
+/// The sides of the model called `name`, with those it takes from its parents.
+priv fn sides_of_model(name: str, x: i64, y: i64) -> Vec<ModelSide> needs { marrow.Data } fails { std.json.Bad } {
+    let next: str = name.clone()
+    for _ in 0u32..PARENTS_MAX {
+        let .Some(text) = pack_file(file_of("models", next)) else { break }
+        if sides_in_model(text, x, y)? is .Some(sides) {
+            return sides
+        }
+        let .Some(parent) = std.json.Cursor.new(text).opt_str("parent")? else { break }
+        next = parent
+    }
+    Vec.new<ModelSide>()
+}
+
+/// Whether a block with the properties `props` (`a=b,c=d`) has all those in `wanted`.
+priv fn has_props(props: str, wanted: str) -> bool {
+    for w in wanted.split(",") {
+        let found: bool = w.len() == 0u64
+        for p in props.split(",") {
+            found = found || p == w
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether the condition of a part of a block state holds for a block with the properties `props`.
+pub fn part_shown(when: std.json.Cursor, props: str) -> bool fails { std.json.Bad } {
+    let it: std.json.Cursor = when
+    while it.next_field()? is .Some(f) {
+        let key: str = f.key_str()?
+        if key == "OR" || key == "AND" {
+            let any: bool = false
+            let all: bool = true
+            let each: std.json.Cursor = f.value
+            while each.next_elem()? is .Some(c) {
+                let yes: bool = part_shown(c, props)?
+                any = any || yes
+                all = all && yes
+            }
+            if !(if key == "OR" { any } else { all }) {
+                return false
+            }
+            continue
+        }
+        // One value or several, `a|b`, and with a `!` in front everything but those.
+        let raw: str = std.text.from_utf8_lossy(f.value.raw()?).replace("\"", "")
+        let not: bool = raw.starts_with("!")
+        let one: bool = false
+        for v in raw.replace("!", "").split("|") {
+            one = one || has_props(props, "${key}=${v}")
+        }
+        if one == not {
+            return false
+        }
+    }
+    true
+}
+
+/// The model that an entry of a block state names, turned the way it says.
+priv fn piece_of(named: std.json.Cursor, sure: bool) -> ModelPiece needs { marrow.Data } fails { std.json.Bad } {
+    let sides: Vec<ModelSide> = sides_of_model(named.field("model")?.as_str()?, named.i64_or("x", 0i64)?, named.i64_or("y", 0i64)?)?
+    ModelPiece { sure, sides: move sides }
+}
+
+/// Adds the model a block state names, or all of a list that the game picks one from.
+priv fn add_pieces(mut out: Vec<ModelPiece>, named: std.json.Cursor) needs { marrow.Data } fails { std.json.Bad } {
+    if !(named.kind()? is .Array) {
+        out.push(piece_of(named, true)?)
+        return
+    }
+    let first: u64 = out.len()
+    let it: std.json.Cursor = named
+    while it.next_elem()? is .Some(m) {
+        out.push(piece_of(m, false)?)
+    }
+    if out.len() > first {
+        out[out.len() - 1u64].sure = true
+    }
+}
+
+/// The models of a block with the properties `props`, from the text of its block state file.
+priv fn pieces_of(text: [u8], props: str) -> Vec<ModelPiece> needs { marrow.Data } fails { std.json.Bad } {
+    let out: Vec<ModelPiece> = Vec.new<ModelPiece>()
+    let root: std.json.Cursor = std.json.Cursor.new(text)
+    if root.get_field("variants")? is .Some(variants) {
+        let it: std.json.Cursor = variants
+        while it.next_field()? is .Some(v) {
+            if has_props(props, v.key_str()?) {
+                add_pieces(mut out, v.value)?
+                break
+            }
+        }
+    } else if root.get_field("multipart")? is .Some(parts) {
+        let it: std.json.Cursor = parts
+        while it.next_elem()? is .Some(p) {
+            let shown: bool = match p.get_field("when")? {
+                .Some(when) => part_shown(when, props)?,
+                .None => true,
+            }
+            if shown {
+                add_pieces(mut out, p.field("apply")?)?
+            }
+        }
+    }
+    out
+}
+
+/// True when a plate on every face would show what the block shows there. For each face Marrow
+/// takes the picture of the first side that a block in front would hide; failing that, of the first
+/// that looks that way; and failing that, of the first of all.
+pub fn all_sides_whole(pieces: Vec<ModelPiece>) -> bool {
+    for face in 0u8..6u8 {
+        let done: bool = false
+        let found: bool = false
+        for pass in 0u8..3u8 {
+            for p in pieces {
+                if done {
+                    break
+                }
+                for s in p.sides {
+                    let fits: bool = match s.hidden_by {
+                        .Some(c) => pass == 0u8 && c == face,
+                        .None => pass == 2u8 || pass == 1u8 && s.face == face,
+                    }
+                    if fits {
+                        if !s.whole {
+                            return false
+                        }
+                        found = true
+                        done = p.sure
+                        break
+                    }
+                }
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether the block called `name`, in its state number `state`, has one whole picture on each side.
+/// The files are there wherever the game draws; a server without a screen has none, and says yes.
+pub fn has_plain_sides(name: str, state: u32) -> bool needs { marrow.Data, marrow.WorldRead } {
+    let .Some(text) = pack_file(file_of("blockstates", name)) else {
+        return pack_file(file_of("blockstates", "stone")) is .None
+    }
+    let buf: [u8; 1024] = [0u8; 1024]
+    let len: i64 = marrow.WorldRead.block_state_name(state, mut buf)
+    if len <= 0i64 || len > 1024i64 {
+        return false
+    }
+    // `ns:path[a=b,c=d]`, or without properties just the name.
+    let full: str = std.text.from_utf8_lossy(buf[0u64..len.to_u64()])
+    let props: str = full.replace(name, "").replace("[", "").replace("]", "")
+    let pieces: Vec<ModelPiece> = try { pieces_of(text, props)? } catch { std.json.Bad { .. } => return false }
+    all_sides_whole(pieces)
+}

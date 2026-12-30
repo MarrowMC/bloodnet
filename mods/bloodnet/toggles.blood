@@ -1,0 +1,66 @@
+namespace bloodnet
+
+// Toggle Buses and Inverted Toggle Buses: a redstone signal decides whether they join the two
+// sides. As with a lamp, it does not matter on which side of the block the signal arrives.
+
+/// Ticks between two looks at the redstone around each Toggle Bus.
+priv const TOGGLE_EVERY: u64 = 2u64
+
+/// Tells the Toggle Bus at node `at` whether its block has a signal. Returns true when that opened
+/// or closed it; the networks then have to be worked out again.
+pub fn Graph.signal(mut g: Graph, at: u64, on: bool) -> bool {
+    let open: bool = match g.nodes[at].kind {
+        .Toggle => on,
+        .ToggleInverted => !on,
+        _ => return false,
+    }
+    if g.nodes[at].open == open {
+        return false
+    }
+    g.nodes[at].open = open
+    g.dirty = true
+    true
+}
+
+/// Whether anything around the block at `pos` gives it a redstone signal. `.None` when that
+/// cannot be told, because a place next to it is not loaded.
+pub fn signal_at(pos: Pos) -> Option<bool> needs { marrow.WorldRead } {
+    let sure: bool = true
+    for face in 0u8..6u8 {
+        let next: Pos = pos.step(face)
+        let state: u32 = marrow.WorldRead.get_block(next.dim, next.x, next.y, next.z)
+        if state == marrow.BLOCK_UNLOADED {
+            sure = false
+        } else if state != 0u32 {
+            let (weak, _): (u8, u8) = marrow.WorldRead.redstone_signal(next.dim, next.x, next.y, next.z, face_opposite(face))
+            if weak > 0u8 {
+                return .Some(true)
+            }
+        }
+    }
+    if sure { .Some(false) } else { .None }
+}
+
+/// Opens and closes every Toggle Bus whose signal changed.
+pub fn Live.run_toggles(mut live: Live) needs { marrow.WorldRead } {
+    if live.grid.tick % TOGGLE_EVERY != 0u64 {
+        return
+    }
+    let changed: bool = false
+    for at in 0u64..live.grid.graph.nodes.len() {
+        if !(live.grid.graph.nodes[at].kind is .Toggle | .ToggleInverted) {
+            continue
+        }
+        let pos: Pos = live.grid.graph.nodes[at].pos.block()
+        if signal_at(pos) is .Some(on) {
+            if live.grid.graph.signal(at, on) {
+                live.touched.push(pos)
+                changed = true
+            }
+        }
+    }
+    if changed {
+        live.dirty = true
+        live.grid.rebuild()
+    }
+}

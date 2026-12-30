@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "ITI",
+    "FLF"
+  ],
+  "key": {
+    "I": "minecraft:iron_ingot",
+    "T": "minecraft:redstone_torch",
+    "F": "bloodnet:filament",
+    "L": "bloodnet:circuit_routing"
+  },
+  "result": {
+    "id": "bloodnet:toggle",
+    "count": 1
+  }
+}

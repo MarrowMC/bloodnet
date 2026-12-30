@@ -1,0 +1,84 @@
+namespace bloodnet
+
+// Drawing the stack at the mouse pointer over several slots, as in the game's own windows: the left
+// button shares it out evenly and the right button leaves one in each.
+
+/// The slots of the inventory drawn over since the button went down.
+@derive(Copy, Eq)
+pub struct Stroke {
+    /// One bit for each slot; 0 while nothing is drawn.
+    pub slots: u64
+    /// With the right button.
+    pub right: bool
+    /// Over the squares of a pattern or a crafting grid instead.
+    pub squares: bool
+}
+
+pub fn Stroke.none() -> Stroke {
+    Stroke { slots: 0u64, right: false, squares: false }
+}
+
+/// How many slots have been drawn over.
+pub fn Stroke.len(s: Stroke) -> u64 {
+    let n: u64 = 0u64
+    for ui in 0u64..INV_SLOTS {
+        n = n + ((s.slots >> ui) & 1u64)
+    }
+    n
+}
+
+/// The slot of an inventory with its first slot at `x`, `y` that lies under `mx`, `my`.
+pub fn slot_under(x: f32, y: f32, mx: f32, my: f32) -> Option<u64> {
+    for ui in 0u64..INV_SLOTS {
+        let sx: f32 = x + (ui % 9u64).to_f32() * CELL
+        let sy: f32 = y + (ui / 9u64).to_f32() * CELL + (if ui >= 27u64 { 4.0f32 } else { 0.0f32 })
+        if mx >= sx && mx < sx + CELL && my >= sy && my < sy + CELL {
+            return .Some(ui)
+        }
+    }
+    .None
+}
+
+/// True when what is in hand can lie in slot `ui` with what is there.
+pub fn Live.can_join(live: Live, ui: u64) -> bool {
+    let there: Held = live.inv[ui]
+    let h: Hand = live.hand
+    !h.is_empty() && h.from != Source.Nowhere && (h.from == (Source.Slot { ui }) || there.count == 0u64 || (there.item == h.item && there.aux == h.aux))
+}
+
+/// Takes further slots into the stroke while the button is down, and sends it on its way when that
+/// goes up. `x`, `y` is where the first slot of the inventory is.
+pub fn Live.follow_stroke(mut live: Live, x: f32, y: f32) needs { marrow.Ui, marrow.Input } {
+    if live.stroke.slots == 0u64 {
+        return
+    }
+    if live.hand.is_empty() {
+        live.stroke = Stroke.none()
+        return
+    }
+    if (marrow.Input.mouse_buttons() & (if live.stroke.right { 2u32 } else { 1u32 })) != 0u32 {
+        let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
+        if slot_under(x, y, mx, my) is .Some(ui) {
+            if live.can_join(ui) && live.stroke.len() < live.hand.count {
+                live.stroke.slots = live.stroke.slots | (1u64 << ui)
+            }
+        }
+        for ui in 0u64..INV_SLOTS {
+            if (live.stroke.slots >> ui) & 1u64 == 1u64 {
+                ui_rect(x + (ui % 9u64).to_f32() * CELL + 1.0f32, y + (ui / 9u64).to_f32() * CELL + (if ui >= 27u64 { 5.0f32 } else { 1.0f32 }), 16.0f32, 16.0f32, 0xFFFFFF50u32)
+            }
+        }
+        return
+    }
+    let s: Stroke = live.stroke
+    live.stroke = Stroke.none()
+    if s.len() > 1u64 {
+        live.actions.push(UiAction { kind: ACT_SPREAD, slot: 0u64, item: s.slots, one: s.right, left: 0u64, age: 0u64 })
+        return
+    }
+    for ui in 0u64..INV_SLOTS {
+        if (s.slots >> ui) & 1u64 == 1u64 {
+            live.actions.push(UiAction { kind: ACT_SLOT, slot: ui, item: 0u64, one: s.right, left: 0u64, age: 0u64 })
+        }
+    }
+}

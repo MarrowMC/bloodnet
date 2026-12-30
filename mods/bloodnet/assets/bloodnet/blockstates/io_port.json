@@ -1,0 +1,19 @@
+{
+  "variants": {
+    "facing=north": {
+      "model": "bloodnet:block/io_port"
+    },
+    "facing=south": {
+      "model": "bloodnet:block/io_port",
+      "y": 180
+    },
+    "facing=west": {
+      "model": "bloodnet:block/io_port",
+      "y": 270
+    },
+    "facing=east": {
+      "model": "bloodnet:block/io_port",
+      "y": 90
+    }
+  }
+}

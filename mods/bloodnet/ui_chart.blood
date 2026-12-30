@@ -1,0 +1,94 @@
+namespace bloodnet
+
+// Graphs for the analyser: a fine line over a faint wash of its colour, on one scale.
+
+/// Where a graph lies and how it is divided.
+@derive(Copy)
+pub struct Plot {
+    pub x: f32
+    /// The line the values stand on.
+    pub base: f32
+    pub w: f32
+    pub h: f32
+    /// Samples across the whole width; fewer than that start at the right.
+    pub slots: u64
+    /// The value at full height.
+    pub top: f32
+    /// Values hang below the line instead of standing on it.
+    pub down: bool
+}
+
+/// The largest value in `vals`.
+pub fn highest(vals: Vec<f32>) -> f32 {
+    let m: f32 = 0.0f32
+    for v in vals {
+        m = if v > m { v } else { m }
+    }
+    m
+}
+
+/// The next round number from `v` up: 1, 2 or 5 with zeros after it, and at least `least_top`.
+pub fn round_top(v: f32, least_top: f32) -> f32 {
+    let step: f32 = 1.0f32
+    let want: f32 = if v > least_top { v } else { least_top }
+    while step < want && step < 1000000000000000.0f32 {
+        if step * 2.0f32 >= want {
+            return step * 2.0f32
+        }
+        if step * 5.0f32 >= want {
+            return step * 5.0f32
+        }
+        step = step * 10.0f32
+    }
+    step
+}
+
+/// Draws `vals`, oldest first.
+pub fn draw_line(p: Pixels, plot: Plot, vals: Vec<f32>, rgba: u32) needs { marrow.Ui } {
+    let n: u64 = least(vals.len(), plot.slots)
+    if n == 0u64 || plot.top <= 0.0f32 {
+        return
+    }
+    let one: f32 = p.one()
+    let t: f32 = one * 2.0f32
+    let wash: u32 = faded(rgba, 0x26u32)
+    let skip: u64 = vals.len() - n
+    let step: f32 = plot.w / plot.slots.to_f32()
+    let start: f32 = plot.x + (plot.slots - n).to_f32() * step
+    let before: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < n {
+        let h: f32 = line_height(p, plot, vals[skip + i])
+        let end: u64 = i + 1u64
+        while end < n && line_height(p, plot, vals[skip + end]) == h {
+            end = end + 1u64
+        }
+        let x0: f32 = whole_pixel(p, start + i.to_f32() * step)
+        let x1: f32 = whole_pixel(p, start + end.to_f32() * step)
+        let y: f32 = if plot.down { plot.base + h } else { plot.base - h }
+        if h > 0.0f32 {
+            // Without its round corners, which would leave notches along the base.
+            marrow.Ui.push_clip(marrow.rect(plot.x, if plot.down { plot.base } else { plot.base - plot.h - 1.0f32 }, plot.w, plot.h + 1.0f32))
+            ink(x0, if plot.down { plot.base - 1.0f32 } else { y }, x1 - x0, h + 1.0f32, wash)
+            marrow.Ui.pop_clip()
+        }
+        ink(x0, if plot.down { y - t } else { y }, x1 - x0, t, rgba)
+        if i > 0u64 && before != h {
+            let lo: f32 = if before < h { before } else { h }
+            let hi: f32 = if before < h { h } else { before }
+            ink(x0 - one, if plot.down { plot.base + lo - t } else { plot.base - hi }, t, hi - lo + t, rgba)
+        }
+        before = h
+        i = end
+    }
+}
+
+priv fn line_height(p: Pixels, plot: Plot, v: f32) -> f32 {
+    let k: f32 = v / plot.top
+    whole_pixel(p, plot.h * (if k > 1.0f32 { 1.0f32 } else if k < 0.0f32 { 0.0f32 } else { k }))
+}
+
+priv fn whole_pixel(p: Pixels, v: f32) -> f32 {
+    let s: f32 = most(p.scale, 1u64).to_f32()
+    (v * s + 0.5f32).floor() / s
+}

@@ -1,0 +1,19 @@
+{
+  "variants": {
+    "facing=north": {
+      "model": "bloodnet:block/drive"
+    },
+    "facing=south": {
+      "model": "bloodnet:block/drive",
+      "y": 180
+    },
+    "facing=west": {
+      "model": "bloodnet:block/drive",
+      "y": 270
+    },
+    "facing=east": {
+      "model": "bloodnet:block/drive",
+      "y": 90
+    }
+  }
+}

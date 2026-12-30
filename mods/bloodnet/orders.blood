@@ -1,0 +1,225 @@
+namespace bloodnet
+
+// What a move asks the game to do. Marrow has no calls to copy a chest with what is in it, so
+// these become commands. They are all `strict`: the game then puts blocks down exactly as they
+// were and tells no block next to them, so nothing breaks off, falls or flows. A command gives no answer back to a mod, so a question is asked with a
+// block of ours: a Spatial Pylon is put in the margin of the plot, and the command takes it away
+// if the answer is yes. A mod is told when one of its blocks goes away.
+
+/// One thing for the game to do.
+@derive(Copy)
+pub enum Order {
+    /// Stops the world, or lets it go on. Players are not stopped.
+    Freeze { on: bool },
+    /// Lets the stopped world go on for a few ticks. The game only lets go of a chunk that was
+    /// used when time passes.
+    Tick,
+    /// Makes the game save everything within 15 seconds.
+    Save,
+    /// Writes everything to disk at once: first the blocks of each dimension, then its animals,
+    /// and what the mod remembers last of all. The game waits until each part is on disk. Within
+    /// the blocks, and within the animals, no order is known.
+    Flush,
+    /// Keeps the chunks under a box loaded, or lets go of them.
+    Force { at: Bounds, on: bool },
+    /// Copies the blocks of a box, with what they contain, to another of the same size.
+    Clone { from: Bounds, to: Bounds },
+    /// Fills a box with barriers.
+    Wall { at: Bounds },
+    /// Turns the barriers in a box into air.
+    Unwall { at: Bounds },
+    /// Turns the air in a box into barriers, unless a player is in the box `clear_of`.
+    Bar { at: Bounds, clear_of: Bounds },
+    /// Copies the blocks of a box to another, if that has nothing in it but air and barriers.
+    Put { from: Bounds, to: Bounds },
+    /// Copies one block, unless it is air, and puts a barrier in its place. With `gently`, only
+    /// where the copy has air.
+    Gulp { from: Bounds, to: Bounds, gently: bool },
+    /// Turns the air of caves into plain air.
+    Calm { at: Bounds },
+    /// Moves everything alive or loose in a box, but not players, to the same place in another.
+    Herd { from: Bounds, to: Bounds },
+    /// Puts a block at `at` that says "this copy is good", or takes it away.
+    Seal { at: Pos, on: bool },
+    /// Takes a picture of a box the way a Structure Block does. `desk` is a free place near it.
+    Shoot { from: Bounds, desk: Pos, beasts: bool },
+    /// Puts that picture down in a box, turned `turn` quarters. `to` is the size after turning.
+    Print { to: Bounds, turn: u8 },
+}
+
+/// Something to find out about the world.
+pub enum Question {
+    /// Are the two boxes the same, block by block, with everything in them?
+    Same { a: Bounds, b: Bounds },
+    /// Has the box `at` nothing that is not in the box `like`, but for our barriers? If so, it is
+    /// filled with barriers at once.
+    Swallow { at: Bounds, like: Bounds },
+    /// Is there nothing but air?
+    Empty { at: Bounds },
+    /// Is the chunk this block is in loaded?
+    Loaded { at: Pos },
+    /// Is the chunk this block is in kept loaded by a command?
+    Kept { at: Pos },
+    /// Is a player in the box?
+    Players { at: Bounds },
+    /// Is anything else alive or loose in the box?
+    Beasts { at: Bounds },
+    /// Does something in the box ride on something else?
+    Riders { at: Bounds },
+    /// Are there as many things in one box as in the other?
+    SameCount { a: Bounds, b: Bounds },
+    /// Is the seal there?
+    Sealed { at: Pos },
+    /// Yes. The last question of every batch, to know when all were heard.
+    Always,
+}
+
+/// The game's name for a dimension.
+pub fn dim_name(dim: i32) -> str {
+    match dim {
+        -1i32 => "minecraft:the_nether",
+        1i32 => "minecraft:the_end",
+        _ => "minecraft:overworld",
+    }
+}
+
+priv fn spot_text(p: Pos) -> str {
+    "${p.x} ${p.y} ${p.z}"
+}
+
+priv fn low_text(s: Bounds) -> str {
+    "${s.x} ${s.y} ${s.z}"
+}
+
+priv fn box_text(s: Bounds) -> str {
+    "${s.x} ${s.y} ${s.z} ${s.x + s.w - 1i32} ${s.y + s.h - 1i32} ${s.z + s.d - 1i32}"
+}
+
+/// What a selector needs to look only inside the box.
+priv fn within(s: Bounds) -> str {
+    "x=${s.x},y=${s.y},z=${s.z},dx=${s.w - 1i32},dy=${s.h - 1i32},dz=${s.d - 1i32}"
+}
+
+priv fn place_in(dim: i32) -> str {
+    "execute in ${dim_name(dim)}"
+}
+
+const MARK: str = "bloodnet:spatial_pylon"
+const PICTURE: str = "bloodnet_turn"
+
+/// Where a picture has to be put down so that it fills the box `to` after `turn` quarter turns.
+/// The game turns it about its own corner.
+priv fn print_corner(to: Bounds, turn: u8) -> Pos {
+    match turn & 3u8 {
+        1u8 => Pos.at(to.dim, to.x + to.w - 1i32, to.y, to.z),
+        2u8 => Pos.at(to.dim, to.x + to.w - 1i32, to.y, to.z + to.d - 1i32),
+        3u8 => Pos.at(to.dim, to.x, to.y, to.z + to.d - 1i32),
+        _ => Pos.at(to.dim, to.x, to.y, to.z),
+    }
+}
+
+priv fn turn_name(turn: u8) -> str {
+    match turn & 3u8 {
+        1u8 => "clockwise_90",
+        2u8 => "180",
+        3u8 => "counterclockwise_90",
+        _ => "none",
+    }
+}
+
+/// The commands that carry the order out, first to last.
+pub fn Order.commands(o: Order) -> Vec<str> {
+    match o {
+        .Freeze { on } => [if on { "/tick freeze" } else { "/tick unfreeze" }],
+        .Tick => ["/tick step 4"],
+        // The game counts ticks to its next save, at most 300 of them once the tick rate is 1.
+        .Save => ["/tick rate 1", "/tick rate 20"],
+        .Flush => ["/save-all flush"],
+        .Force { at, on } => {
+            let what: str = if on { "add" } else { "remove" }
+            ["/${place_in(at.dim)} run forceload ${what} ${at.x} ${at.z} ${at.x + at.w - 1i32} ${at.z + at.d - 1i32}"]
+        }
+        .Clone { from, to } => ["/clone from ${dim_name(from.dim)} ${box_text(from)} to ${dim_name(to.dim)} ${low_text(to)} strict"],
+        .Wall { at } => ["/${place_in(at.dim)} run fill ${box_text(at)} minecraft:barrier strict"],
+        .Unwall { at } => ["/${place_in(at.dim)} run fill ${box_text(at)} minecraft:air replace minecraft:barrier strict"],
+        .Bar { at, clear_of } => ["/${place_in(at.dim)} unless entity @a[${within(clear_of)}] run fill ${box_text(at)} minecraft:barrier replace minecraft:air strict"],
+        .Put { from, to } => [
+            "/${place_in(to.dim)} run fill ${box_text(to)} minecraft:air replace minecraft:barrier strict",
+            "/scoreboard players set #full ${SCORE} -1",
+            "/${place_in(to.dim)} store result score #full ${SCORE} if blocks ${box_text(to)} ${low_text(to)} masked",
+            "/${place_in(to.dim)} if score #full ${SCORE} matches 0 run clone ${box_text(from)} ${low_text(to)} strict",
+        ],
+        .Gulp { from, to, gently } => [
+            "/${place_in(from.dim)} unless block ${low_text(from)} minecraft:air ${if gently { "if block ${low_text(to)} minecraft:air " } else { "" }}run clone ${box_text(from)} ${low_text(to)} strict",
+            "/${place_in(from.dim)} run setblock ${low_text(from)} minecraft:barrier strict",
+        ],
+        .Calm { at } => ["/${place_in(at.dim)} run fill ${box_text(at)} minecraft:air replace minecraft:cave_air strict"],
+        .Herd { from, to } => ["/${place_in(from.dim)} as @e[type=!minecraft:player,${within(from)}] at @s run tp @s ~${to.x - from.x} ~${to.y - from.y} ~${to.z - from.z}"],
+        .Seal { at, on } => ["/${place_in(at.dim)} run setblock ${spot_text(at)} ${if on { MARK } else { "minecraft:air" }}"],
+        .Shoot { from, desk, beasts } => {
+            let at: str = "/${place_in(from.dim)} run setblock"
+            let size: str = "posX:${from.x - desk.x},posY:${from.y - desk.y},posZ:${from.z - desk.z},sizeX:${from.w},sizeY:${from.h},sizeZ:${from.d}"
+            [
+                "${at} ${spot_text(desk)} minecraft:structure_block[mode=save]{mode:SAVE,name:${PICTURE},${size},ignoreEntities:${if beasts { "0b" } else { "1b" }},showboundingbox:0b}",
+                "${at} ${spot_text(desk.step(FACE_UP))} minecraft:redstone_block",
+                "${at} ${spot_text(desk.step(FACE_UP))} minecraft:air",
+                "${at} ${spot_text(desk)} minecraft:air",
+            ]
+        }
+        .Print { to, turn } => ["/${place_in(to.dim)} run place template ${PICTURE} ${spot_text(print_corner(to, turn))} ${turn_name(turn)} none 1.0 0 strict"],
+    }
+}
+
+const SCORE: str = "bloodnet"
+
+/// The commands that take away the mark at `mark` if the answer is yes.
+pub fn Question.commands(q: Question, mark: Pos) -> Vec<str> {
+    let yes: str = "in ${dim_name(mark.dim)} run setblock ${spot_text(mark)} minecraft:air"
+    match q {
+        .Same { a, b } => ["/${place_in(a.dim)} if blocks ${box_text(a)} ${low_text(b)} all ${yes}"],
+        // Our barriers count as nothing. They are back before anyone can use the gap.
+        .Swallow { at, like } => {
+            let there: str = place_in(at.dim)
+            [
+                "/scoreboard players set #did ${SCORE} 0",
+                "/${there} run fill ${box_text(at)} minecraft:air replace minecraft:barrier strict",
+                "/${there} if blocks ${box_text(at)} ${low_text(like)} masked store success score #did ${SCORE} run fill ${box_text(at)} minecraft:barrier strict",
+                "/${there} if score #did ${SCORE} matches 0 run fill ${box_text(at)} minecraft:barrier replace minecraft:air strict",
+                "/execute if score #did ${SCORE} matches 1 ${yes}",
+            ]
+        }
+        // A box is always the same as itself; compared without its air, the game says how many
+        // blocks that was.
+        .Empty { at } => [
+            "/scoreboard players set #full ${SCORE} -1",
+            "/${place_in(at.dim)} store result score #full ${SCORE} if blocks ${box_text(at)} ${low_text(at)} masked",
+            "/execute if score #full ${SCORE} matches 0 ${yes}",
+        ],
+        .Loaded { at } => ["/${place_in(at.dim)} if loaded ${spot_text(at)} ${yes}"],
+        .Kept { at } => [
+            "/scoreboard players set #kept ${SCORE} 0",
+            "/${place_in(at.dim)} store success score #kept ${SCORE} run forceload query ${at.x} ${at.z}",
+            "/execute if score #kept ${SCORE} matches 1 ${yes}",
+        ],
+        .Players { at } => ["/${place_in(at.dim)} if entity @a[${within(at)}] ${yes}"],
+        .Beasts { at } => ["/${place_in(at.dim)} if entity @e[type=!minecraft:player,${within(at)}] ${yes}"],
+        .Riders { at } => ["/${place_in(at.dim)} as @e[type=!minecraft:player,${within(at)}] on vehicle ${yes}"],
+        .SameCount { a, b } => [
+            "/${place_in(a.dim)} store result score #here ${SCORE} if entity @e[type=!minecraft:player,${within(a)}]",
+            "/${place_in(b.dim)} store result score #there ${SCORE} if entity @e[type=!minecraft:player,${within(b)}]",
+            "/execute if score #here ${SCORE} = #there ${SCORE} ${yes}",
+        ],
+        .Sealed { at } => ["/${place_in(at.dim)} if block ${spot_text(at)} ${MARK} ${yes}"],
+        .Always => ["/execute ${yes}"],
+    }
+}
+
+/// The command that sets the mark for a question.
+pub fn mark_command(mark: Pos) -> str {
+    "/${place_in(mark.dim)} run setblock ${spot_text(mark)} ${MARK}"
+}
+
+/// The command that makes the counters the questions use. Harmless when they exist.
+pub fn scores_command() -> str {
+    "/scoreboard objectives add ${SCORE} dummy"
+}

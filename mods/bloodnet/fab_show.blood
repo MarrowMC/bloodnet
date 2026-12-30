@@ -1,0 +1,145 @@
+namespace bloodnet
+
+// What there is to see in a line and on a Mask Writer, for those who draw it. Times are in ticks with
+// parts of a tick, so that things move smoothly.
+
+/// A wafer in a line.
+@derive(Copy)
+pub struct WaferShow {
+    /// The places in `LineShow.blocks` it came from and is at, or on its way to.
+    pub from: u64
+    pub at: u64
+    pub stage: FabStage
+    /// How far it is on its way, 0 to 1, and how far the machine is with it once it is there.
+    pub way: f32
+    pub done: f32
+    /// Layers it has already, and layers it gets.
+    pub layer: u64
+    pub layers: u64
+    /// The mask this layer is exposed through, by its item.
+    pub mask: u64
+    pub die: u64
+}
+
+/// A line.
+pub struct LineShow {
+    pub front: u8
+    pub optics: u8
+    /// Position and kind of each block, from left to right as seen from the front.
+    pub blocks: Vec<(Pos, Kind)>
+    /// Which of `blocks` run: not those that still lack their Power Circuits.
+    pub on: Vec<bool>
+    pub masks: Vec<u64>
+    pub wafers: Vec<WaferShow>
+    /// It has energy and all its machines.
+    pub lit: bool
+    /// It is at work right now, and the wafers move.
+    pub busy: bool
+}
+
+/// A Mask Writer.
+@derive(Copy)
+pub struct DeskShow {
+    pub pos: Pos
+    pub front: u8
+    /// The blank on the table or the finished mask, by its item, or 0.
+    pub plate: u64
+    /// The mask being written, or 0, and how far it is, 0 to 1.
+    pub writes: u64
+    pub done: f32
+    pub busy: bool
+}
+
+/// What there is to see of line `l`, `part` of the way from this tick to the next.
+///
+/// What is shown is one tick behind: `part` leads from where a wafer was before this tick to where it is now.
+/// So a wafer that stops for want of energy stops on the screen too, and never goes back. One that waits for
+/// a machine in place of its own that was taken away is inside the Lithography Machine and not to be seen.
+pub fn Grid.line_show(g: Grid, l: u64, part: f32) -> LineShow {
+    let blocks: Vec<(Pos, Kind)> = Vec.new<(Pos, Kind)>()
+    for i in 0u64..g.fabs.lines[l].blocks.len() {
+        blocks.push((g.fabs.lines[l].blocks[i], g.fabs.lines[l].kinds[i]))
+    }
+    let wafers: Vec<WaferShow> = Vec.new<WaferShow>()
+    for w in g.fabs.lines[l].wafers {
+        if g.wafer_show(l, w, part) is .Some(s) {
+            wafers.push(s)
+        }
+    }
+    let lit: bool = g.line_lit(l)
+    LineShow { front: g.fabs.lines[l].front, optics: g.fabs.lines[l].optics, blocks: move blocks, on: [g.fabs.lines[l].runs(i) for i in 0u64..g.fabs.lines[l].blocks.len()], masks: g.fabs.lines[l].masks.clone(), wafers: move wafers, lit, busy: lit && g.fabs.lines[l].last == g.tick }
+}
+
+/// `work` as it is to be seen `part` of a tick later, when the last tick of it was done in tick `ran`.
+priv fn Grid.shown(g: Grid, work: u64, ran: u64, part: f32) -> f32 {
+    if ran == g.tick { work.to_f32() - 1.0f32 + part } else { work.to_f32() }
+}
+
+priv fn Grid.wafer_show(g: Grid, l: u64, w: Wafer, part: f32) -> Option<WaferShow> {
+    if w.at == NONE {
+        return .None
+    }
+    let (layer, stage, from): (u64, FabStage, u64) = (w.layer, w.stage, w.from)
+    let (at, work): (u64, u64) = (w.at, w.work)
+    if work == 0u64 {
+        // It was given this machine at the end of the tick and is still where it was, done with the stage before.
+        if stage == FabStage.Expose && layer == 0u64 {
+            return .None
+        }
+        match w.stage {
+            .Expose => {
+                stage = FabStage.Deposit
+                layer = layer - 1u64
+            }
+            .Etch => { stage = FabStage.Expose }
+            .Deposit => { stage = FabStage.Etch }
+        }
+        at = from
+        work = stage.ticks()
+        if g.fabs.lines[l].kinds[at] != stage.kind() {
+            return .None
+        }
+    }
+    let time: f32 = g.shown(work, w.ran, part)
+    let travel: f32 = TRAVEL_TICKS.to_f32()
+    let way: f32 = if time < travel { time / travel } else { 1.0f32 }
+    let done: f32 = if time > travel { (time - travel) / (stage.ticks().to_f32() - travel) } else { 0.0f32 }
+    let (layers, mask): (u64, u64) = (layer + 1u64, 0u64)
+    if g.fabs.book.recipe_of(w.die) is .Some(r) {
+        layers = g.fabs.book.recipes[r].layers.len()
+        if layer < layers {
+            mask = g.fabs.book.mask_in(g.fabs.lines[l], g.fabs.book.recipes[r].layers[layer])
+        }
+    }
+    .Some(WaferShow { from, at, stage, way, done, layer, layers, mask, die: w.die })
+}
+
+/// The mask in `l` with `design`, by its item, or 0.
+priv fn FabBook.mask_in(b: FabBook, l: FabLine, design: u64) -> u64 {
+    for m in b.masks {
+        if m.fits == 0u8 && m.design == design && l.masks.contains(m.mask) {
+            return m.mask
+        }
+    }
+    0u64
+}
+
+/// What there is to see of Mask Writer `d`, one tick behind in the same way.
+pub fn Grid.desk_show(g: Grid, d: u64, part: f32) -> DeskShow {
+    let pos: Pos = g.fabs.desks[d].pos
+    let front: u8 = if g.graph.find(pos) is .Some(node) { g.graph.nodes[node].front } else { SIDE_WHOLE }
+    let busy: bool = g.fabs.desks[d].ran == g.tick
+    let show: DeskShow = DeskShow { pos, front, plate: g.fabs.desks[d].blank.item, writes: 0u64, done: 0.0f32, busy }
+    let work: u64 = g.fabs.desks[d].work
+    let ended: bool = busy && work == 0u64
+    if work > 0u64 || ended {
+        show.writes = g.fabs.desks[d].want
+        show.done = g.shown(if ended { DESK_TICKS } else { work }, g.fabs.desks[d].ran, part) / DESK_TICKS.to_f32()
+        if g.fabs.book.mask_item(show.writes) is .Some(m) {
+            show.plate = m.blank
+        }
+    } else if !g.fabs.desks[d].out.is_empty() {
+        show.plate = g.fabs.desks[d].out[g.fabs.desks[d].out.len() - 1u64].item
+    }
+    show
+}

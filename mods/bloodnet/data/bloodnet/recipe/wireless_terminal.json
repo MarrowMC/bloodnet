@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    " B ",
+    " T ",
+    " E "
+  ],
+  "key": {
+    "B": "bloodnet:wireless_booster",
+    "T": "bloodnet:console",
+    "E": "bloodnet:cell"
+  },
+  "result": {
+    "id": "bloodnet:wireless_terminal",
+    "count": 1
+  }
+}

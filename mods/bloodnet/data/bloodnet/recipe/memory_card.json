@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "LII",
+    "GRG"
+  ],
+  "key": {
+    "L": "bloodnet:circuit_memory",
+    "I": "minecraft:iron_ingot",
+    "G": "minecraft:gold_ingot",
+    "R": "minecraft:redstone"
+  },
+  "result": {
+    "id": "bloodnet:memory_card",
+    "count": 1
+  }
+}

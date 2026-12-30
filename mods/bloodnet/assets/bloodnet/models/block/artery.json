@@ -1,0 +1,77 @@
+{
+  "parent": "minecraft:block/block",
+  "textures": {
+    "skin": "bloodnet:block/artery",
+    "particle": "bloodnet:block/artery"
+  },
+  "elements": [
+    {
+      "from": [
+        4.5,
+        4.5,
+        4.5
+      ],
+      "to": [
+        11.5,
+        11.5,
+        11.5
+      ],
+      "faces": {
+        "north": {
+          "uv": [
+            9.25,
+            0.25,
+            12.75,
+            3.75
+          ],
+          "texture": "#skin"
+        },
+        "south": {
+          "uv": [
+            9.25,
+            0.25,
+            12.75,
+            3.75
+          ],
+          "texture": "#skin"
+        },
+        "west": {
+          "uv": [
+            9.25,
+            0.25,
+            12.75,
+            3.75
+          ],
+          "texture": "#skin"
+        },
+        "east": {
+          "uv": [
+            9.25,
+            0.25,
+            12.75,
+            3.75
+          ],
+          "texture": "#skin"
+        },
+        "up": {
+          "uv": [
+            9.25,
+            0.25,
+            12.75,
+            3.75
+          ],
+          "texture": "#skin"
+        },
+        "down": {
+          "uv": [
+            9.25,
+            0.25,
+            12.75,
+            3.75
+          ],
+          "texture": "#skin"
+        }
+      }
+    }
+  ]
+}

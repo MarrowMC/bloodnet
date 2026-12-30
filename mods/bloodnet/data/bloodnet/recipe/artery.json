@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "VGV",
+    "VGV",
+    "VGV"
+  ],
+  "key": {
+    "V": "#bloodnet:vein",
+    "G": "minecraft:gold_ingot"
+  },
+  "result": {
+    "id": "bloodnet:artery",
+    "count": 2
+  }
+}

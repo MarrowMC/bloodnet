@@ -1,0 +1,320 @@
+namespace bloodnet
+
+priv const WB_W: f32 = 312.0f32
+priv const WB_H: f32 = 232.0f32
+/// The table, where the cell lies open: a column with the whole cell to scale, and the map that
+/// its used part is opened up to.
+priv const TABLE_W: f32 = 144.0f32
+priv const TABLE_H: f32 = 75.0f32
+priv const COLUMN_W: f32 = 10.0f32
+priv const FAN_W: f32 = 10.0f32
+/// How long the shell of a cell takes to slide open, in nanoseconds.
+priv const OPEN_NS: u64 = 350000000u64
+/// Height of one line of a program.
+priv const LINE_H: f32 = 12.0f32
+
+/// Tile colours, in turn from the largest tile on.
+priv fn tile_color(i: u64) -> u32 {
+    let shades: [u32; 6] = [0x8E2130FFu32, 0x5B3038FFu32, 0x6B1A26FFu32, 0x7A4750FFu32, 0x48202AFFu32, 0x93363FFFu32]
+    shades[i % 6u64]
+}
+
+/// The line in words.
+pub fn Entry.text(e: Entry, names: Names) -> str {
+    match e.by {
+        .Item => names.label(e.key),
+        .Tag => "#${e.name}",
+        .Mod => "All of ${e.name}",
+    }
+}
+
+/// `n` thousandths of a bucket or items, in words.
+pub fn amount_text(stuff: Stuff, n: u64) -> str {
+    if stuff == Stuff.Fluids { "${group(n / 1000u64)}.${n % 1000u64 / 100u64} buckets" } else { "${group(n)} items" }
+}
+
+/// The two halves of a cell's shell over the map, sliding apart since `age` nanoseconds.
+priv fn draw_shell(x: f32, y: f32, w: f32, age: u64) needs { marrow.Ui } {
+    if age >= OPEN_NS {
+        return
+    }
+    let t: f32 = age.to_f32() / OPEN_NS.to_f32()
+    let half: f32 = (w * 0.5f32 * (1.0f32 - t * t * (3.0f32 - 2.0f32 * t))).floor()
+    ui_rect(x, y, half, TABLE_H, 0x343844FFu32)
+    ui_rect(x + half - 2.0f32, y, 2.0f32, TABLE_H, UI_ACCENT)
+    ui_rect(x + w - half, y, half, TABLE_H, 0x343844FFu32)
+    ui_rect(x + w - half, y, 2.0f32, TABLE_H, UI_ACCENT)
+}
+
+/// Draws the opened cell and returns what to say below it.
+priv fn draw_table(mut live: Live, at: u64, x: f32, y: f32, now: u64) -> str needs { marrow.Ui } {
+    let mx: f32 = x + COLUMN_W + FAN_W
+    let mw: f32 = TABLE_W - COLUMN_W - FAN_W
+    let used: u64 = live.grid.cells[at].used()
+    let bytes: u64 = live.grid.cells[at].bytes()
+    let stuff: Stuff = live.grid.cells[at].stuff
+    let types: u64 = live.grid.cells[at].stacks.len()
+    ui_rect(x, y, COLUMN_W, TABLE_H, UI_WELL)
+    ui_rect(mx, y, mw, TABLE_H, UI_WELL)
+    let say: str = "${group(minus(bytes, used))} bytes free, ${live.grid.cells[at].lines()[1u64]}"
+    // The whole cell, to scale: what counts take, and below it what the different items cost.
+    let full: f32 = (TABLE_H * permille(used, bytes).to_f32() / 1000.0f32).ceil()
+    let base: f32 = (TABLE_H * permille(types * live.grid.cells[at].type_bytes(), bytes).to_f32() / 1000.0f32).ceil()
+    let top: f32 = y + TABLE_H - full
+    if used > 0u64 {
+        ui_rect(x, top, COLUMN_W, full, UI_ACCENT)
+        ui_rect(x, y + TABLE_H - base, COLUMN_W, base, 0x6B1A26FFu32)
+        for i in 0u64..FAN_W.to_u64() {
+            let part: f32 = (i.to_f32() + 0.5f32) / FAN_W
+            let lift: f32 = ((top - y) * (1.0f32 - part)).floor()
+            ui_rect(x + COLUMN_W + i.to_f32(), y + lift, 1.0f32, TABLE_H - lift, 0x3A161CFFu32)
+        }
+    }
+    if used > 0u64 && marrow.Ui.sense("bloodnet.wb.scale", marrow.UiRole.Button, "Bytes", marrow.rect(x, y, COLUMN_W, TABLE_H)).hovered {
+        let cost: u64 = types * live.grid.cells[at].type_bytes()
+        say = "Types ${group(cost)}, contents ${group(minus(used, cost))} bytes"
+    }
+    let pick: u64 = 0u64
+    let tiles: Vec<Tile> = live.grid.cells[at].tiles(mw, TABLE_H)
+    for i in 0u64..tiles.len() {
+        let t: Tile = tiles[i]
+        let tx: f32 = (mx + t.x + 0.5f32).floor()
+        let ty: f32 = (y + t.y + 0.5f32).floor()
+        let tw: f32 = (mx + t.x + t.w + 0.5f32).floor() - tx - 1.0f32
+        let th: f32 = (y + t.y + t.h + 0.5f32).floor() - ty - 1.0f32
+        if tw < 1.0f32 || th < 1.0f32 {
+            continue
+        }
+        let hit: marrow.Interaction = marrow.Ui.sense("bloodnet.wb.tile.${i}", marrow.UiRole.Button, live.names.label(t.item), marrow.rect(tx, ty, tw, th))
+        ui_rect(tx, ty, tw, th, if hit.hovered { UI_ACCENT } else { tile_color(i) })
+        // The dark foot of a tile is what the cell charges for having the item at all.
+        let foot: f32 = (th * live.grid.cells[at].type_bytes().to_f32() / t.bytes.to_f32()).floor()
+        if foot >= 1.0f32 {
+            ui_rect(tx, ty + th - foot, tw, foot, 0x00000048u32)
+        }
+        let n: u64 = live.grid.cells[at].count(t.item)
+        if tw >= 18.0f32 && th >= 18.0f32 {
+            let label: str = short_count(if stuff == Stuff.Fluids { n / 1000u64 } else { n })
+            let named: bool = th >= 28.0f32 && tw >= ui_text_w(label) + 2.0f32
+            let iy: f32 = ty + ((th - (if named { 26.0f32 } else { 16.0f32 })) * 0.5f32).floor()
+            marrow.Ui.item("bloodnet.wb.icon.${i}", live.grid.show(live.catalog.icon_of(t.item), 1u64), marrow.rect(tx + ((tw - 16.0f32) * 0.5f32).floor(), iy, 16.0f32, 16.0f32))
+            if named {
+                ui_text("bloodnet.wb.count.${i}", label, tx + ((tw - ui_text_w(label)) * 0.5f32).floor(), iy + 17.0f32, UI_TEXT)
+            }
+        } else if tw >= 9.0f32 && th >= 9.0f32 {
+            marrow.Ui.item("bloodnet.wb.icon.${i}", live.grid.show(live.catalog.icon_of(t.item), 1u64), marrow.rect(tx + ((tw - 8.0f32) * 0.5f32).floor(), ty + ((th - 8.0f32) * 0.5f32).floor(), 8.0f32, 8.0f32))
+        }
+        if hit.hovered {
+            say = "${live.names.label(t.item)}: ${amount_text(stuff, n)}, ${group(t.bytes)} bytes, ${percent(permille(t.bytes, bytes))}"
+        }
+        if hit.clicked {
+            pick = t.item
+        }
+    }
+    if pick != 0u64 {
+        live.bench_pick(pick)
+    }
+    draw_shell(mx, y, mw, minus(now, live.bench.since))
+    say
+}
+
+/// What a View Cell lets through, in the place where others show their bytes.
+priv fn draw_shown(live: Live, x: f32, y: f32) needs { marrow.Ui } {
+    ui_rect(x, y, TABLE_W, TABLE_H, UI_WELL)
+    for i in 0u64..live.bench.shown.len() {
+        let col: f32 = (i % 7u64).to_f32()
+        let row: f32 = (i / 7u64).to_f32()
+        marrow.Ui.item("bloodnet.wb.shown.${i}", live.grid.show(live.bench.shown[i], 1u64), marrow.rect(x + 4.0f32 + col * 18.0f32, y + 7.0f32 + row * 18.0f32, 16.0f32, 16.0f32))
+    }
+}
+
+/// The program's side: what the cell is set to, a field to find more, and the lines.
+priv fn draw_program(mut live: Live, th: kit_vanilla.VanillaTheme, at: u64, x: f32, y: f32, w: f32) needs { marrow.Ui } {
+    let n: u64 = live.grid.cells[at].program.entries.len()
+    let mode: str = if n > 0u64 && !live.grid.cells[at].program.ready {
+        "Waiting for the item lists"
+    } else {
+        live.grid.cells[at].mode_text()
+    }
+    ui_text("bloodnet.wb.mode", mode, x, y, UI_TEXT)
+    ui_text_right("bloodnet.wb.lines", "${n}/${PROGRAM_MAX}", x + w, y, UI_DIM)
+    marrow.Ui.surface(marrow.rect(x, y + 11.0f32, w, 12.0f32), ui_fill(UI_WELL, UI_LINE))
+    let edit: marrow.InputResult = live.field("bloodnet.wb.query", live.bench.query, "Item, #tag or @mod", 60u32, marrow.rect(x + 3.0f32, y + 13.0f32, w - 6.0f32, 9.0f32))
+    if edit.changed {
+        live.bench_search(edit.value)
+        marrow.Ui.set_scroll_offset("bloodnet.wb.list", 0.0f32)
+    }
+    let finding: bool = live.bench.picked != 0u64 || live.bench.query.len() > 0u64
+    let well: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "bloodnet.wb.well", marrow.rect(x, y + 25.0f32, w, 74.0f32))
+    let rows: Vec<Entry> = if finding { live.bench.offers.clone() } else { live.grid.cells[at].program.entries.clone() }
+    if rows.is_empty() {
+        let hint: str = if finding { "Nothing by that name." } else { "Click an item below or on the table, or type a name, to add a line." }
+        let _: f32 = ui_paragraph("bloodnet.wb.hint", hint, well.x + 4.0f32, well.y + 4.0f32, well.w - 8.0f32, 5u64, UI_DIM)
+    }
+    let off: f32 = marrow.Ui.scroll_offset("bloodnet.wb.list", well, rows.len().to_f32() * LINE_H, well.h, LINE_H)
+    let first: u64 = (off / LINE_H).to_u64()
+    let last: u64 = least(rows.len(), first + (well.h / LINE_H).to_u64() + 2u64)
+    let chosen: u64 = NONE
+    marrow.Ui.push_clip(well)
+    for i in first..last {
+        let ry: f32 = well.y + i.to_f32() * LINE_H - off
+        let has: bool = live.grid.cells[at].program.find(rows[i].by, rows[i].key) is .Some(_)
+        let own: bool = rows[i].by == By.Item
+        if kit_vanilla.mc_list_row_sdk(th, "bloodnet.wb.line.${i}", "", finding && has, marrow.rect(well.x, ry, well.w, LINE_H)) {
+            chosen = i
+        }
+        if own {
+            marrow.Ui.item("bloodnet.wb.line.icon.${i}", live.grid.show(live.catalog.icon_of(rows[i].key), 1u64), marrow.rect(well.x + 2.0f32, ry + 1.0f32, 10.0f32, 10.0f32))
+        }
+        let tx: f32 = well.x + (if own { 15.0f32 } else { 4.0f32 })
+        ui_text("bloodnet.wb.line.text.${i}", ui_fit(rows[i].text(live.names), well.x + well.w - 11.0f32 - tx), tx, ry + 2.0f32, if own { UI_TEXT } else { 0xF0A6AEFFu32 })
+        ui_text("bloodnet.wb.line.mark.${i}", if has { "-" } else { "+" }, well.x + well.w - 8.0f32, ry + 2.0f32, if has { UI_BAD } else { UI_OK })
+    }
+    marrow.Ui.pop_clip()
+    if chosen != NONE {
+        live.bench_line(at, rows[chosen])
+    }
+
+    let by: f32 = y + 109.0f32
+    if finding {
+        if kit_vanilla.mc_button_sdk(th, "bloodnet.wb.back", "Show the program", true, marrow.rect(x, by, w, 14.0f32)) {
+            live.bench_pick(0u64)
+        }
+        return
+    }
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.wb.copy", "Copy", true, marrow.rect(x, by, 32.0f32, 14.0f32)) {
+        live.bench.clip = live.grid.cells[at].program.entries.clone()
+        live.bench.copied = true
+        live.say("Program copied. Lay another cell on the table and paste it.")
+    }
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.wb.paste", "Paste", live.bench.copied, marrow.rect(x + 34.0f32, by, 38.0f32, 14.0f32)) {
+        live.grid.cells[at].program.entries = live.bench.clip.clone()
+        live.bench_changed(at)
+    }
+    let fill: marrow.Rect = marrow.rect(x + 74.0f32, by, 30.0f32, 14.0f32)
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.wb.fill_in", "Fill", !live.grid.cells[at].stacks.is_empty(), fill) {
+        live.grid.cells[at].program.entries = live.grid.cells[at].program_of_contents()
+        live.bench_changed(at)
+    }
+    if marrow.Ui.hit_test(fill) {
+        ui_tip("bloodnet.wb.fill_in.tip", "Set the program to everything\nthat is in the cell now")
+    }
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.wb.clear", "Clear", n > 0u64, marrow.rect(x + 106.0f32, by, 38.0f32, 14.0f32)) {
+        live.grid.cells[at].program.entries.clear()
+        live.bench_changed(at)
+    }
+}
+
+/// The button that says how the Fuzzy Card in the cell goes by wear.
+priv fn draw_wear(mut live: Live, at: u64, x: f32, y: f32) needs { marrow.Ui } {
+    let r: marrow.Rect = marrow.rect(x, y, 62.0f32, 14.0f32)
+    let wear: Wear = live.grid.cells[at].wear
+    if kit_vanilla.mc_button_sdk(kit_vanilla.VanillaTheme.dark(), "bloodnet.wb.wear", wear.word(), true, r) {
+        live.grid.cells[at].wear = wear.next()
+        live.bench_changed(at)
+    }
+    if marrow.Ui.hit_test(r) {
+        ui_tip("bloodnet.wb.wear.tip", wear.text())
+    }
+}
+
+/// The four card slots in a square. What a card does stands beside the mouse.
+priv fn draw_cards(mut live: Live, at: u64, x: f32, y: f32) needs { marrow.Ui } {
+    let cards: Vec<Card> = all_cards()
+    for i in 0u64..cards.len() {
+        let card: Card = cards[i]
+        let has: bool = at != NONE && live.grid.cells[at].has(card)
+        let fits: bool = at != NONE && card.fits(live.grid.cells[at])
+        let r: marrow.Rect = marrow.rect(x + (i % 2u64).to_f32() * 19.0f32, y + (i / 2u64).to_f32() * 19.0f32, CELL, CELL)
+        let shown: marrow.ItemView = if has || fits { ui_item(id_of(card.path()), 1u64) } else { marrow.item_view_empty() }
+        let flags: u8 = if has { marrow.SLOT_FLAG_DARK } else { marrow.SLOT_FLAG_DARK | marrow.SLOT_FLAG_GHOST }
+        let act: marrow.SlotAction = marrow.Ui.slot_ex("bloodnet.wb.card.${i}", shown, r, flags)
+        if !(act is .None) {
+            ask(mut live, ACT_CARD, i)
+        }
+        if marrow.Ui.hit_test(r) {
+            let more: str = if has { "\nClick to take it out" } else if fits { "" } else if at == NONE { "\nNo cell on the table" } else { "\nNot for this cell" }
+            ui_tip("bloodnet.wb.card.tip", "${card.label()}\n${card.about()}${more}")
+        }
+        if has && card == Card.Fuzzy {
+            draw_wear(mut live, at, x, y + 41.0f32)
+        }
+    }
+}
+
+/// The Cell Workbench: a cell laid open, with everything in it as a map, its program and its
+/// cards.
+pub fn draw_workbench(mut live: Live) needs { marrow.Core, marrow.Ui } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else {
+        live.want_close = true
+        return
+    }
+    let (ox, oy): (f32, f32) = ui_frame_slots(th, "bloodnet.wb", "Cell Workbench", WB_W, WB_H)
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.close", "Done", true, marrow.rect(ox + WB_W - 46.0f32, oy + 3.0f32, 38.0f32, 13.0f32)) {
+        live.want_close = true
+    }
+    let now: u64 = marrow.Core.wall_time_ns()
+    let x: f32 = ox + 8.0f32
+    let px: f32 = ox + 160.0f32
+    let pw: f32 = 144.0f32
+    let ty: f32 = oy + 40.0f32
+    let id: u64 = live.grid.graph.nodes[node].slots[0u64]
+    let at: u64 = live.grid.cell_of.lookup(id) ?? NONE
+    live.set_bench(if at == NONE { 0u64 } else { id }, now)
+    let shown: marrow.ItemView = if at == NONE { marrow.item_view_empty() } else { ui_item(live.grid.cells[at].item(), 1u64) }
+    let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "bloodnet.wb.cell", shown, marrow.SLOT_FLAG_DARK, marrow.rect(x, oy + 18.0f32, 18.0f32, 18.0f32))
+    if at == NONE {
+        ui_text("bloodnet.wb.none", "No cell on the table", x + 23.0f32, oy + 23.0f32, UI_DIM)
+        marrow.Ui.surface(marrow.rect(x, ty, TABLE_W, TABLE_H), ui_fill(UI_WELL, UI_LINE))
+        let _: f32 = ui_paragraph("bloodnet.wb.how", "Click a storage cell or a View Cell in your inventory to open it here.", x + 8.0f32, ty + 24.0f32, TABLE_W - 16.0f32, 4u64, UI_DIM)
+        let _: f32 = ui_paragraph("bloodnet.wb.about", "A program says what a cell takes: items, whole tags, or everything from a mod. Cards change how it does that.", px, oy + 20.0f32, pw, 8u64, UI_DIM)
+    } else {
+        if !(act is .None) {
+            ask(mut live, ACT_CELL_OUT, 0u64)
+        }
+        let view: bool = live.grid.cells[at].view
+        let fill: str = if view {
+            "Pick what a Terminal shows."
+        } else {
+            "${percent(permille(live.grid.cells[at].used(), live.grid.cells[at].bytes()))} full"
+        }
+        ui_text("bloodnet.wb.name", cell_label(live.grid.cells[at]), x + 23.0f32, oy + 18.0f32, UI_TEXT)
+        ui_text("bloodnet.wb.fill", fill, x + 23.0f32, oy + 28.0f32, UI_DIM)
+        let tier: u8 = live.grid.cells[at].tier
+        if !view && tier + 1u8 < CELL_TIERS {
+            if kit_vanilla.mc_button_sdk(th, "bloodnet.wb.raise", "Raise to ${cell_size(tier + 1u8)}", true, marrow.rect(x + TABLE_W - 72.0f32, oy + 27.0f32, 72.0f32, 12.0f32)) {
+                ask(mut live, ACT_RAISE, 0u64)
+            }
+        }
+        let say: str = if view {
+            draw_shown(live, x, ty)
+            if live.bench.shown.is_empty() { "Nothing passes." } else { "Some of what passes" }
+        } else {
+            draw_table(mut live, at, x, ty, now)
+        }
+        let _: f32 = ui_paragraph("bloodnet.wb.say", say, x, ty + TABLE_H + 2.0f32, TABLE_W, 2u64, UI_DIM)
+        draw_program(mut live, th, at, px, oy + 18.0f32, pw)
+    }
+    draw_note(live, x, ty + TABLE_H, TABLE_W)
+    draw_cards(mut live, at, ox + WB_W - 69.0f32, oy + 150.0f32)
+    let (slot, pick): (i32, marrow.SlotAction) = kit_vanilla.mc_player_inventory_sdk(th, ox + (WB_W - LIST_W) * 0.5f32, oy + 139.0f32, live.show_slots(live.inv))
+    if slot < 0i32 || pick is .None || slot.to_u64() >= live.inv.len() {
+        return
+    }
+    let item: u64 = live.inv[slot.to_u64()].item
+    if bench_takes(item) {
+        ask(mut live, ACT_CELL_IN, slot.to_u64())
+    } else if at != NONE && item != 0u64 {
+        if live.grid.cells[at].stuff == Stuff.Items {
+            live.bench_pick(item)
+            return
+        }
+        let fluid: u64 = live.catalog.fluid_of_bucket(item)
+        if fluid == 0u64 {
+            live.say("Click a full bucket for the fluid in it.")
+        } else {
+            live.bench_pick(fluid)
+        }
+    }
+}

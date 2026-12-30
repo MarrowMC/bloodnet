@@ -1,0 +1,239 @@
+namespace bloodnet
+
+/// Every state a line can be in.
+priv fn fr_states() -> Vec<LineState> {
+    [
+        LineState.Working, LineState.Offline, LineState.Needs(Kind.Litho), LineState.Needs(Kind.Etcher), LineState.Needs(Kind.Deposition), LineState.Doubled, LineState.TooLong, LineState.Empty
+        LineState.NoMask(id_of("mask_logic")), LineState.Lacks(id_of("etchant")), LineState.TooFine(id_of("die_memory_array")), LineState.Full, LineState.NoEnergy,
+    ]
+}
+
+test "a line has words for everything that can stop it, and they say what to do" {
+    let live: Live = fs_line(1u64, 1u64)
+    let said: Vec<str> = Vec.new<str>()
+    for s in fr_states() {
+        let text: str = live.grid.line_text(0u64, s, live.names)
+        assert text.ends_with(".") && !text.contains("Item #") && !said.contains(text)
+        said.push(text)
+    }
+    assert live.grid.line_text(0u64, LineState.Needs(Kind.Etcher), live.names) == "Needs an Etcher. Place one in this row."
+    assert live.grid.line_text(0u64, LineState.Needs(Kind.Deposition), live.names) == "Needs a Deposition Chamber. Place one in this row."
+    assert live.grid.line_text(0u64, LineState.NoMask(id_of("mask_logic")), live.names) == "No Logic Mask. Put it in a mask slot."
+    assert live.grid.line_text(0u64, LineState.Lacks(id_of("etchant")), live.names) == "No Etchant. Add some to go on."
+    assert live.grid.line_text(0u64, LineState.TooFine(id_of("die_memory_array")), live.names) == "Memory Array Die needs Deep UV optics."
+}
+
+test "a line names what it makes, and what an empty one needs first" {
+    let live: Live = fs_line(1u64, 1u64)
+    assert live.grid.line_text(0u64, LineState.Empty, live.names) == "Put in a mask to begin."
+    live.grid.fabs.lines[0u64].masks[4u64] = id_of("mask_logic")
+    assert live.grid.line_text(0u64, LineState.Empty, live.names) == "Waiting for ${live.names.label(id_of("silicon_wafer"))}s and what goes on them."
+    fs_wafer(mut live, "die_logic", 0u64, FabStage.Expose, 0u64, 3u64)
+    assert live.grid.line_text(0u64, LineState.Working, live.names) == "Making Logic Die."
+    fs_wafer(mut live, "die_logic", 0u64, FabStage.Etch, 1u64, 3u64)
+    fs_wafer(mut live, "die_power", 0u64, FabStage.Deposit, 2u64, 3u64)
+    assert live.grid.line_text(0u64, LineState.Working, live.names) == "Making Logic Die and Power Die."
+    fs_wafer(mut live, "die_memory", 0u64, FabStage.Deposit, 2u64, 3u64)
+    assert live.grid.line_text(0u64, LineState.Working, live.names) == "Making Logic Die, Power Die and 1 more."
+}
+
+test "a line for several kinds of wafers says so, and its rate is that of what it makes" {
+    let live: Live = fs_line(1u64, 1u64)
+    live.grid.fabs.book = FabBook.sample_tiers()
+    live.grid.fabs.lines[0u64].optics = 1u8
+    live.grid.fabs.lines[0u64].masks[0u64] = id_of("mask_radio")
+    live.grid.fabs.lines[0u64].masks[1u64] = id_of("mask_power")
+    assert live.grid.line_text(0u64, LineState.Empty, live.names) == "Waiting for wafers and what goes on them."
+    // Two wafers a minute with four Power Dies each, or one with two Radio Dies.
+    assert live.grid.line_rate(0u64) == 8u64 * MILLI
+    fs_wafer(mut live, "die_radio", 0u64, FabStage.Expose, 0u64, 3u64)
+    assert live.grid.line_rate(0u64) == 2u64 * MILLI
+    live.grid.fabs.lines[0u64].wafers.clear()
+    live.grid.line_only(0u64, id_of("die_radio"))
+    assert live.grid.line_text(0u64, LineState.Empty, live.names) == "Waiting for ${live.names.label(id_of("quartz_wafer"))}s and what goes on them."
+}
+
+test "the slowest machines set the pace, and the hint names them" {
+    // One of each: a Deposition Chamber takes thirty seconds for each layer.
+    assert line_pace([1u64, 1u64, 1u64], 1u64) == (2u64 * MILLI, FabStage.Deposit)
+    assert line_pace([1u64, 1u64, 2u64], 1u64) == (3u64 * MILLI, FabStage.Etch)
+    assert line_pace([1u64, 2u64, 3u64], 1u64).0 == 6u64 * MILLI
+    assert line_pace([1u64, 2u64, 3u64], 3u64).0 == 2u64 * MILLI
+    assert line_pace([1u64, 0u64, 3u64], 1u64) == (0u64, FabStage.Etch)
+    assert pace_hint([1u64, 1u64, 1u64]) == "One more Deposition Chamber would make it faster."
+    assert pace_hint([1u64, 1u64, 2u64]) == "One more Etcher would make it faster."
+    assert pace_hint([1u64, 2u64, 3u64]) == "As fast as one Lithography Machine can go."
+    assert pace_hint([1u64, 14u64, 1u64]) == "Full row: swap an Etcher for a Deposition Chamber."
+    assert pace_hint([1u64, 1u64, 0u64]).is_empty()
+    // The hint is true for every line there can be: what it names makes the line faster, and nothing does when it says so.
+    for e in 1u64..15u64 {
+        for d in 1u64..16u64 - e {
+            let now: u64 = line_pace([1u64, e, d], 1u64).0
+            let (more_e, more_d): (u64, u64) = (line_pace([1u64, e + 1u64, d], 1u64).0, line_pace([1u64, e, d + 1u64], 1u64).0)
+            let hint: str = pace_hint([1u64, e, d])
+            if 1u64 + e + d < LINE_MAX {
+                assert hint.contains("One more Etcher") == (more_e > now) && hint.contains("One more Deposition") == (more_d > now)
+            }
+            assert hint.starts_with("As fast") == (more_e == now && more_d == now)
+        }
+    }
+    assert dies_a_minute(MILLI) == "Up to 1 die a minute"
+    assert dies_a_minute(40u64 * MILLI) == "Up to 40 dies a minute" && dies_a_minute(6666u64) == "Up to 6.7 dies a minute"
+}
+
+test "a wafer of several layers says which one it is at" {
+    let b: FabBook = FabBook.sample()
+    let names: Names = Names.build()
+    let w: Wafer = Wafer { die: id_of("die_memory_array"), wafer: id_of("silicon_wafer"), layer: 2u64, stage: FabStage.Expose, from: 0u64, at: 0u64, work: 50u64, ran: NONE }
+    assert layer_text(b, w, false) == "Layer 3 of 3" && layer_text(b, w, true) == "3/3" && b.mask_at(w) == id_of("mask_routing")
+    names.labels.insert(w.die, "Memory Array Die")
+    assert wafer_tip(b, w, Kind.Litho, names) == "Lithography Machine\nMemory Array Die\nLayer 3 of 3\nThrough Routing Mask\n25% done, 8 s left"
+    w.stage = FabStage.Etch
+    w.work = FabStage.Etch.ticks()
+    assert wafer_tip(b, w, Kind.Etcher, names) == "Etcher\nMemory Array Die\nLayer 3 of 3\nDone, waits for the next machine"
+    w.die = id_of("die_logic")
+    w.layer = 0u64
+    assert layer_text(b, w, false).is_empty() && b.mask_at(w) == id_of("mask_logic")
+}
+
+test "a mask says what it is for, and a wafer what it takes and gives" {
+    let live: Live = fs_line(1u64, 1u64)
+    let b: FabBook = live.grid.fabs.book.clone()
+    assert b.used_for(id_of("mask_logic"), live.names) == "For Logic Die."
+    assert b.used_for(id_of("mask_memory"), live.names) == "For Memory Die and Memory Array Die."
+    assert b.used_for(id_of("blank_mask"), live.names) == "No circuit uses it."
+    // 2,000, 1,000 and 2,000 BU for the one layer.
+    assert live.grid.gives_text(0u64, 0u8) == "2 dies for 5,000 BU" && live.grid.gives_text(0u64, 1u8) == "4 dies for 13,000 BU"
+    // Told for Deep UV, which it needs: three layers of 53,000.
+    assert live.grid.gives_text(6u64, 0u8) == "2 dies for 159,000 BU"
+}
+
+test "a Mask Writer says what it waits for" {
+    let live: Live = fs_desk()
+    assert live.grid.desk_text(0u64, live.grid.desk_state(0u64), live.names) == "Choose a design to write."
+    live.grid.desk_want(0u64, id_of("mask_power"))
+    assert live.grid.desk_text(0u64, live.grid.desk_state(0u64), live.names) == "No Blank Mask. Put one in."
+    live.grid.fabs.desks[0u64].blank = Stack { item: id_of("etchant"), count: 1u64 }
+    assert live.grid.desk_text(0u64, live.grid.desk_state(0u64), live.names) == "Needs a Blank Mask, not an Etchant."
+    live.grid.fabs.desks[0u64].blank = Stack { item: id_of("blank_mask"), count: 1u64 }
+    live.grid.fabs.desks[0u64].work = 1121u64
+    assert live.grid.desk_text(0u64, live.grid.desk_state(0u64), live.names) == "Writing Power Mask, 4 s left."
+    live.grid.fabs.desks[0u64].out = [Stack { item: id_of("mask_power"), count: 1u64 }]
+    assert live.grid.desk_text(0u64, live.grid.desk_state(0u64), live.names) == "Take the finished Power Mask out first."
+    assert live.grid.desk_text(0u64, DeskState.NoEnergy, live.names) == "Not enough energy to go on."
+    assert live.grid.desk_text(0u64, DeskState.Offline, live.names).ends_with(".")
+}
+
+test "a Mask Writer says which circuits it waits for, and how many" {
+    let live: Live = fs_desk()
+    fs_tiers(mut live)
+    live.grid.desk_want(0u64, id_of("mask_routing"))
+    live.grid.fabs.desks[0u64].blank = Stack { item: id_of("blank_mask"), count: 1u64 }
+    assert live.grid.desk_text(0u64, live.grid.desk_state(0u64), live.names) == "No Memory Circuit. Put 8 in."
+    live.grid.fabs.desks[0u64].parts = [Stack { item: id_of("circuit_memory"), count: 3u64 }]
+    assert live.grid.desk_text(0u64, live.grid.desk_state(0u64), live.names) == "Memory Circuit: 3 of 8. Put 5 more in."
+    live.grid.fabs.desks[0u64].parts = [Stack { item: id_of("circuit_memory"), count: 9u64 }, Stack { item: id_of("lattice"), count: 2u64 }]
+    assert live.grid.desk_text(0u64, live.grid.desk_state(0u64), live.names) == "No Power Circuit. Put 8 in."
+    let rows: Vec<(str, str)> = live.grid.fab_rows(live.screen_pos, live.names)
+    assert rows == [("Writes", "Routing Mask"), ("Blank Mask", "1"), ("Memory Circuit", "9 of 8"), ("Power Circuit", "0 of 8"), ("Logic Circuit", "2, not needed")]
+    // Optics are made, not written, on a blank of their own.
+    live.grid.fabs.desks[0u64].parts.clear()
+    live.grid.desk_want(0u64, optics_item(1u8))
+    assert live.grid.desk_text(0u64, live.grid.desk_state(0u64), live.names) == "Needs a Block of Gold, not a Blank Mask."
+    live.grid.fabs.desks[0u64].blank = Stack { item: 0u64, count: 0u64 }
+    assert live.grid.desk_text(0u64, live.grid.desk_state(0u64), live.names) == "No Block of Gold. Put one in."
+    assert live.grid.desk_text(0u64, DeskState.Working, live.names) == "Making Projection Optics, 1 min left."
+    live.grid.fabs.desks[0u64].work = 100u64
+    assert live.grid.desk_text(0u64, DeskState.Working, live.names) == "Making Projection Optics, 55 s left."
+    assert span_text(80u64) == "1 min 20 s" && span_text(120u64) == "2 min" && span_text(3600u64) == "1 h" && span_text(7500u64) == "2 h 5 min"
+}
+
+test "a design says what it costs, and the player can write it with what is at hand and in the machine" {
+    let live: Live = fs_desk()
+    fs_tiers(mut live)
+    let b: FabBook = live.grid.fabs.book.clone()
+    let (logic, routing, optics): (FabMask, FabMask, FabMask) = (b.masks[0u64], b.masks[2u64], b.masks[7u64])
+    live.inv = Vec.filled<Held>(36u64, Held { item: 0u64, count: 0u64, aux: 0u64 })
+    assert !live.can_write(0u64, logic) && logic.needs() == [Stack { item: id_of("blank_mask"), count: 1u64 }]
+    live.inv[3u64] = Held { item: id_of("blank_mask"), count: 1u64, aux: 0u64 }
+    assert live.can_write(0u64, logic) && !live.can_write(0u64, routing)
+    assert live.design_tip(0u64, logic) == "Logic Mask\nFor Logic Die.\nBlank Mask: 1 of 1"
+    // Two stacks and what lies in the machine count together.
+    live.inv[7u64] = Held { item: id_of("circuit_memory"), count: 3u64, aux: 0u64 }
+    live.inv[30u64] = Held { item: id_of("circuit_memory"), count: 4u64, aux: 0u64 }
+    live.inv[31u64] = Held { item: id_of("circuit_power"), count: 20u64, aux: 0u64 }
+    assert live.design_tip(0u64, routing) == "Routing Mask\nFor Routing Die and Memory Array Die.\nBlank Mask: 1 of 1\nMemory Circuit: 7 of 8\nPower Circuit: 8 of 8"
+    live.grid.fabs.desks[0u64].parts = [Stack { item: id_of("circuit_memory"), count: 1u64 }]
+    assert live.can_write(0u64, routing)
+    live.inv[3u64] = Held { item: 0u64, count: 0u64, aux: 0u64 }
+    assert !live.can_write(0u64, routing)
+    live.grid.fabs.desks[0u64].blank = Stack { item: id_of("blank_mask"), count: 1u64 }
+    assert live.can_write(0u64, routing) && !live.can_write(0u64, optics)
+    assert live.design_tip(0u64, optics) == "Projection Optics\nNo mask, but optics for a Lithography Machine\n${OPTICS_TEXT}\nBlock of Gold: 0 of 1\nLogic Circuit: 0 of 16\nSensor Circuit: 0 of 16"
+    assert b.used_for(optics.mask, live.names) == "For a line: finer circuits, twice the dies."
+}
+
+test "a line shows what it could make with better optics, and says so" {
+    let live: Live = fs_line(1u64, 1u64)
+    fs_tiers(mut live)
+    let radio: u64 = live.grid.fabs.book.recipe_of(id_of("die_radio")) ?? NONE
+    live.grid.fabs.lines[0u64].masks[0u64] = id_of("mask_power")
+    let power: u64 = live.grid.fabs.book.recipe_of(id_of("die_power")) ?? NONE
+    assert live.grid.line_picks(0u64) == [power] && live.grid.pick_lacks(0u64, power, live.names).is_empty()
+    live.grid.fabs.lines[0u64].masks[1u64] = id_of("mask_radio")
+    assert live.grid.line_picks(0u64) == [power, radio] && live.grid.pick_lacks(0u64, radio, live.names) == "Needs Projection optics"
+    assert live.grid.gives_text(radio, 0u8) == "2 dies for 26,000 BU" && live.grid.fabs.book.time_text(radio) == "2 min for each wafer"
+    assert live.grid.line_optics(0u64, optics_item(1u8)) == .Some(0u64)
+    assert live.grid.line_finer(0u64).is_empty() && live.grid.line_makes(0u64).contains(radio) && live.grid.pick_lacks(0u64, radio, live.names).is_empty()
+    live.grid.fabs.lines[0u64].masks[1u64] = 0u64
+    assert live.grid.pick_lacks(0u64, radio, live.names) == "No Radio Mask"
+}
+
+/// Runs the line for `minutes` after the first ten, always with enough of everything, and returns the dies it
+/// made and the energy it said it used beyond what it takes just to be there.
+priv fn fr_run(mut live: Live, minutes: u64) -> (u64, u64) {
+    let (made, spent, rest): (u64, u64, u64) = (0u64, 0u64, live.grid.line_draw(0u64))
+    let minute: u64 = 60u64 * TICKS_PER_SECOND
+    for t in 0u64..(minutes + 10u64) * minute {
+        live.grid.begin_tick()
+        for i in live.grid.line_may(0u64) {
+            for st in live.grid.fabs.book.takes(i) {
+                let _: u64 = live.grid.line_put(0u64, st.item, LINE_STOCK, false)
+            }
+        }
+        let _: bool = live.grid.run_fabs()
+        for die in ["die_logic", "die_memory", "die_memory_array"] {
+            let n: u64 = live.grid.line_pull(0u64, id_of(die), 1000u64, false)
+            made = made + (if t >= 10u64 * minute { n } else { 0u64 })
+        }
+        spent = spent + (if t >= 10u64 * minute { minus(live.grid.line_draw(0u64), rest) } else { 0u64 })
+    }
+    (made, spent)
+}
+
+test "a line makes as many dies as its screen says, and uses the energy it says" {
+    for (etchers, chambers) in [(1u64, 1u64), (1u64, 2u64), (2u64, 2u64), (2u64, 3u64), (5u64, 9u64), (14u64, 1u64)] {
+        for (optics, only) in [(0u8, "die_logic"), (0u8, ""), (2u8, "die_logic"), (2u8, "die_memory_array")] {
+            let live: Live = fs_line(etchers, chambers)
+            live.grid.fabs.lines[0u64].optics = optics
+            for (slot, mask) in [(0u64, "mask_logic"), (1u64, "mask_memory"), (2u64, "mask_routing")] {
+                assert live.grid.line_mask(0u64, slot, id_of(mask)) == .Some(0u64)
+            }
+            if only.is_empty() {
+                // Two that go equally fast, in turns.
+                assert live.grid.line_mask(0u64, 2u64, 0u64) is .Some(_)
+            } else {
+                live.grid.line_only(0u64, id_of(only))
+            }
+            let says: u64 = live.grid.line_rate(0u64) * 6u64 / MILLI
+            let (made, spent): (u64, u64) = fr_run(mut live, 6u64)
+            // The wafers under way when the clock starts and stops can make a difference of two.
+            let r: u64 = live.grid.line_may(0u64)[0u64]
+            let each: u64 = live.grid.fabs.book.recipes[r].yields(optics)
+            assert says > 0u64 && made <= says + 2u64 * each && made + 2u64 * each >= says
+            let (wafer, costs): (u64, u64) = (live.grid.wafer_energy(r, optics), made / each * live.grid.wafer_energy(r, optics))
+            let off: u64 = 2u64 * wafer + costs / 100u64
+            assert spent <= costs + off && spent + off >= costs
+        }
+    }
+}

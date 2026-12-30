@@ -1,0 +1,172 @@
+namespace bloodnet
+
+// `/setblock`, `/fill` and `/clone` put one block straight in the place of another. The game then
+// speaks of the new block first and of the old one after it, and says nothing about a block of the
+// same kind that was there, nor about those that `/clone ... move` took away. So the old block goes
+// when the new one is heard of, and after a command the blocks of ours are looked for once.
+
+/// Blocks that are looked at in one tick, and for how many ticks one must be missing to be gone.
+priv const SEEK_BLOCKS: u64 = 256u64
+priv const SEEK_WAIT: u64 = 5u64
+
+/// What commands did to the blocks of ours.
+pub struct Replaced {
+    /// Blocks that bloodnet itself wrote in this tick.
+    pub drawn: Set<Pos>
+    /// Blocks that came in the place of another in this tick; `.None` for a stand-in.
+    pub fresh: Map<Pos, Option<Ware>>
+    /// How many blocks are still to be looked at, and those that were missing, each with the tick.
+    pub left: u64
+    pub missing: Vec<(Pos, u64)>
+    /// Stand-ins that a command put somewhere, each with the tick.
+    pub blank: Vec<(Pos, u64)>
+}
+
+pub fn Replaced.new() -> Replaced {
+    Replaced { drawn: Set.new<Pos>(), fresh: Map.new<Pos, Option<Ware>>(), left: 0u64, missing: Vec.new<(Pos, u64)>(), blank: Vec.new<(Pos, u64)>() }
+}
+
+/// Forgets what was only good for one tick.
+pub fn Replaced.begin_tick(mut r: Replaced) {
+    if r.drawn.len() > 0u64 {
+        r.drawn = Set.new<Pos>()
+    }
+    if r.fresh.len() > 0u64 {
+        r.fresh = Map.new<Pos, Option<Ware>>()
+    }
+}
+
+/// Takes the block at `pos`, which is gone from the world, off its network, and leaves what was in
+/// it and on it there. With `free` its parts and facades leave nothing.
+pub fn Live.uproot(mut live: Live, pos: Pos, free: bool) needs { marrow.WorldWrite } {
+    let .Some(at) = live.grid.graph.index.lookup(pos) else { return }
+    live.dirty = true
+    live.touched.push(pos)
+    if live.grid.graph.nodes[at].is_dressed() {
+        let parts: u8 = live.grid.graph.nodes[at].parts
+        live.strip_all(pos, free)
+        for face in 0u8..6u8 {
+            if (parts & (1u8 << face)) != 0u8 {
+                live.take_off(pos.on(face), free)
+            }
+        }
+        // The stand-in for a cable with parts drops nothing of its own.
+        live.take_off(pos, free)
+        return
+    }
+    let fuel: Stack = live.grid.fuel_take(at)
+    live.grid.drop_stack(pos, fuel.item, fuel.count)
+    for st in live.grid.fab_spill(pos) {
+        live.grid.drop_stack(pos, st.item, st.count)
+    }
+    // The screen of a line can be open at any of its machines, and there is no line without this one.
+    let line_gone: bool = live.screen == Screen.Line && live.grid.graph.nodes[at].kind == Kind.Litho && live.grid.one_machine(live.screen_pos, pos)
+    let boosters: u64 = live.grid.graph.nodes[at].boosters
+    let cards: Upgrades = live.grid.graph.nodes[at].upgrades
+    for id in live.grid.strip_slots(at) {
+        live.cell_to_ground(pos, id)
+    }
+    let .Some(kind) = live.grid.remove(pos) else { return }
+    live.drop_cards(pos, cards)
+    if boosters > 0u64 {
+        live.reach.spills.push(Shed { pos, item: id_of("wireless_booster"), count: boosters, piece: 0u64 })
+    }
+    if kind == Kind.SpatialPort {
+        live.spill_jar(pos)
+    }
+    if kind.takes_power() {
+        live.unwire.push(pos)
+    }
+    if line_gone || (live.screen != Screen.Closed && live.screen != Screen.Analyser && live.screen_pos == pos) {
+        live.want_close = true
+    }
+}
+
+/// Makes room at `pos` for the block `ware` that was put there, or with `.None` for a stand-in. What
+/// bloodnet itself redrew stays. While a block is in place the game answers with the one before it,
+/// so what is there cannot be read here.
+priv fn Live.make_way(mut live: Live, pos: Pos, ware: Option<Ware>) needs { marrow.WorldWrite } {
+    let .Some(at) = live.grid.graph.index.lookup(pos) else { return }
+    let there: Ware = Ware { kind: live.grid.graph.nodes[at].kind, tint: live.grid.graph.nodes[at].tint }
+    if live.being_moved(pos) || (live.replaced.drawn.contains(pos) && (ware is .None || ware == .Some(there))) {
+        return
+    }
+    live.uproot(pos, false)
+    live.replaced.fresh.insert(pos, ware)
+}
+
+/// Hears that the block `ware` was put to `pos`, `by_hand` or by a command or bloodnet itself.
+/// Returns true when it is new there.
+pub fn Live.hear_block(mut live: Live, by_hand: bool, pos: Pos, ware: Ware) -> bool needs { marrow.WorldWrite } {
+    if !by_hand && !live.replaced.drawn.contains(pos) {
+        live.replaced.left = live.grid.graph.nodes.len()
+    }
+    live.make_way(pos, .Some(ware))
+    live.grid.place_dyed(pos, ware)
+}
+
+/// Hears that a block came to `pos` which is no item of ours. A stand-in that a command put there
+/// becomes the cable it stands for, as soon as it can be read.
+pub fn Live.hear_stand_in(mut live: Live, pos: Pos) needs { marrow.WorldWrite } {
+    if live.shapes.off || live.replaced.drawn.contains(pos) {
+        return
+    }
+    live.make_way(pos, .None)
+    live.replaced.blank.push((pos, live.grid.tick))
+}
+
+/// Hears that `gone`, or with `.None` a stand-in, is not at `pos` any more. That says nothing about
+/// what is there now when bloodnet or a command exchanged the two.
+pub fn Live.hear_gone(mut live: Live, pos: Pos, gone: Option<Ware>, free: bool) needs { marrow.WorldWrite } {
+    if !live.was_replaced(pos, gone) && !live.grid.just_swapped(pos) {
+        live.uproot(pos, free)
+    }
+}
+
+/// True when the block that the game says is gone from `pos` was replaced in this tick, and the one
+/// that is there now stays.
+priv fn Live.was_replaced(live: Live, pos: Pos, gone: Option<Ware>) -> bool {
+    let .Some(now) = live.replaced.fresh.lookup(pos) else { return false }
+    now is .None || gone != now
+}
+
+/// True when the world has no block of bloodnet at `pos`. Not for a place that is not loaded.
+priv fn Live.is_missing(live: Live, pos: Pos) -> bool needs { marrow.WorldRead } {
+    let state: u32 = marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)
+    state != marrow.BLOCK_UNLOADED && !live.shapes.has(state)
+}
+
+/// After a command, looks for blocks that are not in the world any more, and takes them off.
+pub fn Live.seek_missing(mut live: Live) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if live.shapes.off || live.grid.reach.spatial.haul is .Some(_) {
+        return
+    }
+    let wait: Vec<(Pos, u64)> = Vec.new<(Pos, u64)>()
+    for (pos, since) in live.replaced.missing.clone() {
+        if live.grid.tick < since + SEEK_WAIT {
+            wait.push((pos, since))
+        } else if live.is_missing(pos) {
+            live.uproot(pos, false)
+        }
+    }
+    live.replaced.missing = move wait
+    let later: Vec<(Pos, u64)> = Vec.new<(Pos, u64)>()
+    for (pos, since) in live.replaced.blank.clone() {
+        if live.grid.tick < since + SEEK_WAIT {
+            later.push((pos, since))
+        } else {
+            let _: bool = live.mend(pos, marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z))
+        }
+    }
+    live.replaced.blank = move later
+    for _ in 0u64..least(live.replaced.left, SEEK_BLOCKS) {
+        live.replaced.left = live.replaced.left - 1u64
+        if live.replaced.left >= live.grid.graph.nodes.len() {
+            continue
+        }
+        let pos: Pos = live.grid.graph.nodes[live.replaced.left].pos
+        if !pos.is_part() && !in_strip(pos) && live.is_missing(pos) {
+            live.replaced.missing.push((pos, live.grid.tick))
+        }
+    }
+}

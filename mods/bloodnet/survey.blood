@@ -1,0 +1,98 @@
+namespace bloodnet
+
+// Before a piece is lifted, every block in the box is looked at once: is there one that cannot be
+// moved, and what does the small picture of the piece look like? A large box takes a while, so
+// this goes on over many ticks.
+
+/// What is known about a box of blocks so far. The blocks are looked at in the order of
+/// `Bounds.index`: along x first, then z, then up.
+pub struct Survey {
+    pub span: Bounds
+    /// Why it cannot be moved, if it cannot.
+    pub unfit: Option<Unfit>
+    /// Blocks that are not air.
+    pub solid: u64
+    /// The next block to look at, from the lowest corner.
+    x: i32
+    y: i32
+    z: i32
+    /// The size of the picture, and for each of its cubes how many blocks are there and the
+    /// state of the highest.
+    small: Bounds
+    scale: i32
+    there: Vec<u16>
+    tops: Vec<u32>
+    /// The last state looked at, and whether there was nothing to say about it.
+    seen: u32
+    plain: bool
+}
+
+/// Nothing looked at yet.
+pub fn Survey.new(span: Bounds) -> Survey {
+    let n: i32 = mini_scale(span)
+    let small: Bounds = Bounds { w: (span.w + n - 1i32) / n, h: (span.h + n - 1i32) / n, d: (span.d + n - 1i32) / n, ..span.bare() }
+    Survey {
+        span, unfit: .None, solid: 0u64, x: 0i32, y: 0i32, z: 0i32, small, scale: n
+        there: Vec.filled<u16>(small.volume(), 0u16), tops: Vec.filled<u32>(small.volume(), 0u32)
+        seen: 0u32, plain: true
+    }
+}
+
+/// True once every block was looked at.
+pub fn Survey.done(s: Survey) -> bool {
+    s.y >= s.span.h
+}
+
+/// The layer of blocks that is looked at now, from the lowest corner.
+pub fn Survey.layer(s: Survey) -> i32 {
+    s.y
+}
+
+/// Takes in the next block. `ours` says that a block of a mod is one of bloodnet's.
+pub fn Survey.push(mut s: Survey, atlas: Atlas, state: u32, ours: bool) {
+    if state != s.seen || !s.plain {
+        s.seen = state
+        s.plain = state < GAME_STATES && atlas.bulk(state) != Bulk.Refused && atlas.partner(state) == SIDE_WHOLE
+        if !s.plain && s.unfit is .None {
+            s.unfit = s.span.unfit(atlas, state, s.x, s.y, s.z, ours)
+        }
+    }
+    if state != 0u32 && atlas.bulk(state) != Bulk.Air {
+        s.solid = s.solid + 1u64
+        let i: u64 = s.small.index(s.x / s.scale, s.y / s.scale, s.z / s.scale)
+        s.there[i] = s.there[i] + 1u16
+        s.tops[i] = state
+    }
+    s.x = s.x + 1i32
+    if s.x >= s.span.w {
+        s.x = 0i32
+        s.z = s.z + 1i32
+        if s.z >= s.span.d {
+            s.z = 0i32
+            s.y = s.y + 1i32
+        }
+    }
+}
+
+priv fn least_side(a: i32, b: i32) -> u64 {
+    (if a < b { a } else { b }).to_u64()
+}
+
+/// The picture of the box. Where a cube stands for several blocks it takes the colour of the
+/// highest one, and stays away when less than a quarter of them are there.
+pub fn Survey.mini(s: Survey, atlas: Atlas) -> Mini {
+    let cubes: Runs = Runs.new()
+    let n: i32 = s.scale
+    for i in 0u64..s.tops.len() {
+        let (x, y, z): (i32, i32, i32) = s.small.spot(i)
+        let all: u64 = least_side(n, s.span.w - x * n) * least_side(n, s.span.h - y * n) * least_side(n, s.span.d - z * n)
+        let there: u64 = s.there[i].to_u64()
+        if there == 0u64 || there * 4u64 < all {
+            cubes.push(0u32)
+        } else {
+            let bulk: Bulk = if n > 1i32 { Bulk.Cube } else { atlas.bulk(s.tops[i]) }
+            cubes.push(bulk_code(bulk) << 24u32 | atlas.colour(s.tops[i]))
+        }
+    }
+    Mini { size: s.small, scale: n, cubes }
+}

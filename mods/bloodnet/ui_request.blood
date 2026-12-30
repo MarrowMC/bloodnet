@@ -1,0 +1,251 @@
+namespace bloodnet
+
+// The request screen: pick something the network can craft, say how many, look at the plan,
+// choose a CPU and start.
+
+priv const REQ_H: f32 = 222.0f32
+/// Lines of the plan shown at once.
+priv const REQ_LINES: u64 = 5u64
+/// Planner steps in one tick. The game stays smooth however tangled the request is.
+priv const PLAN_STEPS_TICK: u64 = 2000u64
+
+/// One item in a plan or a job.
+@derive(Copy)
+priv struct PlanLine {
+    pub item: u64
+    pub missing: u64
+    pub used: u64
+    pub made: u64
+}
+
+/// The items of `plan`, one line each: the missing ones first, then the largest amounts.
+priv fn plan_lines(plan: Plan) -> Vec<PlanLine> {
+    let lines: Vec<PlanLine> = Vec.new<PlanLine>()
+    let at: Map<u64, u64> = Map.new<u64, u64>()
+    for part in 0u64..4u64 {
+        let list: Vec<Stack> = if part == 0u64 { plan.missing.clone() } else if part == 1u64 { plan.used.clone() } else if part == 2u64 { plan.made.clone() } else { plan.called.clone() }
+        for st in list {
+            let i: u64 = at.lookup(st.item) ?? NONE
+            if i == NONE {
+                i = lines.len()
+                at.insert(st.item, i)
+                lines.push(PlanLine { item: st.item, missing: 0u64, used: 0u64, made: 0u64 })
+            }
+            if part == 0u64 {
+                lines[i].missing = lines[i].missing + st.count
+            } else if part == 1u64 {
+                lines[i].used = lines[i].used + st.count
+            } else {
+                lines[i].made = lines[i].made + st.count
+            }
+        }
+    }
+    lines.sort_by { (a: PlanLine, b: PlanLine) -> std.Ordering => if a.missing != b.missing { b.missing.cmp(a.missing) } else if a.made != b.made { b.made.cmp(a.made) } else { b.used.cmp(a.used) } }
+    lines
+}
+
+/// The number written in `s`, ignoring everything that is not a digit; at most `REQUEST_MAX`.
+pub fn read_amount(s: str) -> u64 {
+    read_number(s, REQUEST_MAX)
+}
+
+/// Goes on with the plan the request screen waits for. Called once a tick.
+pub fn Live.step_plan(mut live: Live) {
+    if live.craft.planner.is_empty() {
+        return
+    }
+    if live.screen != Screen.Request {
+        live.craft.planner.clear()
+        return
+    }
+    if live.craft.planner[0u64].run(PLAN_STEPS_TICK) {
+        let plan: Plan = live.craft.planner[0u64].plan(live.grid.fluids)
+        live.craft.planner.clear()
+        live.craft.plan.clear()
+        live.craft.plan.push(move plan)
+    }
+}
+
+/// The CPU at the lowest corner `low`.
+pub fn Crafts.cpu_from(c: Crafts, low: Pos) -> Option<u64> {
+    for i in 0u64..c.cpus.len() {
+        if c.cpus[i].low == low {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The CPUs of network `state`, as indices in `Crafts.cpus`.
+pub fn Crafts.cpus_of(c: Crafts, state: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..c.cpus.len() {
+        if c.cpus[i].home == state && c.cpus[i].whole {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Draws the request screen.
+pub fn draw_request(mut live: Live) needs { marrow.Ui, marrow.Input } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let state: u64 = live.screen_state()
+    let (ox, oy): (f32, f32) = ui_frame(th, "bloodnet.request", "Request Crafting", board_w(), REQ_H)
+    draw_back(mut live, th, ox + board_w() - 8.0f32, oy + 3.0f32)
+    let x: f32 = ox + 8.0f32
+    if state == NONE {
+        let _: f32 = ui_paragraph("bloodnet.request.off", live.screen_fault(), x, oy + 24.0f32, 200.0f32, 5u64, UI_BAD)
+        return
+    }
+    let mark: u64 = live.craft.want
+    let spot: ListSpot = ListSpot { x, y: oy + 35.0f32, search: marrow.rect(x, oy + 20.0f32, LIST_W - 41.0f32, 12.0f32), bar: x + LIST_W + 2.0f32, bar_w: 6.0f32 }
+    let p: Poke = draw_list(mut live, th, spot, 10u64, state, PickFrom.Craftable, mark)
+    if (p.left || p.right) && p.line.item != 0u64 {
+        live.craft.want = p.line.item
+        live.craft.drop_plan()
+    }
+    draw_knobs(mut live, th, x + LIST_W - 38.0f32, oy + 20.0f32, true, .None)
+
+    let (px, pw): (f32, f32) = right_half(ox, board_w())
+    let want: u64 = live.craft.want
+    if want == 0u64 {
+        let _: f32 = ui_paragraph("bloodnet.request.pick", "Pick what to make on the left.", px, oy + 24.0f32, pw, 2u64, UI_DIM)
+        return
+    }
+    let _: marrow.Interaction = ui_ghost_of("bloodnet.request.item", live.names.label(want), live.grid.show(want, 1u64), true, marrow.rect(px, oy + 20.0f32, CELL, CELL))
+    ui_text("bloodnet.request.name", ui_fit(live.names.label(want), pw - 24.0f32), px + 24.0f32, oy + 20.0f32, UI_TEXT)
+    ui_text("bloodnet.request.have", "${amount_exact(live.stuff_of(want), live.grid.states[state].ledger.count(want))} in storage", px + 24.0f32, oy + 30.0f32, UI_DIM)
+
+    // The amount: typed, or stepped with the buttons.
+    let typed: f32 = if pw < 150.0f32 { 41.0f32 } else { 60.0f32 }
+    let gap: f32 = ((pw - typed - 1.0f32) / 3.0f32).floor()
+    marrow.Ui.surface(marrow.rect(px, oy + 42.0f32, typed, 14.0f32), ui_fill(UI_WELL, UI_LINE))
+    let edit: marrow.InputResult = live.field("bloodnet.request.amount", live.craft.amount_text, "Amount", 12u32, marrow.rect(px + 3.0f32, oy + 45.0f32, typed - 6.0f32, 9.0f32))
+    let before: u64 = live.craft.amount
+    if edit.changed {
+        live.craft.amount_text = edit.value.clone()
+        live.craft.amount = read_amount(edit.value)
+    }
+    let steps: Vec<u64> = if live.shift { [16u64, 32u64, 64u64] } else { [1u64, 10u64, 100u64] }
+    for i in 0u64..3u64 {
+        let bx: f32 = px + pw - (3u64 - i).to_f32() * gap + 1.0f32
+        let bump: bool = kit_vanilla.mc_button_sdk(th, "bloodnet.request.more.${i}", "+${steps[i]}", live.craft.amount < REQUEST_MAX, marrow.rect(bx, oy + 42.0f32, gap - 1.0f32, 14.0f32))
+        let cut: bool = kit_vanilla.mc_button_sdk(th, "bloodnet.request.less.${i}", "-${steps[i]}", live.craft.amount > 1u64, marrow.rect(bx, oy + 57.0f32, gap - 1.0f32, 14.0f32))
+        if bump {
+            // The first step from 1 goes to the round number, not one past it.
+            live.craft.amount = least(if live.craft.amount == 1u64 && steps[i] > 1u64 { steps[i] } else { live.craft.amount + steps[i] }, REQUEST_MAX)
+        } else if cut {
+            live.craft.amount = most(minus(live.craft.amount, steps[i]), 1u64)
+        }
+        if bump || cut {
+            live.craft.amount_text = "${live.craft.amount}"
+        }
+    }
+    if live.craft.amount != before {
+        live.craft.drop_plan()
+    }
+    let asked: bool = !live.craft.planner.is_empty()
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.request.plan", if !asked { "Plan" } else if pw < 150.0f32 { "Wait.." } else { "Planning.." }, live.craft.amount > 0u64 && !asked, marrow.rect(px, oy + 57.0f32, typed, 14.0f32)) {
+        live.craft.drop_plan()
+        live.craft.planner.push(live.grid.plan_for(state, want, live.craft.amount))
+    }
+    if live.craft.plan.is_empty() {
+        if !asked {
+            let _: f32 = ui_paragraph("bloodnet.request.hint", "Plan works out what is in storage, what has to be crafted and what is missing.", px, oy + 78.0f32, pw, 4u64, UI_DIM)
+        }
+        return
+    }
+
+    // The plan.
+    let ready: bool = live.craft.plan[0u64].ready()
+    let bytes: u64 = live.craft.plan[0u64].bytes
+    let gave_up: bool = live.craft.plan[0u64].gave_up
+    let verdict: str = if gave_up {
+        "Too tangled to work out"
+    } else if ready {
+        "Ready, ${group(bytes)} bytes"
+    } else {
+        "Ingredients are missing"
+    }
+    ui_text("bloodnet.request.verdict", verdict, px, oy + 75.0f32, if ready { UI_OK } else { UI_BAD })
+    let lines: Vec<PlanLine> = plan_lines(live.craft.plan[0u64])
+    let ly: f32 = oy + 86.0f32
+    let view_h: f32 = REQ_LINES.to_f32() * CELL
+    let rows: u64 = most(lines.len(), REQ_LINES)
+    let first: u64 = least(ui_scroll(live, th, "bloodnet.request.lines", marrow.rect(px, ly, pw, view_h), marrow.rect(px + pw - 6.0f32, ly, 6.0f32, view_h), rows.to_f32() * CELL, CELL), rows - REQ_LINES)
+    for r in 0u64..REQ_LINES {
+        let i: u64 = first + r
+        if i >= lines.len() {
+            break
+        }
+        let l: PlanLine = lines[i]
+        let y: f32 = ly + r.to_f32() * CELL
+        ui_rect(px, y, pw - 8.0f32, CELL - 1.0f32, UI_WELL)
+        marrow.Ui.item("bloodnet.request.line.${r}.icon", live.icon(l.item), marrow.rect(px + 1.0f32, y, 16.0f32, 16.0f32))
+        ui_text("bloodnet.request.line.${r}.name", ui_fit(live.names.label(l.item), pw - 32.0f32), px + 21.0f32, y, UI_TEXT)
+        let stuff: Stuff = live.stuff_of(l.item)
+        let parts: Vec<str> = Vec.new<str>()
+        if l.missing > 0u64 {
+            parts.push("${amount_brief(stuff, l.missing)} missing")
+        }
+        if l.used > 0u64 {
+            parts.push("${amount_brief(stuff, l.used)} stored")
+        }
+        if l.made > 0u64 {
+            parts.push("${amount_brief(stuff, l.made)} to craft")
+        }
+        ui_text("bloodnet.request.line.${r}.what", ui_fit(join_text(parts, ", "), pw - 32.0f32), px + 21.0f32, y + 8.0f32, if l.missing > 0u64 { UI_BAD } else { UI_DIM })
+    }
+
+    // The CPU: the best free one, or one of the player's choice.
+    let cpus: Vec<u64> = live.grid.crafts.cpus_of(state)
+    let best: Option<u64> = live.grid.pick_cpu(state, bytes, false)
+    let at: u64 = NONE
+    if live.craft.cpu is .Some(low) {
+        for i in 0u64..cpus.len() {
+            if live.grid.crafts.cpus[cpus[i]].low == low {
+                at = i
+            }
+        }
+    }
+    let label: str = if cpus.is_empty() {
+        "No crafting CPU"
+    } else if at == NONE {
+        "CPU: any that is free"
+    } else {
+        "CPU ${at + 1u64}: ${short_count(live.grid.crafts.cpus[cpus[at]].memory)} bytes"
+    }
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.request.cpu", label, !cpus.is_empty(), marrow.rect(px, oy + 180.0f32, pw, 15.0f32)) {
+        let next: u64 = if at == NONE { 0u64 } else { at + 1u64 }
+        live.craft.cpu = if next < cpus.len() { .Some(live.grid.crafts.cpus[cpus[next]].low) } else { .None }
+        live.craft.note = ""
+    }
+    let use_cpu: Option<u64> = if at == NONE { best } else { .Some(cpus[at]) }
+    let fits: bool = if use_cpu is .Some(c) { live.grid.crafts.cpus[c].idle() && live.grid.crafts.cpus[c].memory >= bytes } else { false }
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.request.start", "Start", ready && fits, marrow.rect(px + pw - 44.0f32, oy + 199.0f32, 44.0f32, 16.0f32)) {
+        live.actions.push(UiAction { kind: ACT_START, slot: 0u64, item: want, one: false, left: use_cpu ?? NONE, age: 0u64 })
+    }
+    let why: str = if live.craft.note.len() > 0u64 {
+        live.craft.note.clone()
+    } else if ready && !fits && !cpus.is_empty() {
+        if at == NONE { "No free CPU is large enough" } else { "That CPU is busy or small" }
+    } else {
+        ""
+    }
+    if why.len() > 0u64 {
+        let _: f32 = ui_paragraph("bloodnet.request.why", why, px, oy + 198.0f32, pw - 48.0f32, 2u64, UI_WARN)
+    }
+}
+
+/// The words in `parts` with `glue` between them.
+pub fn join_text(parts: Vec<str>, glue: str) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(32u64)
+    for i in 0u64..parts.len() {
+        if i > 0u64 {
+            b.push_str(glue)
+        }
+        b.push_str(parts[i])
+    }
+    b.to_str()
+}

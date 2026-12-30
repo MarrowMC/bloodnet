@@ -1,0 +1,10 @@
+namespace bloodnet
+
+test "an ingredient on its way through a block is not fetched as a result" {
+    let g: Grid = ct_grid()
+    // The Provider's furnace stands below it: ore goes in, so ore is not a result there.
+    let below: Pos = cw(1i32, -1i32, 0i32).step(FACE_DOWN)
+    assert g.goes_in(below, CT_ORE)
+    assert !g.goes_in(below, CT_IRON)
+    assert !g.goes_in(cw(9i32, 9i32, 9i32), CT_ORE)
+}

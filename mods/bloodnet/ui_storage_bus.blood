@@ -1,0 +1,171 @@
+namespace bloodnet
+
+priv const DEPOT_H: f32 = 239.0f32
+
+/// `UiAction.kind`: set the filter of the open Storage Bus to what is in front of it.
+pub const ACT_DEPOT_COPY: u8 = 90u8
+
+/// The three ways the network may use what a Storage Bus faces, the next one after `d`'s.
+pub fn Depot.next_way(mut d: Depot) {
+    if d.puts && d.gets {
+        d.puts = false
+    } else if d.gets {
+        d.puts = true
+        d.gets = false
+    } else {
+        d.gets = true
+    }
+}
+
+/// What the network may do with what the bus faces, in a few words.
+pub fn Depot.way_text(d: Depot) -> str {
+    if d.puts && d.gets { "In and out" } else if d.puts { "In only" } else { "Out only" }
+}
+
+/// What the Storage Bus at `node` finds in front of it, or why it finds nothing.
+pub fn Grid.depot_text(g: Grid, node: u64, names: Names) -> str {
+    if !g.graph.nodes[node].depot.hold.is_empty() {
+        let st: Stack = g.graph.nodes[node].depot.hold[0u64]
+        return "No room anywhere for ${amount_exact(g.stuff_of(st.item), st.count)} ${names.label(st.item)}. It waits in the bus."
+    }
+    match g.graph.nodes[node].bus.note {
+        .Fresh => "Looking at what is in front of it.",
+        .Sealed => "Nobody has opened this chest yet. Open it once, and the bus can use it.",
+        .Alone => "Nothing to store in here. Put a chest, a barrel or a tank against it.",
+        _ => {
+            let k: u64 = g.annex_of.lookup(g.graph.nodes[node].pos) ?? NONE
+            let items: u64 = 0u64
+            let fluid: u64 = 0u64
+            let kinds: u64 = 0u64
+            if k != NONE {
+                kinds = g.annexes[k].seen.stacks.len()
+                for st in g.annexes[k].seen.stacks {
+                    if g.stuff_of(st.item) == Stuff.Fluids {
+                        fluid = fluid + st.count
+                    } else {
+                        items = items + st.count
+                    }
+                }
+            }
+            if kinds == 0u64 {
+                return if g.graph.nodes[node].depot.gets { "The network finds nothing in it that it may take." } else { "The network puts things in and takes nothing out." }
+            }
+            let much: str = if fluid == 0u64 { "${group(items)} items" } else if items == 0u64 { "${group(fluid)} mB" } else { "${group(items)} items and ${group(fluid)} mB" }
+            "The network counts ${much} in it, ${kinds} ${if kinds == 1u64 { "kind" } else { "kinds" }}."
+        }
+    }
+}
+
+/// What the filter means as it is set now.
+priv fn depot_filter_text(n: Node) -> str {
+    if n.bus.is_open() {
+        "No filter: takes everything"
+    } else if n.upgrades.has(Upgrade.Inverter) {
+        "Takes everything but these"
+    } else {
+        "Takes only these"
+    }
+}
+
+/// A button with a tip. Returns true when it was clicked.
+pub fn tip_button(th: kit_vanilla.VanillaTheme, id: str, label: str, tip: str, r: marrow.Rect) -> bool needs { marrow.Ui } {
+    let hit: bool = kit_vanilla.mc_button_sdk(th, id, label, true, r)
+    if marrow.Ui.hit_test(r) {
+        ui_tip("${id}.tip", tip)
+    }
+    hit
+}
+
+/// The priority of the block or part at `node`, and the buttons that change it, in the columns of the
+/// inventory.
+pub fn draw_rank(mut live: Live, th: kit_vanilla.VanillaTheme, node: u64, x: f32, y: f32) needs { marrow.Ui } {
+    ui_text("bloodnet.depot.rank", "Priority ${live.grid.graph.nodes[node].rank}", x, y + 3.0f32, UI_TEXT)
+    let steps: [i32; 4] = [-10i32, -1i32, 1i32, 10i32]
+    let wide: [f32; 4] = [22.0f32, 15.0f32, 15.0f32, 22.0f32]
+    let at: f32 = x + LIST_W - 77.0f32
+    for i in 0u64..4u64 {
+        let label: str = if steps[i] > 0i32 { "+${steps[i]}" } else { "${steps[i]}" }
+        if tip_button(th, "bloodnet.depot.rank.${i}", label, "Higher fills first and empties last\nWith Shift, a hundred times as much", marrow.rect(at, y, wide[i], 13.0f32)) {
+            live.shift_rank(node, steps[i] * (if live.shift { 100i32 } else { 1i32 }))
+        }
+        at = at + wide[i] + 1.0f32
+    }
+}
+
+/// The Storage Bus screen: its filter and cards, what is in front of it, what the network may do
+/// with that, its priority, and the player's inventory to set the filter from.
+pub fn draw_depot(mut live: Live) needs { marrow.Ui } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else {
+        live.want_close = true
+        return
+    }
+    if live.grid.graph.nodes[node].kind != Kind.StorageBus {
+        live.want_close = true
+        return
+    }
+    let (ox, oy): (f32, f32) = ui_slim(th, "bloodnet.depot", "Storage Bus", DEPOT_H)
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.close", "Done", true, marrow.rect(ox + GAME_W - 46.0f32, oy + 3.0f32, 38.0f32, 13.0f32)) {
+        live.want_close = true
+    }
+    let x: f32 = ox + GAME_SLOTS
+    ui_text("bloodnet.depot.filter", depot_filter_text(live.grid.graph.nodes[node]), x, oy + 18.0f32, UI_TEXT)
+    draw_filter(mut live, th, node, x, oy + 28.0f32)
+    draw_side_cards(mut live, node, ox, oy)
+
+    let online: bool = live.grid.graph.online(node)
+    let note: BusNote = live.grid.graph.nodes[node].bus.note
+    let color: u32 = if !online { UI_BAD } else if note == BusNote.Moving && live.grid.graph.nodes[node].depot.hold.is_empty() { UI_OK } else { UI_WARN }
+    let tall: f32 = 4.0f32 * UI_ROW + 6.0f32
+    marrow.Ui.surface(marrow.rect(x, oy + 81.0f32, LIST_W, tall), ui_fill(UI_WELL, UI_LINE))
+    ui_rect(x, oy + 81.0f32, 2.0f32, tall, color)
+    let at: f32 = oy + 85.0f32
+    if online {
+        let faces: str = live.grid.graph.nodes[node].bus.faces.clone()
+        ui_text("bloodnet.depot.faces", if faces.len() == 0u64 { "Faces nothing" } else { "Faces: ${faces}" }, x + 6.0f32, at, UI_DIM)
+        at = at + UI_ROW
+    }
+    let doing: str = if online { live.grid.depot_text(node, live.names) } else { live.grid.offline_text(node) }
+    let _: f32 = ui_paragraph("bloodnet.depot.doing", doing, x + 6.0f32, at, LIST_W - 10.0f32, if online { 3u64 } else { 4u64 }, if color == UI_OK { UI_TEXT } else { color })
+
+    let changed: bool = false
+    if tip_button(th, "bloodnet.depot.copy", "Use contents", "Sets the filter to what is in there now", marrow.rect(x, oy + 66.0f32, 108.0f32, 13.0f32)) {
+        ask(mut live, ACT_DEPOT_COPY, 0u64)
+    }
+    if tip_button(th, "bloodnet.depot.clear", "Clear", "Empties the filter", marrow.rect(x + 109.0f32, oy + 66.0f32, 53.0f32, 13.0f32)) {
+        for i in 0u64..live.grid.graph.nodes[node].bus.list.len() {
+            let _: bool = live.grid.graph.nodes[node].bus.clear(i)
+        }
+        changed = true
+    }
+    if side_choice(th, "bloodnet.depot.way", live.grid.graph.nodes[node].depot.way_text(), "Whether the network puts things in,\ntakes them out, or both", ox, oy, 0u64) {
+        live.grid.graph.nodes[node].depot.next_way()
+        changed = true
+    }
+    let shows: bool = live.grid.graph.nodes[node].depot.shows
+    if side_choice(th, "bloodnet.depot.shows", if shows { "Lists all" } else { "Lists some" }, if shows { "Terminals list everything in there" } else { "Terminals list only what can be taken out" }, ox, oy, 1u64) {
+        live.grid.graph.nodes[node].depot.shows = !shows
+        changed = true
+    }
+    let strict: bool = live.grid.graph.nodes[node].depot.strict
+    if side_choice(th, "bloodnet.depot.strict", if strict { "Filter both" } else { "Filter in" }, if strict { "The filter decides what may be put in and what may be taken out" } else { "The filter decides only what may be put in" }, ox, oy, 2u64) {
+        live.grid.graph.nodes[node].depot.strict = !strict
+        changed = true
+    }
+    if live.grid.graph.nodes[node].upgrades.has(Upgrade.Fuzzy) {
+        let wear: Wear = live.grid.graph.nodes[node].wear
+        if side_choice(th, "bloodnet.depot.wear", wear.word(), "Fuzzy Card\n${wear.text()}", ox, oy, 3u64) {
+            live.grid.graph.nodes[node].wear = wear.next()
+            changed = true
+        }
+    }
+    if changed {
+        live.grid.graph.nodes[node].bus.stir()
+        live.dirty = true
+    }
+    draw_rank(mut live, th, node, x, oy + 129.0f32)
+    let (slot, act): (i32, marrow.SlotAction) = live.draw_bag(th, x, oy + 144.0f32)
+    if slot >= 0i32 && act is .PickupAll | .PickupHalf | .QuickMove {
+        live.pick_filter(node, slot.to_u64(), act is .PickupHalf)
+    }
+}

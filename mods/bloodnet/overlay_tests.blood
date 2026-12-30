@@ -1,0 +1,203 @@
+namespace bloodnet
+
+test "a line's colour has its bytes turned round" {
+    assert line_color(0x11223344u32) == 0x44332211u32
+}
+
+test "the way to a block is told as the player sees it" {
+    // Turned 0 degrees the player looks south, with west to the right.
+    assert way_to(0.0f32, 0.0f32, 10.0f32, 0.0f32) == "10 blocks away, ahead"
+    assert way_to(0.0f32, 0.0f32, -10.0f32, 0.0f32) == "10 blocks away, behind you"
+    assert way_to(-10.0f32, 0.0f32, 0.0f32, 0.0f32) == "10 blocks away, to the right"
+    assert way_to(0.0f32, 0.0f32, 10.0f32, 90.0f32) == "10 blocks away, to the left"
+    assert way_to(0.0f32, 5.0f32, 0.0f32, 0.0f32) == "5 blocks away, above you"
+    assert way_to(0.5f32, 0.0f32, 1.0f32, 0.0f32) == "right here"
+}
+
+test "a straight cable is one line in the world" {
+    let g: Grid = Grid.new()
+    for x in 0i32..12i32 {
+        let _: bool = g.place(Pos.at(0i32, x, 0i32, 0i32), Kind.Capillary)
+    }
+    let _: bool = g.place(Pos.at(0i32, 12i32, 0i32, 0i32), Kind.Drive)
+    let s: Scan = Scan.new()
+    s.anchor = .Some(Pos.at(0i32, 0i32, 0i32, 0i32))
+    s.run(mut g)
+    let o: Overlay = Overlay.new()
+    o.update(s, Layer.Distance)
+    assert o.shapes.len() == 1u64
+    o.update(s, Layer.Storage)
+    assert o.wires.len() == 1u64 && o.shapes.len() == 1u64
+}
+
+test "the overlay outlines a part where its plate is" {
+    let g: Grid = Grid.new()
+    let cable: Pos = Pos.at(0i32, 5i32, 0i32, 0i32)
+    let _: bool = g.place(Pos.at(0i32, 4i32, 0i32, 0i32), Kind.Drive)
+    let _: bool = g.place(cable, Kind.Capillary)
+    let _: bool = g.place(cable.on(FACE_NORTH), Kind.Console)
+    let s: Scan = Scan.new()
+    s.anchor = .Some(cable)
+    s.run(mut g)
+    let o: Overlay = Overlay.new()
+    o.update(s, Layer.Health)
+    // The cable to the Drive, and the way from the middle of the cable to the part.
+    assert o.shapes.len() == 2u64 && o.wires.len() == 2u64
+    let (at, half): (Point, Point) = s.extent(cable.on(FACE_NORTH), 0.0f32)
+    let mid: Point = s.point(cable)
+    assert at.x == mid.x && at.y == mid.y && at.z == mid.z - 0.4375f32
+    assert half.x == 0.375f32 && half.y == 0.375f32 && half.z == 0.0625f32
+}
+
+/// A Controller with a row of cable to a Drive, a Terminal on the way, and a branch at x = 3.
+priv fn branched() -> (Grid, Scan) {
+    let g: Grid = Grid.new()
+    let _: bool = g.place(Pos.at(0i32, 0i32, 0i32, 0i32), Kind.Heart)
+    let _: bool = g.place(Pos.at(0i32, 0i32, 1i32, 0i32), Kind.CreativeCell)
+    for x in 1i32..6i32 {
+        let _: bool = g.place(Pos.at(0i32, x, 0i32, 0i32), Kind.Capillary)
+    }
+    for z in 1i32..4i32 {
+        let _: bool = g.place(Pos.at(0i32, 3i32, 0i32, z), Kind.Capillary)
+    }
+    let _: bool = g.place(Pos.at(0i32, 6i32, 0i32, 0i32), Kind.Drive)
+    let _: bool = g.place(Pos.at(0i32, 3i32, 0i32, 4i32), Kind.Drive)
+    let _: bool = g.place(Pos.at(0i32, 2i32, 0i32, 0i32).on(FACE_NORTH), Kind.Console)
+    let s: Scan = Scan.new()
+    s.anchor = .Some(Pos.at(0i32, 0i32, 0i32, 0i32))
+    s.run(mut g)
+    (g, s)
+}
+
+priv fn overlap(a0: f32, a1: f32, b0: f32, b1: f32) -> f32 {
+    let lo: f32 = if a0 > b0 { a0 } else { b0 }
+    let hi: f32 = if a1 < b1 { a1 } else { b1 }
+    hi - lo
+}
+
+test "the skins of cables never lie in each other" {
+    let (_, s): (Grid, Scan) = branched()
+    let o: Overlay = Overlay.new()
+    for layer in all_layers() {
+        o.update(s, layer)
+        assert o.skins.len() >= 3u64
+        for i in 0u64..o.skins.len() {
+            let a: Skin3 = o.skins[i]
+            assert a.hi.x > a.lo.x && a.hi.y > a.lo.y && a.hi.z > a.lo.z
+            for k in 0u64..i {
+                let b: Skin3 = o.skins[k]
+                let deep: bool = overlap(a.lo.x, a.hi.x, b.lo.x, b.hi.x) > 0.001f32 && overlap(a.lo.y, a.hi.y, b.lo.y, b.hi.y) > 0.001f32 && overlap(a.lo.z, a.hi.z, b.lo.z, b.hi.z) > 0.001f32
+                assert !deep
+            }
+        }
+    }
+}
+
+test "a line of cable ends at the face of a device" {
+    let (_, s): (Grid, Scan) = branched()
+    let o: Overlay = Overlay.new()
+    o.update(s, Layer.Distance)
+    o.update(s, Layer.Health)
+    let long: Stretch = o.wires[0u64]
+    assert long.b.x - long.a.x == 5.0f32 && long.a.x == 0.5f32
+}
+
+test "a fault is loud and a sound network is quiet" {
+    let g: Grid = Grid.new()
+    // Nine Drives on one cable, of which one goes without a channel.
+    let _: bool = g.place(Pos.at(0i32, 0i32, 0i32, 0i32), Kind.Heart)
+    let _: bool = g.place(Pos.at(0i32, 0i32, 1i32, 0i32), Kind.CreativeCell)
+    for x in 1i32..10i32 {
+        let _: bool = g.place(Pos.at(0i32, x, 0i32, 0i32), Kind.Capillary)
+        let _: bool = g.place(Pos.at(0i32, x, 0i32, 1i32), Kind.Drive)
+    }
+    let s: Scan = Scan.new()
+    s.anchor = .Some(Pos.at(0i32, 0i32, 0i32, 0i32))
+    s.run(mut g)
+    let bad: u64 = s.at.lookup(Pos.at(0i32, 9i32, 0i32, 1i32)) ?? NONE
+    let good: u64 = s.at.lookup(Pos.at(0i32, 1i32, 0i32, 1i32)) ?? NONE
+    assert s.voice(Layer.Health, bad) == Voice.Loud && s.voice(Layer.Health, good) == Voice.Quiet
+    assert s.voice(Layer.Channels, bad) == Voice.Loud && s.voice(Layer.Traffic, good) == Voice.Silent
+    assert s.world_color(Layer.Health, bad) == LAY_BAD && s.world_color(Layer.Health, good) == LAY_CALM
+    let o: Overlay = Overlay.new()
+    o.update(s, Layer.Health)
+    // The wall of Drives keeps its one outline, and the one in trouble gets its own over it.
+    assert o.shapes.len() == 3u64
+    assert [a.group.spots.len() for a in o.alarms if a.rgba == LAY_BAD] == [1u64]
+    // The rest of the wall does not turn red with it.
+    assert [g.rgba for g in o.shapes if g.group.kind == Kind.Drive] == [LAY_CALM]
+    // The worst comes first; that the Drives are empty is a smaller matter.
+    assert o.notes.len() == 2u64 && o.notes[0u64].title == "Drive has no channel" && o.notes[0u64].pos == s.spots[bad].pos
+    let (figure, advice, rgba): (str, str, u32) = s.focus_words(Layer.Health, bad)
+    assert figure == "Has no channel" && advice.len() > 0u64 && rgba == LAY_BAD
+    assert s.focus_words(Layer.Health, good).0 == "Working"
+}
+
+test "the way to the Controller is told by its corners" {
+    let (_, s): (Grid, Scan) = branched()
+    let far: u64 = s.at.lookup(Pos.at(0i32, 3i32, 0i32, 4i32)) ?? NONE
+    let path: Vec<Point> = s.path(far)
+    assert path.len() == 3u64
+    assert path[0u64].z == 4.0f32 && path[1u64].z == 0.0f32 && path[1u64].x == 3.0f32 && path[2u64].x == 0.0f32
+    assert s.path(s.root).len() == 1u64
+}
+
+test "the eye finds the nearest thing on its line, and lets go of it slowly" {
+    let (_, s): (Grid, Scan) = branched()
+    // From the south, looking north along x = 3: first the Drive at the end of the branch.
+    let r: Ray = Ray.look(3.5f64, 0.5f64, 12.0f64, 180.0f32, 0.0f32)
+    let i: u64 = s.met_by(r)
+    assert s.spots[i].pos == Pos.at(0i32, 3i32, 0i32, 4i32)
+    assert s.met_by(Ray.look(3.5f64, 0.5f64, 12.0f64, 0.0f32, 0.0f32)) == NONE
+    let f: Focus = Overlay.new().focus
+    f.follow(s, i, 0.05f32)
+    assert f.glow > 0.0f32 && f.glow < 1.0f32 && f.path.len() == 3u64
+    f.follow(s, i, 1.0f32)
+    assert f.glow == 1.0f32
+    f.follow(s, NONE, 0.05f32)
+    assert f.glow > 0.0f32 && f.spot is .Some(_)
+    f.follow(s, NONE, 1.0f32)
+    assert f.glow == 0.0f32 && f.spot is .None
+}
+
+test "labels keep out of each other's way" {
+    let t: Taken = Taken { r: marrow.rect(0.0f32, 0.0f32, 400.0f32, 240.0f32), spaces: Vec.new<marrow.Rect>() }
+    let a: (f32, f32) = t.over(200.0f32, 120.0f32, 60.0f32, 13.0f32) ?? (0.0f32, 0.0f32)
+    assert a.0 == 170.0f32 && a.1 == 100.0f32
+    let b: (f32, f32) = t.over(200.0f32, 120.0f32, 60.0f32, 13.0f32) ?? (0.0f32, 0.0f32)
+    assert b.1 + 13.0f32 <= a.1
+}
+
+test "names for several of a kind" {
+    assert Kind.Drive.counted(1u64) == "Drive" && Kind.Drive.counted(3u64) == "3 Drives"
+}
+
+test "arrows are larger and faster where more passes" {
+    let (slow, short, thin): (f32, f32, f32) = dart_size(1u64, 100u64)
+    let (fast, long, wide): (f32, f32, f32) = dart_size(100u64, 100u64)
+    assert fast > slow && long > short && wide > thin
+    assert fade_far(2.0f32) == 1.0f32 && fade_far(30.0f32) < 1.0f32 && fade_far(100.0f32) == 0.4f32
+}
+
+priv fn Eye.sees_cube(e: Eye, x: f32, y: f32, z: f32) -> bool {
+    e.sees(Point { x: x - 0.5f32, y: y - 0.5f32, z: z - 0.5f32 }, Point { x: x + 0.5f32, y: y + 0.5f32, z: z + 0.5f32 })
+}
+
+test "what is beside or behind the eye is not drawn" {
+    let e: Eye = Eye {
+        at: Point { x: 0.0f32, y: 0.0f32, z: 0.0f32 }, ahead: Point { x: 0.0f32, y: 0.0f32, z: 1.0f32 }
+        right: Point { x: -1.0f32, y: 0.0f32, z: 0.0f32 }, up: Point { x: 0.0f32, y: 1.0f32, z: 0.0f32 }, wide: 1.2f32, high: 0.7f32, pixel: 0.002f32
+    }
+    assert e.sees_cube(0.0f32, 0.0f32, 5.0f32) && e.sees_cube(6.0f32, 0.0f32, 5.0f32)
+    assert !e.sees_cube(9.0f32, 0.0f32, 5.0f32) && !e.sees_cube(-9.0f32, 0.0f32, 5.0f32) && !e.sees_cube(0.0f32, 6.0f32, 5.0f32)
+    assert !e.sees_cube(0.0f32, 0.0f32, -2.0f32)
+    // A long line that crosses the view is seen, though its middle is far off to the side.
+    assert e.sees(Point { x: -100.0f32, y: 0.0f32, z: 3.0f32 }, Point { x: 1.0f32, y: 0.0f32, z: 3.0f32 })
+}
+
+test "calm notes keep their distance from each other, more so from afar" {
+    let told: Vec<Point> = [Point { x: 0.0f32, y: 0.0f32, z: 0.0f32 }]
+    let at: Point = Point { x: 5.0f32, y: 0.0f32, z: 0.0f32 }
+    assert !told_near(told, at, 6.0f32) && told_near(told, at, 30.0f32)
+    assert told_near(told, Point { x: 2.0f32, y: 0.0f32, z: 0.0f32 }, 1.0f32)
+}

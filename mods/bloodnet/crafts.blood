@@ -1,0 +1,69 @@
+namespace bloodnet
+
+/// Everything autocrafting keeps: the patterns written so far, the Pattern Providers and
+/// Assemblers with what they hold, and the CPUs with their jobs.
+pub struct Crafts {
+    pub book: PatternBook
+    pub cpus: Vec<Cpu>
+    pub supplies: Vec<Supply>
+    pub supply_of: Map<Pos, u64>
+    pub benches: Vec<Assembler>
+    pub bench_of: Map<Pos, u64>
+    /// What devices ordered on their own, and the one that is being worked out. Of these, only what
+    /// a CPU works on is saved.
+    pub wishes: Vec<Wish>
+    pub sums: Vec<Bargain>
+    /// The plan of a device's order that starts next tick, if there is one. Not saved.
+    pub agreed: Vec<Plan>
+    /// Counts up so that Providers with the same pattern take turns. Not saved.
+    pub turn: u64
+    /// How many of each item fit in one slot, from the game's catalogue. Not saved.
+    pub sizes: Map<u64, u64>
+    /// Id the next job gets.
+    pub next_job: u64
+    /// Items to drop into the world on the next tick.
+    pub spill: Vec<Spill>
+    /// Pattern items to drop in the same way.
+    pub loose: Vec<LooseCard>
+    /// Blocks whose frame may have to change, because a CPU was finished or taken apart.
+    pub restyle: Vec<Pos>
+    /// Jobs that ended in this tick and that somebody waits for. Not saved.
+    pub news: Vec<News>
+}
+
+/// No autocrafting at all.
+pub fn Crafts.new() -> Crafts {
+    Crafts {
+        book: PatternBook.new()
+        cpus: Vec.new<Cpu>()
+        supplies: Vec.new<Supply>()
+        supply_of: Map.new<Pos, u64>()
+        benches: Vec.new<Assembler>()
+        bench_of: Map.new<Pos, u64>()
+        wishes: Vec.new<Wish>()
+        sums: Vec.new<Bargain>()
+        agreed: Vec.new<Plan>()
+        turn: 0u64
+        sizes: Map.new<u64, u64>()
+        next_job: 1u64
+        spill: Vec.new<Spill>()
+        loose: Vec.new<LooseCard>()
+        restyle: Vec.new<Pos>()
+        news: Vec.new<News>()
+    }
+}
+
+/// Works out again what autocrafting is made of, after blocks changed.
+pub fn Grid.refit_crafts(mut g: Grid) {
+    g.refit_supplies()
+    g.refit_cpus()
+}
+
+/// The part of a tick that needs nothing from the world: Assemblers work, results come in and
+/// the CPUs hand out what comes next.
+pub fn Grid.run_crafts(mut g: Grid, mut docks: Vec<Dock>) {
+    g.run_benches()
+    g.run_returns()
+    g.run_wishes()
+    g.run_cpus(mut docks)
+}

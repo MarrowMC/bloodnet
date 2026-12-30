@@ -1,0 +1,513 @@
+namespace bloodnet
+
+// Draws what block models cannot: the parts on a cable's faces, the cable between them, and the
+// lit lines of the smart cables and the link lamps of tunnels.
+// Every kind of part is one mesh with its own picture, and each frame it is drawn once for all
+// its places in view, so the cost grows with the kinds in view far more than with the number.
+
+/// How far away parts are drawn, in blocks.
+priv const DRAW_REACH: f64 = 64.0f64
+/// How far away the lines of smart cables are drawn. They are too thin to see much further.
+priv const LINES_REACH: f64 = 32.0f64
+/// How far behind the camera's plane a block still counts as in view, in blocks.
+priv const DRAW_BEHIND: f64 = 1.0f64
+/// Largest part file, in bytes.
+priv const PART_FILE_MAX: u64 = 262144u64
+/// How a piece is drawn: solid or see-through in the light of the room, or as a light of its own.
+priv const DRAW_SOLID: u16 = marrow.MESH_FLAG_CUTOUT | marrow.MESH_FLAG_WORLD_LIT
+priv const DRAW_CLEAR: u16 = marrow.MESH_FLAG_TRANSLUCENT | marrow.MESH_FLAG_WORLD_LIT
+priv const DRAW_LIGHT: u16 = marrow.MESH_FLAG_CUTOUT | marrow.MESH_FLAG_UNSHADED
+
+/// A mesh on the graphics card with everything that is to be drawn with it this frame.
+pub struct Skin {
+    /// 0 until loaded, or when loading failed.
+    pub mesh: u32
+    pub frames: u32
+    pub ticks: u32
+    pub glass: bool
+    /// Its picture has a second half with only its lights, see `PartFile.lights`.
+    pub lights: bool
+    /// Colours its picture comes in: one for each dye and the undyed one, or just that one.
+    pub tints: u32
+    pub queue: Vec<marrow.MeshInstance>
+}
+
+/// One mesh in one place, as worked out once a tick. A frame only has to move it to the camera.
+priv struct Sprite {
+    pub skin: u64
+    pub face: u8
+    pub tint: u8
+    /// The frame of the picture to show, or `ANIMATE` to run through all of them.
+    pub frame: u64
+    /// A colour to lay over the picture, as `tint_light` gives it.
+    pub shade: u32
+    /// It is a light through and through, like the lines of a smart cable.
+    pub bright: bool
+    /// Its lights are on.
+    pub on: bool
+    pub light: [u8; 4]
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+priv const ANIMATE: u64 = NONE
+priv const WHITE: u32 = 0xFFFFFFFFu32
+
+/// Every mesh bloodnet draws with.
+pub struct Skins {
+    pub all: Vec<Skin>
+    /// What there is to draw around the player, and the tick and the dimension it was listed for.
+    pub sprites: Vec<Sprite>
+    pub listed: Option<(u64, i32)>
+    /// True once loading was tried. It is not tried again, so a broken file costs one message.
+    pub ready: bool
+    /// Meshes put on screen in the last frame.
+    pub drawn: u64
+    /// The cube that models of pieces are made of; 0 until it is loaded, or when that failed.
+    pub cube: u32
+    pub cube_tried: bool
+    jar: Option<Skin>
+}
+
+/// No meshes yet. They are loaded with the first frame that needs one.
+pub fn Skins.new() -> Skins {
+    Skins { all: Vec.new<Skin>(), sprites: Vec.new<Sprite>(), listed: .None, ready: false, drawn: 0u64, cube: 0u32, cube_tried: false, jar: .None }
+}
+
+priv fn no_skin() -> Skin {
+    Skin { mesh: 0u32, frames: 1u32, ticks: 1u32, glass: false, lights: false, tints: 1u32, queue: Vec.new<marrow.MeshInstance>() }
+}
+
+pub fn load_skin(path: str) -> Skin needs { marrow.Core, marrow.Gpu, marrow.Assets } {
+    let skin: Skin = no_skin()
+    let hash: u64 = marrow.channel_hash("assets/bloodnet/parts/${path}.part")
+    let buf: Vec<u8> = Vec.filled<u8>(PART_FILE_MAX, 0u8)
+    let got: i64 = marrow.Assets.read_asset(hash, mut buf.view_of_mut())
+    if got <= 0i64 || got.to_u64() > PART_FILE_MAX {
+        marrow.Core.log(marrow.LogLevel.Error, "bloodnet: cannot read the picture of ${path} (${got})")
+        return skin
+    }
+    let bytes: [u8] = buf.view_of()[0u64..got.to_u64()]
+    let .Some(file) = PartFile.decode(bytes) else {
+        marrow.Core.log(marrow.LogLevel.Error, "bloodnet: the picture of ${path} is damaged")
+        return skin
+    }
+    let made: u32 = marrow.Gpu.mesh_upload_v32(hash, file.mesh.verts, file.mesh.indices, 0u32)
+    let halves: u32 = if file.lights { 2u32 } else { 1u32 }
+    let tex: u32 = marrow.Gpu.texture_upload_rgba8(file.wide * file.tints, file.high * file.frames * halves, file.pixels.view_of(), marrow.TEX_FLAG_NEAREST)
+    if made == 0u32 || tex == 0u32 || !marrow.Gpu.mesh_set_texture(made, tex) {
+        marrow.Core.log(marrow.LogLevel.Error, "bloodnet: the graphics card did not take ${path}")
+        return skin
+    }
+    skin.mesh = made
+    skin.frames = file.frames
+    skin.ticks = file.ticks
+    skin.glass = file.glass
+    skin.lights = file.lights
+    skin.tints = file.tints
+    skin
+}
+
+/// The jar in a Spatial IO Port; 0 when its file cannot be read.
+pub fn Skins.jar_mesh(mut s: Skins) -> u32 needs { marrow.Core, marrow.Gpu, marrow.Assets } {
+    if s.jar is .None {
+        s.jar = .Some(load_skin("jar"))
+    }
+    if s.jar is .Some(j) { j.mesh } else { 0u32 }
+}
+
+/// Index of the skin of a part.
+pub fn skin_of_part(kind: Kind) -> u64 {
+    match kind {
+        .Console => 0u64,
+        .Monitor => 1u64,
+        .Intake => 2u64,
+        .Outlet => 3u64,
+        .Toggle => 4u64,
+        .ToggleInverted => 5u64,
+        .Fiber => 6u64,
+        .Anchor => 7u64,
+        .PatternDesk => 8u64,
+        .PatternIndex => 9u64,
+        .CraftDesk => 10u64,
+        .Dial => 12u64,
+        .Till => 13u64,
+        .FlatProvider => 14u64,
+        .StorageBus => 15u64,
+        .LevelEmitter => 16u64,
+        .EnergyEmitter => 17u64,
+        .FlatInterface => 18u64,
+        _ => 11u64,
+    }
+}
+
+/// How many skins there are for parts as they are placed; the others come after them.
+pub const PART_SKINS: u64 = 19u64
+/// Index of the skin of a Toggle Bus that joins, and of an Inverted Toggle Bus that does not.
+priv const SKIN_TOGGLE_ON: u64 = PART_SKINS
+priv const SKIN_INVERTED_OFF: u64 = PART_SKINS + 1u64
+/// Indices of the skins of the two monitors while they are locked.
+priv const SKIN_DIAL_LOCKED: u64 = PART_SKINS + 2u64
+priv const SKIN_TILL_LOCKED: u64 = PART_SKINS + 3u64
+/// Indices of the skins of the two Level Emitters while they give redstone.
+priv const SKIN_EMITTER_ON: u64 = PART_SKINS + 4u64
+priv const SKIN_ENERGY_ON: u64 = PART_SKINS + 5u64
+priv const SKIN_CABLES: u64 = PART_SKINS + 6u64
+
+/// Pieces a cable is drawn from: its core, its straight run, its arm, and its neck, which is
+/// the shorter arm that ends at a part.
+priv const PIECE_RUN: u64 = 1u64
+priv const PIECE_ARM: u64 = 2u64
+priv const PIECE_NECK: u64 = 3u64
+priv const PIECES: u64 = 4u64
+/// The lines of the smart cables come after the five cables, piece by piece like those.
+priv const SKIN_LINES: u64 = SKIN_CABLES + PIECES * 5u64
+/// Index of the first skin that shows a tunnel for something other than channels, in the order of
+/// `TunnelMode.code`; the four link lamps follow.
+priv const SKIN_TUNNELS: u64 = SKIN_LINES + PIECES * 2u64
+priv const SKIN_LAMPS: u64 = SKIN_TUNNELS + 3u64
+
+/// Index of the first piece of a cable.
+priv fn skin_of_cable(kind: Kind) -> u64 {
+    let nth: u64 = match kind {
+        .Capillary => 0u64,
+        .Vein => 1u64,
+        .Artery => 2u64,
+        .Nerve => 3u64,
+        _ => 4u64,
+    }
+    SKIN_CABLES + PIECES * nth
+}
+
+/// Index of the lines on `piece` of a smart cable.
+priv fn skin_of_lines(kind: Kind, piece: u64) -> u64 {
+    SKIN_LINES + (if kind.is_dense() { PIECES } else { 0u64 }) + piece
+}
+
+/// How the files of the pieces end, in the order of their numbers. A dense cable has no neck:
+/// it takes Cable Anchors only, and those reach its core themselves.
+priv fn piece_names(kind: Kind) -> Vec<str> {
+    if kind.is_dense() { ["", "_run", "_arm"] } else { ["", "_run", "_arm", "_neck"] }
+}
+
+priv fn Skins.load(mut s: Skins) needs { marrow.Core, marrow.Gpu, marrow.Assets } {
+    s.ready = true
+    for _ in 0u64..SKIN_LAMPS + 4u64 {
+        s.all.push(no_skin())
+    }
+    for k in part_kinds() {
+        s.all[skin_of_part(k)] = load_skin(k.path())
+    }
+    s.all[SKIN_TOGGLE_ON] = load_skin("toggle_on")
+    s.all[SKIN_INVERTED_OFF] = load_skin("toggle_inverted_off")
+    s.all[SKIN_DIAL_LOCKED] = load_skin("storage_monitor_locked")
+    s.all[SKIN_TILL_LOCKED] = load_skin("conversion_monitor_locked")
+    s.all[SKIN_EMITTER_ON] = load_skin("level_emitter_on")
+    s.all[SKIN_ENERGY_ON] = load_skin("energy_level_emitter_on")
+    for k in cable_kinds() {
+        let names: Vec<str> = piece_names(k)
+        for piece in 0u64..names.len() {
+            s.all[skin_of_cable(k) + piece] = load_skin("${k.path()}${names[piece]}")
+            if k.is_smart() && piece > 0u64 {
+                s.all[skin_of_lines(k, piece)] = load_skin("${k.path()}_lines${names[piece]}")
+            }
+        }
+    }
+    let tunnels: Vec<str> = ["tunnel_items", "tunnel_fluids", "tunnel_energy", "tunnel_lamp_0", "tunnel_lamp_1", "tunnel_lamp_2", "tunnel_lamp_3"]
+    for i in 0u64..tunnels.len() {
+        s.all[SKIN_TUNNELS + i] = load_skin(tunnels[i])
+    }
+}
+
+/// The turn, as a quaternion, that moves a model built for the north face to `face`. The
+/// picture stays upright on the walls and its top points north on the floor and the ceiling.
+pub fn face_turn(face: u8) -> [f32; 4] {
+    let h: f32 = 0.70710678f32
+    if face == FACE_NORTH {
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    } else if face == FACE_SOUTH {
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    } else if face == FACE_WEST {
+        [0.0f32, h, 0.0f32, h]
+    } else if face == FACE_EAST {
+        [0.0f32, -h, 0.0f32, h]
+    } else if face == FACE_UP {
+        [0.0f32, h, -h, 0.0f32]
+    } else {
+        [-h, 0.0f32, 0.0f32, h]
+    }
+}
+
+/// Part `at` of `n` equal parts of a picture's side, as the graphics card wants it.
+priv fn share_of(at: u64, n: u64) -> u16 {
+    (at * 65535u64 / n).to_u16()
+}
+
+/// The part of the picture of `s` that is frame `frame` in the colour `tint`: the frames stand
+/// below each other, the colours side by side. With `lights` it is the part with its lights alone.
+priv fn Skin.picture(s: Skin, frame: u64, tint: u8, lights: bool) -> [u16; 4] {
+    let frames: u64 = s.frames.to_u64()
+    let rows: u64 = if s.lights { frames * 2u64 } else { frames }
+    let row: u64 = frame % frames + (if lights { frames } else { 0u64 })
+    let tints: u64 = s.tints.to_u64()
+    let column: u64 = least(tint.to_u64(), tints - 1u64)
+    [share_of(column, tints), share_of(row, rows), share_of(column + 1u64, tints), share_of(row + 1u64, rows)]
+}
+
+/// A colour with its red in the lowest byte, as the graphics card reads it.
+priv fn red_first(c: u32) -> u32 {
+    (c >> 24u32) | ((c >> 8u32) & 0xFF00u32) | ((c << 8u32) & 0xFF0000u32) | (c << 24u32)
+}
+
+/// Puts sprite number `i` on screen at `at`, counted from the camera.
+priv fn Skins.put(mut s: Skins, i: u64, tick: u64, at: [f32; 3]) {
+    let skin: u64 = s.sprites[i].skin
+    let frame: u64 = if s.sprites[i].frame == ANIMATE { tick / s.all[skin].ticks.to_u64() } else { s.sprites[i].frame }
+    let flags: u16 = if s.sprites[i].bright { DRAW_LIGHT } else if s.all[skin].glass { DRAW_CLEAR } else { DRAW_SOLID }
+    s.queue(skin, i, at, s.all[skin].picture(frame, s.sprites[i].tint, false), flags)
+    if s.sprites[i].on && s.all[skin].lights {
+        // The same shape once more, in the same place, with everything left out that is no light.
+        s.queue(skin, i, at, s.all[skin].picture(frame, s.sprites[i].tint, true), DRAW_LIGHT)
+    }
+}
+
+/// Adds one instance of `skin` for sprite number `i`.
+priv fn Skins.queue(mut s: Skins, skin: u64, i: u64, at: [f32; 3], uv_rect: [u16; 4], flags: u16) {
+    s.all[skin].queue.push(marrow.MeshInstance {
+        rel_pos_sx: [at[0], at[1], at[2], 1.0f32]
+        quat: face_turn(s.sprites[i].face)
+        scale_yz: [1.0f32, 1.0f32]
+        uv_rect
+        rgba_le: red_first(s.sprites[i].shade)
+        light_mat: s.sprites[i].light
+        meta: [0u16, 0u16, flags, 0u16]
+    })
+}
+
+/// The axis a cable runs straight along, given as the face to turn its run to, when it is
+/// linked on exactly two opposite sides. `shape` is `Node.shape`.
+priv fn straight_along(shape: u8) -> Option<u8> {
+    let faces: Vec<u8> = link_faces()
+    let linked: u8 = 0u8
+    for i in 0u64..6u64 {
+        if (shape & (1u8 << i.to_u8())) != 0u8 {
+            linked = linked | (1u8 << faces[i])
+        }
+    }
+    if linked == 0b11u8 {
+        .Some(FACE_UP)
+    } else if linked == 0b1100u8 {
+        .Some(FACE_NORTH)
+    } else if linked == 0b110000u8 {
+        .Some(FACE_WEST)
+    } else {
+        .None
+    }
+}
+
+/// Ticks a cable is still drawn after its last part came off, until the game has caught up and
+/// shows the plain block.
+priv const LINGER: u64 = 4u64
+
+priv fn Skins.list(mut s: Skins, skin: u64, pos: Pos, face: u8, tint: u8, light: [u8; 4]) {
+    s.sprites.push(Sprite {
+        skin, face, tint, frame: ANIMATE, shade: WHITE, bright: false, on: false, light
+        x: pos.x.to_f64() + 0.5f64
+        y: pos.y.to_f64() + 0.5f64
+        z: pos.z.to_f64() + 0.5f64
+    })
+}
+
+/// Lists `lines` lit lines on `piece` of a smart cable. The picture holds them in white, the
+/// first four and the rest apart, so that the first four can have the colour of the cable.
+priv fn Skins.list_lines(mut s: Skins, kind: Kind, piece: u64, pos: Pos, face: u8, tint: u8, lines: u64) {
+    if lines == 0u64 {
+        return
+    }
+    let skin: u64 = skin_of_lines(kind, piece)
+    let own: [u8; 4] = [0u8, 0u8, 0u8, 255u8]
+    s.list(skin, pos, face, tint, own)
+    let last: u64 = s.sprites.len() - 1u64
+    s.sprites[last].frame = lines - 1u64
+    s.sprites[last].shade = tint_light(tint)
+    s.sprites[last].bright = true
+    if lines > 4u64 {
+        s.list(skin, pos, face, tint, own)
+        s.sprites[last + 1u64].frame = LINES_MAX + lines - 5u64
+        s.sprites[last + 1u64].bright = true
+    }
+}
+
+/// True for a part that stands on the core of its cable, which then has no neck towards it.
+priv fn stands_on_core(kind: Kind) -> bool {
+    kind is .Anchor | .LevelEmitter | .EnergyEmitter
+}
+
+/// Lists the cable at node `at`: with `body` its pieces, for a block whose own model has none,
+/// and with `lines` the lit lines on them.
+priv fn Live.list_cable(mut live: Live, at: u64, light: [u8; 4], body: bool, lines: bool) {
+    let pos: Pos = live.grid.graph.nodes[at].pos
+    let kind: Kind = live.grid.graph.nodes[at].kind
+    let first: u64 = skin_of_cable(kind)
+    let tint: u8 = live.grid.graph.nodes[at].tint
+    let shape: u8 = live.grid.graph.nodes[at].shape
+    let parts: u8 = live.grid.graph.nodes[at].parts
+    let along: Option<u8> = if parts == 0u8 { straight_along(shape) } else { .None }
+    if body {
+        if along is .Some(face) {
+            live.skins.list(first + PIECE_RUN, pos, face, tint, light)
+        } else {
+            live.skins.list(first, pos, FACE_NORTH, tint, light)
+        }
+    }
+    let through: u64 = 0u64
+    let faces: Vec<u8> = link_faces()
+    for side in 0u64..6u64 {
+        let face: u8 = faces[side]
+        let part: u64 = live.grid.graph.part_on(at, face)
+        if part == NONE && (shape & (1u8 << side.to_u8())) == 0u8 || part != NONE && stands_on_core(live.grid.graph.nodes[part].kind) {
+            continue
+        }
+        let piece: u64 = if part == NONE { PIECE_ARM } else { PIECE_NECK }
+        if body {
+            live.skins.list(first + piece, pos, face, tint, light)
+        }
+        if lines {
+            let n: u64 = live.grid.graph.arm_lines(at, face)
+            through = most(through, n)
+            live.skins.list_lines(kind, piece, pos, face, tint, n)
+        }
+    }
+    if along is .Some(face) {
+        live.skins.list_lines(kind, PIECE_RUN, pos, face, tint, through)
+    }
+}
+
+/// Lists the four lamps that show the link of the tunnel end at node `at`. They are lights, so that
+/// two ends can be matched in the dark too.
+priv fn Live.list_lamps(mut live: Live, at: u64) {
+    let pos: Pos = live.grid.graph.nodes[at].pos
+    let link: u32 = live.grid.graph.nodes[at].end.link
+    if link == 0u32 {
+        return
+    }
+    for n in 0u64..4u64 {
+        live.skins.list(SKIN_LAMPS + n, pos, pos.side, TINT_PLAIN, [0u8, 0u8, 0u8, 255u8])
+        let last: u64 = live.skins.sprites.len() - 1u64
+        live.skins.sprites[last].shade = red_first(link_color(link, n))
+        live.skins.sprites[last].bright = true
+    }
+}
+
+/// Index of the skin of the part at node `at`, as it is set or switched now.
+priv fn Graph.skin_now(g: Graph, at: u64) -> u64 {
+    let kind: Kind = g.nodes[at].kind
+    if kind == Kind.Tunnel && g.nodes[at].end.mode != TunnelMode.Channels {
+        return SKIN_TUNNELS + g.nodes[at].end.mode.code().to_u64() - 1u64
+    }
+    if kind.is_dial() && g.nodes[at].locked {
+        return if kind == Kind.Dial { SKIN_DIAL_LOCKED } else { SKIN_TILL_LOCKED }
+    }
+    if kind.is_emitter() && g.nodes[at].level.on {
+        return if kind == Kind.LevelEmitter { SKIN_EMITTER_ON } else { SKIN_ENERGY_ON }
+    }
+    match (kind, g.nodes[at].open) {
+        (.Toggle, true) => SKIN_TOGGLE_ON,
+        (.ToggleInverted, false) => SKIN_INVERTED_OFF,
+        _ => skin_of_part(kind),
+    }
+}
+
+/// Lists every part near the camera, the cable of each block that carries parts, and the lines
+/// of the smart cables. Reading the light is the slow part of drawing, so this happens once a
+/// tick and not once a frame.
+priv fn Live.list_parts(mut live: Live, cam: marrow.CameraPose) needs { marrow.WorldRead } {
+    let tick: u64 = live.grid.tick
+    live.skins.listed = .Some((tick, cam.dim))
+    live.skins.sprites.clear()
+    live.dials.clear()
+    for at in 0u64..live.grid.graph.nodes.len() {
+        let pos: Pos = live.grid.graph.nodes[at].pos
+        let kind: Kind = live.grid.graph.nodes[at].kind
+        let swapped: u64 = live.grid.graph.nodes[at].swapped
+        let body: bool = live.grid.graph.nodes[at].is_dressed() || (swapped != 0u64 && tick <= swapped + LINGER)
+        if !pos.is_part() && !(kind.is_cable() && (body || kind.is_smart())) {
+            continue
+        }
+        let x: f64 = pos.x.to_f64() + 0.5f64 - cam.x
+        let y: f64 = pos.y.to_f64() + 0.5f64 - cam.y
+        let z: f64 = pos.z.to_f64() + 0.5f64 - cam.z
+        let far: f64 = x * x + y * y + z * z
+        if pos.dim != cam.dim || far > DRAW_REACH * DRAW_REACH {
+            continue
+        }
+        let lines: bool = kind.is_smart() && far < LINES_REACH * LINES_REACH
+        if !pos.is_part() && !body {
+            if lines {
+                live.list_cable(at, [0u8; 4], false, true)
+            }
+            continue
+        }
+        let (block, sky): (u8, u8) = marrow.WorldRead.light_at(pos.dim, pos.x, pos.y, pos.z)
+        let light: [u8; 4] = [marrow.pack_mesh_light(block), marrow.pack_mesh_light(sky), 0u8, 255u8]
+        if pos.is_part() {
+            // A screen lights up in the colour of the cable it sits on.
+            let holder: u64 = live.grid.graph.find(pos.block()) ?? at
+            if (live.grid.graph.open_parts(holder) & (1u8 << pos.side)) == 0u8 {
+                continue
+            }
+            live.skins.list(live.grid.graph.skin_now(at), pos, pos.side, live.grid.graph.nodes[holder].tint, light)
+            let last: u64 = live.skins.sprites.len() - 1u64
+            live.skins.sprites[last].on = live.grid.graph.online(at)
+            if kind == Kind.Tunnel {
+                live.list_lamps(at)
+            } else if kind.is_dial() && far < DIAL_REACH * DIAL_REACH {
+                live.list_dial(at)
+            }
+        } else {
+            live.list_cable(at, light, true, lines)
+        }
+    }
+}
+
+/// Draws every part in view, the cable of each block that carries parts, and the smart cables' lines.
+pub fn Live.draw_parts(mut live: Live) needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.Assets } {
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    let tick: u64 = live.grid.tick
+    live.clad(cam.dim)
+    if live.skins.listed != .Some((tick, cam.dim)) {
+        live.list_parts(cam)
+    }
+    live.skins.drawn = 0u64
+    if live.skins.sprites.len() == 0u64 {
+        return
+    }
+    if !live.skins.ready {
+        live.skins.load()
+    }
+    let eye: Ray = Ray.look(cam.x, cam.y, cam.z, cam.yaw, cam.pitch)
+    for i in 0u64..live.skins.sprites.len() {
+        // World positions are far too large for the card's numbers: subtract first, then shrink.
+        let x: f64 = live.skins.sprites[i].x - cam.x
+        let y: f64 = live.skins.sprites[i].y - cam.y
+        let z: f64 = live.skins.sprites[i].z - cam.z
+        if x * eye.dx + y * eye.dy + z * eye.dz >= -DRAW_BEHIND {
+            let spot: [f32; 3] = [x.to_f32(), y.to_f32(), z.to_f32()]
+            live.skins.put(i, tick, spot)
+        }
+    }
+    // See-through pieces go last, or what is behind them would be missing.
+    for glass in [false, true] {
+        for s in 0u64..live.skins.all.len() {
+            if live.skins.all[s].glass != glass || live.skins.all[s].queue.len() == 0u64 {
+                continue
+            }
+            if live.skins.all[s].mesh != 0u32 {
+                live.skins.drawn += live.skins.all[s].queue.len()
+                marrow.Gpu.mesh_draw_instanced(live.skins.all[s].mesh, live.skins.all[s].queue)
+            }
+            live.skins.all[s].queue.clear()
+        }
+    }
+}

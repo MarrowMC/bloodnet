@@ -1,0 +1,280 @@
+namespace bloodnet
+
+// Drawing for the analyser: lines finer than one interface pixel, small text, and signs. All of
+// it depends on how many real pixels make up one interface pixel.
+
+/// Background of the analyser, of its panels, and the lines between them.
+pub const INK_BACK: u32 = 0x0A0C11FFu32
+pub const INK_PANEL: u32 = 0x10131AFFu32
+pub const INK_RULE: u32 = 0x262C38FFu32
+pub const INK_TEXT: u32 = 0xE8EBF2FFu32
+pub const INK_SOFT: u32 = 0x98A1B2FFu32
+pub const INK_FAINT: u32 = 0x5F687AFFu32
+
+/// The size of a real pixel.
+pub struct Pixels {
+    /// Real pixels across one interface pixel.
+    pub scale: u64
+    /// Parts of an interface pixel the mouse was seen at.
+    priv seen: Vec<f32>
+}
+
+/// Nothing known yet.
+pub fn Pixels.new() -> Pixels {
+    Pixels { scale: 0u64, seen: Vec.new<f32>() }
+}
+
+/// The scale the game picks by itself for a window this large, as far as common sizes tell.
+priv fn likely_scale(vw: f32, vh: f32) -> u64 {
+    // At its own choice of scale the game leaves between 320 and 640 by 240 to 480 pixels.
+    if vw <= 430.0f32 {
+        3u64
+    } else if vw <= 560.0f32 {
+        4u64
+    } else if vw <= 700.0f32 {
+        3u64
+    } else if vw <= 1100.0f32 {
+        2u64
+    } else {
+        if vh > 0.0f32 { 1u64 } else { 2u64 }
+    }
+}
+
+priv fn fits_scale(part: f32, scale: u64) -> bool {
+    let at: f32 = part * scale.to_f32()
+    let off: f32 = at - (at + 0.5f32).floor()
+    off < 0.02f32 && off > -0.02f32
+}
+
+/// Learns the scale from the window and the mouse. The mouse rests on real pixels only.
+pub fn Pixels.learn(mut p: Pixels, vw: f32, vh: f32, mx: f32, my: f32) {
+    if p.scale == 0u64 {
+        p.scale = likely_scale(vw, vh)
+    }
+    for v in [mx, my] {
+        let part: f32 = v - v.floor()
+        if !fits_scale(part, p.scale) && p.seen.len() < 16u64 {
+            p.seen.push(part)
+        }
+    }
+    if p.seen.is_empty() {
+        return
+    }
+    for s in 1u64..9u64 {
+        let all: bool = true
+        for part in p.seen {
+            all = all && fits_scale(part, s)
+        }
+        if all {
+            p.scale = s
+            break
+        }
+    }
+    p.seen.clear()
+}
+
+/// Asks the game for the scale, or learns it from the window and the mouse where it does not say.
+/// The mouse alone can mislead: in a window that is no whole number of interface pixels wide it
+/// rests a little beside the real ones.
+pub fn Pixels.look(mut p: Pixels, vw: f32, vh: f32, mx: f32, my: f32) needs { marrow.Ui } {
+    if marrow.Ui.debug_overlay_state() is .Some(st) {
+        if st.gui_scale > 0u32 {
+            p.scale = st.gui_scale.to_u64()
+            return
+        }
+    }
+    p.learn(vw, vh, mx, my)
+}
+
+/// One real pixel.
+pub fn Pixels.one(p: Pixels) -> f32 {
+    1.0f32 / most(p.scale, 1u64).to_f32()
+}
+
+/// The scale at which small text is still made of whole pixels.
+pub fn Pixels.small(p: Pixels) -> f32 {
+    match p.scale {
+        3u64 => 0.6666667f32,
+        4u64 => 0.75f32,
+        5u64 => 0.8f32,
+        6u64 => 0.6666667f32,
+        7u64 => 0.7142857f32,
+        8u64 => 0.75f32,
+        _ => 1.0f32,
+    }
+}
+
+/// Where a line of small text starts that has its middle at `at`, in line with what stands beside it.
+pub fn Pixels.mid(p: Pixels, at: f32) -> f32 {
+    (at - 3.5f32 * p.small()).ceil()
+}
+
+/// How wide a column of small text is that is `w` wide where small text is two thirds as large as
+/// normal text. At some scales it cannot be that small.
+pub fn Pixels.column(p: Pixels, w: f32) -> f32 {
+    (w * p.small() * 1.5f32 + 0.01f32).floor()
+}
+
+/// The scale of large figures, also made of whole pixels: about one and a half.
+pub fn Pixels.large(p: Pixels) -> f32 {
+    let n: u64 = most(p.scale, 1u64)
+    ((n * 3u64 + 1u64) / 2u64).to_f32() / n.to_f32()
+}
+
+/// The nearest width to `w` that is an even number of real pixels. Laid around the edge between
+/// two interface pixels, such a line has sharp sides at every scale.
+pub fn Pixels.stroke(p: Pixels, w: f32) -> f32 {
+    let half: u64 = (w * p.scale.to_f32() * 0.5f32 + 0.5f32).floor().to_u64()
+    (most(half, 1u64) * 2u64).to_f32() / most(p.scale, 1u64).to_f32()
+}
+
+/// A rectangle that may start and end between interface pixels.
+pub fn ink(x: f32, y: f32, w: f32, h: f32, rgba: u32) needs { marrow.Ui } {
+    if w <= 0.0f32 || h <= 0.0f32 {
+        return
+    }
+    let st: marrow.SurfaceStyle = ui_fill(rgba, 0u32)
+    st.radius_px = 1u8
+    marrow.Ui.surface(marrow.rect(x, y, w, h), st)
+}
+
+/// A plate with rounded corners.
+pub fn ink_plate(x: f32, y: f32, w: f32, h: f32, rgba: u32) needs { marrow.Ui } {
+    let st: marrow.SurfaceStyle = ui_fill(rgba, 0u32)
+    st.radius_px = 2u8
+    marrow.Ui.surface(marrow.rect(x, y, w, h), st)
+}
+
+/// A rectangle that goes from one colour at the top to another at the bottom.
+pub fn ink_fade(x: f32, y: f32, w: f32, h: f32, top: u32, bottom: u32) needs { marrow.Ui } {
+    if w <= 0.0f32 || h <= 0.0f32 {
+        return
+    }
+    let st: marrow.SurfaceStyle = ui_fill(top, 0u32)
+    st.rgba1 = bottom
+    st.radius_px = 1u8
+    marrow.Ui.surface(marrow.rect(x, y, w, h), st)
+}
+
+/// The outline of a rectangle, `t` thick, drawn inside it.
+pub fn ink_frame(x: f32, y: f32, w: f32, h: f32, t: f32, rgba: u32) needs { marrow.Ui } {
+    ink(x, y, w, t, rgba)
+    ink(x, y + h - t, w, t, rgba)
+    ink(x, y + t, t, h - t - t, rgba)
+    ink(x + w - t, y + t, t, h - t - t, rgba)
+}
+
+/// Four corners around a rectangle, `len` long.
+pub fn ink_corners(x: f32, y: f32, w: f32, h: f32, len: f32, t: f32, rgba: u32) needs { marrow.Ui } {
+    for right in 0u8..2u8 {
+        for low in 0u8..2u8 {
+            let cx: f32 = if right == 0u8 { x } else { x + w - len }
+            let ex: f32 = if right == 0u8 { x } else { x + w - t }
+            let cy: f32 = if low == 0u8 { y } else { y + h - t }
+            let ey: f32 = if low == 0u8 { y } else { y + h - len }
+            ink(cx, cy, len, t, rgba)
+            ink(ex, ey, t, len, rgba)
+        }
+    }
+}
+
+/// Draws sign `glyph`, `size` interface pixels large: 8, 12 or 16 are sharp.
+pub fn ink_sign(p: Pixels, glyph: u64, x: f32, y: f32, size: u64, rgba: u32) needs { marrow.Ui } {
+    let want: u64 = size * most(p.scale, 1u64)
+    let sheet: u64 = 0u64
+    for s in glyph_sizes() {
+        if sheet < want {
+            sheet = s
+        }
+    }
+    let from: f32 = sheet.to_f32()
+    let src: marrow.Rect = marrow.rect((glyph % GLYPH_COLUMNS).to_f32() * from, (glyph / GLYPH_COLUMNS).to_f32() * from, from, from)
+    let _: bool = marrow.Ui.sprite(content.id_hash_full("assets/bloodnet/textures/gui/glyphs_${sheet}.png"), src, marrow.rect(x.floor(), y.floor(), size.to_f32(), size.to_f32()), rgba)
+}
+
+/// Draws one line of text at `scale`, without a name for tests to find it by.
+pub fn ink_text(s: str, x: f32, y: f32, scale: f32, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.glyph_run("", s, x.floor(), y.floor(), 0u8, scale, rgba, marrow.GLYPH_FLAG_NO_NODE)
+}
+
+/// Width of `s` at `scale`.
+pub fn ink_width(s: str, scale: f32) -> f32 needs { marrow.Ui } {
+    marrow.Ui.measure_text(s, 0u8, scale, 0u8)
+}
+
+/// Draws one line of text that ends at `right`. Returns where it starts.
+pub fn ink_right(s: str, right: f32, y: f32, scale: f32, rgba: u32) -> f32 needs { marrow.Ui } {
+    let x: f32 = (right - ink_width(s, scale)).floor()
+    ink_text(s, x, y, scale, rgba)
+    x
+}
+
+/// `s` cut short with two dots where it gets wider than `max_w`.
+pub fn ink_fit(s: str, max_w: f32, scale: f32) -> str needs { marrow.Ui } {
+    ui_fit(s, max_w / scale)
+}
+
+/// Draws `s` broken into lines no wider than `max_w`. Returns the y below the last line.
+pub fn ink_block(s: str, x: f32, y: f32, max_w: f32, scale: f32, rgba: u32) -> f32 needs { marrow.Ui } {
+    let at: f32 = y
+    for line in ui_wrap(s, max_w / scale) {
+        ink_text(line, x, at, scale, rgba)
+        at = at + ink_row(scale)
+    }
+    at
+}
+
+/// The height of one line of text at `scale`.
+pub fn ink_row(scale: f32) -> f32 {
+    (10.0f32 * scale + 0.6f32).floor() + (if scale < 1.0f32 { 1.0f32 } else { 0.0f32 })
+}
+
+/// The sign of a kind of block.
+pub fn Kind.glyph(k: Kind) -> u64 {
+    match k {
+        .Heart => GLYPH_HEART,
+        .Drive => GLYPH_DRIVE,
+        .Acceptor => GLYPH_ACCEPTOR,
+        .EnergyCell => GLYPH_CELL1,
+        .DenseCell => GLYPH_CELL2,
+        .CoreCell => GLYPH_CELL3,
+        .CreativeCell => GLYPH_CREATIVE_CELL,
+        .CreativeSource => GLYPH_SOURCE,
+        .Burner => GLYPH_BURNER,
+        .Pacemaker => GLYPH_PACEMAKER,
+        .Cortex => GLYPH_CORTEX,
+        .Workcell => GLYPH_WORKCELL,
+        .Shunt => GLYPH_SHUNT,
+        .Console => GLYPH_CONSOLE,
+        .Monitor => GLYPH_MONITOR,
+        .Intake => GLYPH_INTAKE,
+        .Outlet => GLYPH_OUTLET,
+        .StorageBus | .Interface | .FlatInterface => GLYPH_DRIVE,
+        .Toggle => GLYPH_TOGGLE,
+        .ToggleInverted => GLYPH_TOGGLE_OFF,
+        .LevelEmitter | .EnergyEmitter => GLYPH_TOGGLE,
+        .Fiber => GLYPH_FIBER,
+        .Anchor => GLYPH_ANCHOR,
+        .Hub => GLYPH_HUB,
+        .Workbench => GLYPH_WORKBENCH,
+        .IoPort => GLYPH_IO_PORT,
+        .Memory1k | .Memory4k | .Memory16k | .Memory64k | .Memory256k => GLYPH_CRAFT_STORAGE,
+        .CoProcessor => GLYPH_CO_PROCESSOR,
+        .Readout => GLYPH_READOUT,
+        .Provider | .FlatProvider => GLYPH_PROVIDER,
+        .PatternDesk => GLYPH_PATTERN_DESK,
+        .PatternIndex => GLYPH_PATTERN_INDEX,
+        .CraftDesk => GLYPH_CRAFT_DESK,
+        .Tunnel => GLYPH_TUNNEL,
+        .Dial => GLYPH_DIAL,
+        .Till => GLYPH_TILL,
+        .AccessPoint => GLYPH_ACCESS_POINT,
+        .SpatialPylon => GLYPH_SPATIAL_PYLON,
+        .SpatialPort => GLYPH_SPATIAL_PORT,
+        .Litho => GLYPH_LITHO,
+        .Etcher => GLYPH_ETCHER,
+        .Deposition => GLYPH_DEPOSITION,
+        .MaskWriter => GLYPH_MASK_WRITER,
+        .Capillary | .Vein | .Artery | .Nerve | .Spine => GLYPH_CABLE,
+    }
+}

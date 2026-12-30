@@ -1,0 +1,374 @@
+namespace bloodnet
+
+priv const PL_LOG: u64 = 1u64
+priv const PL_BIRCH_LOG: u64 = 2u64
+priv const PL_PLANKS: u64 = 3u64
+priv const PL_BIRCH: u64 = 4u64
+priv const PL_STICK: u64 = 5u64
+priv const PL_TABLE: u64 = 6u64
+priv const PL_CHEST: u64 = 7u64
+priv const PL_IRON: u64 = 8u64
+priv const PL_IRON_BLOCK: u64 = 9u64
+priv const PL_ORE: u64 = 10u64
+priv const PL_HOPPER: u64 = 11u64
+priv const PL_DUST: u64 = 12u64
+priv const PL_SLAG: u64 = 13u64
+priv const PL_WATER: u64 = 14u64
+
+priv fn pl_st(item: u64, count: u64) -> Stack {
+    Stack { item, count }
+}
+
+/// A pattern with these ingredients and results; `others` may stand in for every ingredient.
+priv fn pl_pat(id: u64, inputs: Vec<Stack>, outputs: Vec<Stack>, others: Vec<u64>) -> Pattern {
+    let options: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    for _ in inputs {
+        options.push(others.clone())
+    }
+    let swaps: bool = !others.is_empty()
+    Pattern { id, kind: PatternKind.Crafting, slots: inputs.clone(), swaps, inputs: lines_of(inputs, options), outputs: outputs.clone() }
+}
+
+priv fn pl_planks() -> Pattern { pl_pat(1u64, [pl_st(PL_LOG, 1u64)], [pl_st(PL_PLANKS, 4u64)], []) }
+priv fn pl_sticks() -> Pattern { pl_pat(2u64, [pl_st(PL_PLANKS, 1u64), pl_st(PL_PLANKS, 1u64)], [pl_st(PL_STICK, 4u64)], []) }
+priv fn pl_table() -> Pattern { pl_pat(3u64, [pl_st(PL_PLANKS, 1u64), pl_st(PL_PLANKS, 1u64), pl_st(PL_PLANKS, 1u64), pl_st(PL_PLANKS, 1u64)], [pl_st(PL_TABLE, 1u64)], []) }
+
+priv fn pl_plan_of(item: u64, amount: u64, stock: Vec<Stack>, patterns: Vec<Pattern>) -> Plan {
+    let offers: Vec<Offer> = Vec.new<Offer>()
+    for p in patterns {
+        offers.push(Offer { pattern: p.clone(), priority: 0i32 })
+    }
+    let p: Planner = Planner.new(item, amount, stock, offers)
+    while !p.run(1000u64) {
+    }
+    p.plan(Map.new<u64, bool>())
+}
+
+priv fn pl_how_many(list: Vec<Stack>, item: u64) -> u64 {
+    Bag.of(list).count(item)
+}
+
+priv fn pl_runs(p: Plan, pattern: u64) -> u64 {
+    let sum: u64 = 0u64
+    for t in p.tasks {
+        if t.pattern == pattern {
+            sum = sum + t.left
+        }
+    }
+    sum
+}
+
+/// Carries a plan out: every craft must find what was set aside for it, in whatever order the
+/// tasks get their turn, and the item asked for must come out. Returns what is left over.
+priv fn pl_carry_out(p: Plan, patterns: Vec<Pattern>, backwards: bool) -> Bag {
+    let held: Bag = Bag.of(p.used)
+    let tasks: Vec<Task> = p.tasks.clone()
+    let busy: bool = true
+    while busy {
+        busy = false
+        for n in 0u64..tasks.len() {
+            let t: u64 = if backwards { tasks.len() - 1u64 - n } else { n }
+            while tasks[t].left > 0u64 {
+                let at: u64 = 0u64
+                while patterns[at].id != tasks[t].pattern {
+                    at = at + 1u64
+                }
+                let .Some(batch) = tasks[t].next_batch(patterns[at], held) else { break }
+                for b in batch {
+                    assert held.sub(b.item, b.count) == b.count
+                }
+                tasks[t].spend(patterns[at])
+                for o in patterns[at].outputs {
+                    held.add(o.item, o.count)
+                }
+                busy = true
+            }
+        }
+    }
+    for t in tasks {
+        assert t.left == 0u64
+        for f in t.feed {
+            assert f.is_empty()
+        }
+    }
+    assert held.count(p.item) >= p.amount
+    held
+}
+
+test "stock is used first and the rest is made, step by step" {
+    let p: Plan = pl_plan_of(PL_TABLE, 3u64, [pl_st(PL_PLANKS, 5u64), pl_st(PL_LOG, 10u64)], [pl_planks(), pl_table()])
+    assert p.ready()
+    assert pl_how_many(p.used, PL_PLANKS) == 5u64
+    // 12 planks needed, 5 there: 7 more take 2 logs.
+    assert pl_how_many(p.used, PL_LOG) == 2u64
+    assert pl_runs(p, 1u64) == 2u64 && pl_runs(p, 3u64) == 3u64
+    assert pl_how_many(p.made, PL_PLANKS) == 8u64
+    let left: Bag = pl_carry_out(p, [pl_planks(), pl_table()], false)
+    assert left.count(PL_PLANKS) == 1u64 && left.count(PL_TABLE) == 3u64
+    let _: Bag = pl_carry_out(p, [pl_planks(), pl_table()], true)
+}
+
+test "what is in stock of the item asked for does not count" {
+    let p: Plan = pl_plan_of(PL_PLANKS, 4u64, [pl_st(PL_PLANKS, 100u64), pl_st(PL_LOG, 1u64)], [pl_planks()])
+    assert p.ready()
+    assert pl_how_many(p.used, PL_PLANKS) == 0u64 && pl_how_many(p.used, PL_LOG) == 1u64
+}
+
+test "what is missing is listed, down to what cannot be made" {
+    let p: Plan = pl_plan_of(PL_TABLE, 10u64, [pl_st(PL_LOG, 3u64)], [pl_planks(), pl_table()])
+    assert !p.ready()
+    // 40 planks take 10 logs.
+    assert p.missing == [pl_st(PL_LOG, 7u64)]
+    assert pl_how_many(p.used, PL_LOG) == 3u64
+    let none: Plan = pl_plan_of(PL_IRON, 5u64, [], [pl_planks()])
+    assert none.missing == [pl_st(PL_IRON, 5u64)]
+    assert none.tasks.is_empty()
+}
+
+test "a surplus of one step goes into the next" {
+    // One log gives the planks for both sticks and the table's last ones.
+    let chest: Pattern = pl_pat(4u64, [pl_st(PL_STICK, 1u64), pl_st(PL_PLANKS, 2u64)], [pl_st(PL_CHEST, 1u64)], [])
+    let p: Plan = pl_plan_of(PL_CHEST, 1u64, [pl_st(PL_LOG, 1u64)], [pl_planks(), pl_sticks(), chest.clone()])
+    assert p.ready()
+    assert pl_how_many(p.used, PL_LOG) == 1u64
+    let left: Bag = pl_carry_out(p, [pl_planks(), pl_sticks(), chest.clone()], false)
+    assert left.count(PL_STICK) == 3u64
+}
+
+test "a second result is used where it helps" {
+    let smelt: Pattern = pl_pat(5u64, [pl_st(PL_ORE, 1u64)], [pl_st(PL_IRON, 1u64), pl_st(PL_SLAG, 2u64)], [])
+    let hopper: Pattern = pl_pat(6u64, [pl_st(PL_IRON, 1u64), pl_st(PL_SLAG, 2u64)], [pl_st(PL_HOPPER, 1u64)], [])
+    let p: Plan = pl_plan_of(PL_HOPPER, 8u64, [pl_st(PL_ORE, 8u64)], [smelt.clone(), hopper.clone()])
+    assert p.ready()
+    assert pl_how_many(p.used, PL_ORE) == 8u64
+    let left: Bag = pl_carry_out(p, [smelt.clone(), hopper.clone()], false)
+    assert left.total() == 8u64
+}
+
+test "patterns that need each other do not send the planner in circles" {
+    let pack: Pattern = pl_pat(7u64, [pl_st(PL_IRON, 9u64)], [pl_st(PL_IRON_BLOCK, 1u64)], [])
+    let unpack: Pattern = pl_pat(8u64, [pl_st(PL_IRON_BLOCK, 1u64)], [pl_st(PL_IRON, 9u64)], [])
+    let p: Plan = pl_plan_of(PL_IRON_BLOCK, 2u64, [pl_st(PL_IRON, 10u64)], [pack, unpack])
+    assert !p.ready() && !p.gave_up
+    assert p.missing == [pl_st(PL_IRON, 8u64)]
+    // One that needs what it makes is not used at all.
+    let double: Pattern = pl_pat(9u64, [pl_st(PL_DUST, 1u64)], [pl_st(PL_DUST, 2u64)], [])
+    let d: Plan = pl_plan_of(PL_DUST, 4u64, [pl_st(PL_DUST, 1u64)], [double])
+    assert d.missing == [pl_st(PL_DUST, 4u64)] && d.tasks.is_empty()
+}
+
+test "a pattern runs as often as it can before the next one takes over" {
+    let from_ore: Pattern = pl_pat(10u64, [pl_st(PL_ORE, 2u64)], [pl_st(PL_IRON, 3u64)], [])
+    let from_block: Pattern = pl_pat(11u64, [pl_st(PL_IRON_BLOCK, 1u64)], [pl_st(PL_IRON, 9u64)], [])
+    let hopper: Pattern = pl_pat(12u64, [pl_st(PL_IRON, 5u64)], [pl_st(PL_HOPPER, 1u64)], [])
+    let all: Vec<Pattern> = [from_ore.clone(), from_block.clone(), hopper.clone()]
+    let p: Plan = pl_plan_of(PL_HOPPER, 10u64, [pl_st(PL_ORE, 21u64), pl_st(PL_IRON_BLOCK, 4u64)], all)
+    assert p.ready()
+    // 20 ore make 30; the other 20 come from 3 blocks.
+    assert pl_runs(p, 10u64) == 10u64 && pl_runs(p, 11u64) == 3u64
+    let _: Bag = pl_carry_out(p, all, false)
+    // When even both together do not reach, the first one is what the list of missing items is for.
+    let q: Plan = pl_plan_of(PL_HOPPER, 20u64, [pl_st(PL_ORE, 2u64), pl_st(PL_IRON_BLOCK, 1u64)], all)
+    assert q.missing == [pl_st(PL_ORE, 60u64)]
+}
+
+test "priority decides which pattern comes first" {
+    let cheap: Pattern = pl_pat(13u64, [pl_st(PL_DUST, 1u64)], [pl_st(PL_IRON, 1u64)], [])
+    let dear: Pattern = pl_pat(14u64, [pl_st(PL_ORE, 1u64)], [pl_st(PL_IRON, 1u64)], [])
+    let offers: Vec<Offer> = [Offer { pattern: cheap.clone(), priority: 0i32 }, Offer { pattern: dear.clone(), priority: 5i32 }]
+    let p: Planner = Planner.new(PL_IRON, 4u64, [pl_st(PL_DUST, 9u64), pl_st(PL_ORE, 3u64)], offers)
+    assert p.run(1000u64)
+    let plan: Plan = p.plan(Map.new<u64, bool>())
+    assert pl_runs(plan, 14u64) == 3u64 && pl_runs(plan, 13u64) == 1u64
+    // The same pattern in two Providers counts once, with the better priority.
+    let twice: Vec<Offer> = [Offer { pattern: cheap.clone(), priority: 0i32 }, Offer { pattern: dear.clone(), priority: 5i32 }, Offer { pattern: cheap.clone(), priority: 9i32 }]
+    let q: Planner = Planner.new(PL_IRON, 4u64, [pl_st(PL_DUST, 9u64), pl_st(PL_ORE, 3u64)], twice)
+    assert q.run(1000u64)
+    assert pl_runs(q.plan(Map.new<u64, bool>()), 13u64) == 4u64
+}
+
+test "substitutes stand in only where the pattern allows it, and each task keeps its own" {
+    let any: Pattern = pl_pat(15u64, [pl_st(PL_PLANKS, 1u64), pl_st(PL_PLANKS, 1u64)], [pl_st(PL_STICK, 4u64)], [PL_PLANKS, PL_BIRCH])
+    let strict: Pattern = pl_pat(16u64, [pl_st(PL_STICK, 2u64), pl_st(PL_PLANKS, 5u64)], [pl_st(PL_CHEST, 1u64)], [])
+    let all: Vec<Pattern> = [any.clone(), strict.clone()]
+    let p: Plan = pl_plan_of(PL_CHEST, 1u64, [pl_st(PL_PLANKS, 5u64), pl_st(PL_BIRCH, 8u64)], all)
+    // The sticks come first and take plain planks, so the chest runs short of them.
+    assert p.missing == [pl_st(PL_PLANKS, 2u64)]
+    let q: Plan = pl_plan_of(PL_CHEST, 2u64, [pl_st(PL_PLANKS, 12u64), pl_st(PL_BIRCH, 8u64)], all)
+    assert q.ready()
+    let _: Bag = pl_carry_out(q, all, false)
+    let _: Bag = pl_carry_out(q, all, true)
+    let none: Plan = pl_plan_of(PL_STICK, 4u64, [pl_st(PL_BIRCH, 8u64)], [pl_sticks()])
+    assert none.missing == [pl_st(PL_PLANKS, 2u64)]
+    // One craft may mix them.
+    let mix: Plan = pl_plan_of(PL_STICK, 4u64, [pl_st(PL_PLANKS, 1u64), pl_st(PL_BIRCH, 1u64)], [any.clone()])
+    assert mix.ready()
+    let _: Bag = pl_carry_out(mix, [any.clone()], false)
+}
+
+test "a substitute is crafted when the item on the pattern cannot be" {
+    let any: Pattern = pl_pat(17u64, [pl_st(PL_PLANKS, 2u64)], [pl_st(PL_STICK, 4u64)], [PL_PLANKS, PL_BIRCH])
+    let birch: Pattern = pl_pat(18u64, [pl_st(PL_BIRCH_LOG, 1u64)], [pl_st(PL_BIRCH, 4u64)], [])
+    let p: Plan = pl_plan_of(PL_STICK, 16u64, [pl_st(PL_BIRCH_LOG, 9u64)], [any.clone(), birch.clone()])
+    assert p.ready()
+    assert pl_how_many(p.used, PL_BIRCH_LOG) == 2u64
+    let _: Bag = pl_carry_out(p, [any.clone(), birch.clone()], false)
+}
+
+test "bytes grow with items, crafts and ingredients" {
+    // 4 tables: 4 asked for, 16 planks, 4 logs; 8 crafts; 3 ingredients in the plan.
+    let p: Plan = pl_plan_of(PL_TABLE, 4u64, [pl_st(PL_LOG, 9u64)], [pl_planks(), pl_table()])
+    assert p.bytes == 3u64 + 8u64 + 24u64
+    let big: Plan = pl_plan_of(PL_TABLE, 4000u64, [pl_st(PL_LOG, 9000u64)], [pl_planks(), pl_table()])
+    assert big.bytes == 3000u64 + 8000u64 + 24u64
+}
+
+test "fluids weigh a thousandth of a byte for each eighth of a bucket" {
+    let mix: Pattern = pl_pat(19u64, [pl_st(PL_WATER, 1000u64), pl_st(PL_DUST, 1u64)], [pl_st(PL_SLAG, 1u64)], [])
+    let fluids: Map<u64, bool> = Map.new<u64, bool>()
+    fluids.insert(PL_WATER, true)
+    let p: Planner = Planner.new(PL_SLAG, 8u64, [pl_st(PL_WATER, 8000u64), pl_st(PL_DUST, 8u64)], [Offer { pattern: mix, priority: 0i32 }])
+    assert p.run(1000u64)
+    // One byte each for the 8 slag, the 8 dust and the 8 buckets, 8 crafts, 3 entries.
+    assert p.plan(fluids).bytes == 3u64 + 8u64 + 24u64
+}
+
+test "large amounts take no more steps than small ones" {
+    let any: Vec<Pattern> = [pl_planks(), pl_sticks(), pl_table()]
+    let offers: Vec<Offer> = Vec.new<Offer>()
+    for p in any {
+        offers.push(Offer { pattern: p.clone(), priority: 0i32 })
+    }
+    let few: Planner = Planner.new(PL_STICK, 4u64, [pl_st(PL_LOG, 1u64)], offers)
+    assert few.run(100000u64)
+    let many: Planner = Planner.new(PL_STICK, 800000000u64, [pl_st(PL_LOG, 1u64)], offers)
+    assert many.run(100000u64)
+    assert many.steps == few.steps
+    assert many.plan(Map.new<u64, bool>()).missing == [pl_st(PL_LOG, 99999999u64)]
+}
+
+/// Every item from 1 to `depth` can be made in `ways` ways, each from two of the next item.
+priv fn pl_ladder(depth: u64, ways: u64) -> Vec<Offer> {
+    let offers: Vec<Offer> = Vec.new<Offer>()
+    for d in 1u64..depth {
+        for w in 0u64..ways {
+            let id: u64 = d * 100u64 + w
+            offers.push(Offer { pattern: pl_pat(id, [pl_st(d + 1u64, 2u64), pl_st(d * 1000u64 + w, 1u64)], [pl_st(d, 1u64)], []), priority: 0i32 })
+        }
+    }
+    offers
+}
+
+test "work is spread over calls, and a hopeless tangle still gets an answer" {
+    let p: Planner = Planner.new(1u64, 64u64, [pl_st(12u64, 5u64)], pl_ladder(12u64, 3u64))
+    assert !p.run(50u64)
+    assert p.steps == 50u64
+    let calls: u64 = 1u64
+    while !p.run(2000u64) {
+        calls = calls + 1u64
+    }
+    // Comparing every pattern would never end; it falls back to the first of each.
+    assert calls <= PLAN_STEPS_MAX / 2000u64 + 1u64
+    let plan: Plan = p.plan(Map.new<u64, bool>())
+    assert !plan.gave_up && !plan.ready()
+    assert pl_how_many(plan.missing, 1000u64) == 64u64
+}
+
+test "an amount beyond all bounds is given up" {
+    let offers: Vec<Offer> = Vec.new<Offer>()
+    for d in 1u64..20u64 {
+        offers.push(Offer { pattern: pl_pat(d, [pl_st(d + 1u64, 64u64)], [pl_st(d, 1u64)], []), priority: 0i32 })
+    }
+    let p: Planner = Planner.new(1u64, REQUEST_MAX, [], offers)
+    assert p.run(100000u64)
+    let plan: Plan = p.plan(Map.new<u64, bool>())
+    assert plan.gave_up && !plan.ready()
+}
+
+test "random stocks and recipes: every plan that is ready can be carried out" {
+    let seed: u64 = 12345u64
+    let ready: u64 = 0u64
+    for round in 0u64..300u64 {
+        let patterns: Vec<Pattern> = Vec.new<Pattern>()
+        let stock: Vec<Stack> = Vec.new<Stack>()
+        for i in 1u64..9u64 {
+            seed = (seed * 6364136u64 + 1013904u64) % 2147483647u64
+            stock.push(pl_st(i, seed % 40u64))
+        }
+        for i in 0u64..10u64 {
+            seed = (seed * 6364136u64 + 1013904u64) % 2147483647u64
+            let a: u64 = seed % 8u64 + 1u64
+            let b: u64 = seed / 8u64 % 8u64 + 1u64
+            let gives: u64 = seed / 64u64 % 8u64 + 1u64
+            let swap: u64 = seed / 512u64 % 8u64 + 1u64
+            let others: Vec<u64> = if seed / 4096u64 % 2u64 == 0u64 { [swap] } else { [] }
+            patterns.push(pl_pat(i + 1u64, [pl_st(a, seed / 8192u64 % 3u64 + 1u64), pl_st(b, 1u64)], [pl_st(gives, seed / 32768u64 % 4u64 + 1u64)], others))
+        }
+        let plan: Plan = pl_plan_of(round % 8u64 + 1u64, round % 30u64 + 1u64, stock, patterns)
+        let have: Bag = Bag.of(stock)
+        for u in plan.used {
+            assert u.count <= have.count(u.item)
+        }
+        if plan.ready() {
+            ready = ready + 1u64
+            let _: Bag = pl_carry_out(plan, patterns, round % 2u64 == 0u64)
+        }
+    }
+    assert ready > 100u64
+}
+
+test "a device gets the most that can be made of what it orders" {
+    let wood: u64 = 9001u64
+    let gear: u64 = 9002u64
+    let inputs: Vec<Stack> = [Stack { item: wood, count: 3u64 }]
+    let offers: Vec<Offer> = [Offer { pattern: Pattern { id: 1u64, kind: PatternKind.Crafting, slots: inputs.clone(), swaps: false, inputs: lines_of(inputs, []), outputs: [Stack { item: gear, count: 1u64 }] }, priority: 0i32 }]
+    let none: Map<u64, bool> = Map.new<u64, bool>()
+    for amount in [1u64, 2u64, 7u64, 8u64, 96u64, 100u64] {
+        for can in [0u64, 1u64, 5u64, 7u64, 63u64, 64u64, 95u64, 96u64, 200u64] {
+            let b: Bargain = Bargain.new(Planner.new(gear, amount, [Stack { item: wood, count: can * 3u64 + 2u64 }], offers))
+            let calls: u64 = 0u64
+            let got: Option<Plan> = .None
+            while got is .None && calls < 1000u64 {
+                got = b.run(5u64, none)
+                calls = calls + 1u64
+            }
+            let .Some(plan) = got else { assert false; return }
+            // Nothing at all to be made: then it says what is missing for all of it.
+            assert plan.ready() == (can > 0u64) && plan.amount == (if can == 0u64 { amount } else { least(amount, can) })
+        }
+    }
+}
+
+test "a plan never uses up an item with data for a plain one, nor the other way round" {
+    let g: Grid = Grid.unmetered()
+    let named: u64 = learn_worn(mut g, PL_STICK, 1u8, 0u32, 0u32)
+    let ladder: Pattern = pl_pat(9u64, [pl_st(PL_STICK, 7u64)], [pl_st(PL_TABLE, 3u64)], [PL_BIRCH])
+    let p: Plan = pl_plan_of(PL_TABLE, 3u64, [pl_st(named, 64u64), pl_st(PL_STICK, 5u64)], [ladder])
+    assert pl_how_many(p.missing, PL_STICK) == 2u64 && pl_how_many(p.used, named) == 0u64
+    // What a pattern asks for by its data is taken by its data.
+    let magic: Pattern = pl_pat(10u64, [pl_st(named, 2u64)], [pl_st(PL_TABLE, 1u64)], [])
+    let q: Plan = pl_plan_of(PL_TABLE, 1u64, [pl_st(PL_STICK, 64u64), pl_st(named, 1u64)], [magic])
+    assert pl_how_many(q.missing, named) == 1u64 && pl_how_many(q.used, PL_STICK) == 0u64
+    // And one that makes an item with data does not make the plain one.
+    let paint: Pattern = pl_pat(11u64, [pl_st(PL_DUST, 1u64)], [pl_st(named, 1u64)], [])
+    assert !pl_plan_of(PL_STICK, 1u64, [pl_st(PL_DUST, 9u64)], [paint.clone()]).ready()
+    assert pl_plan_of(named, 1u64, [pl_st(PL_DUST, 9u64)], [paint.clone()]).ready()
+}
+
+test "what a Level Emitter can call for comes after stock and before any pattern" {
+    let offers: Vec<Offer> = [Offer { pattern: pl_planks(), priority: 0i32 }, Offer { pattern: pl_sticks(), priority: 0i32 }]
+    let p: Planner = Planner.new(PL_STICK, 20u64, [pl_st(PL_LOG, 9u64), pl_st(PL_PLANKS, 3u64)], offers)
+    p.on_call.insert(PL_PLANKS, true)
+    assert p.run(1000u64)
+    let plan: Plan = p.plan(Map.new<u64, bool>())
+    assert plan.ready() && pl_runs(plan, 2u64) == 5u64 && pl_runs(plan, 1u64) == 0u64
+    assert pl_how_many(plan.used, PL_PLANKS) == 3u64 && pl_how_many(plan.called, PL_PLANKS) == 7u64
+    // The item asked for can be called for too, and then there is nothing to craft.
+    let q: Planner = Planner.new(PL_LOG, 6u64, [pl_st(PL_LOG, 9u64)], [])
+    assert q.run(1000u64) && !q.plan(Map.new<u64, bool>()).ready()
+    let r: Planner = Planner.new(PL_LOG, 6u64, [pl_st(PL_LOG, 9u64)], [])
+    r.on_call.insert(PL_LOG, true)
+    assert r.run(1000u64)
+    let alone: Plan = r.plan(Map.new<u64, bool>())
+    assert alone.ready() && alone.tasks.is_empty() && pl_how_many(alone.called, PL_LOG) == 6u64
+}

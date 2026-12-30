@@ -1,0 +1,236 @@
+namespace bloodnet
+
+// Boxes of blocks: how spatial storage measures, cuts and turns a piece of the world.
+
+/// A box of blocks: its lowest corner and how many blocks it is wide (x), high (y) and deep (z).
+@derive(Copy, Eq)
+pub struct Bounds {
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub w: i32
+    pub h: i32
+    pub d: i32
+}
+
+/// A box of nothing.
+pub fn Bounds.none() -> Bounds {
+    Bounds { dim: 0i32, x: 0i32, y: 0i32, z: 0i32, w: 0i32, h: 0i32, d: 0i32 }
+}
+
+/// Blocks in the box.
+pub fn Bounds.volume(s: Bounds) -> u64 {
+    s.w.to_u64() * s.h.to_u64() * s.d.to_u64()
+}
+
+/// The longest side.
+pub fn Bounds.longest(s: Bounds) -> i32 {
+    let a: i32 = if s.w > s.h { s.w } else { s.h }
+    if a > s.d { a } else { s.d }
+}
+
+/// True when the block at `(x, y, z)` in `dim` is in the box.
+pub fn Bounds.holds(s: Bounds, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    dim == s.dim && x >= s.x && x < s.x + s.w && y >= s.y && y < s.y + s.h && z >= s.z && z < s.z + s.d
+}
+
+/// True when the block or part at `p` is in the box.
+pub fn Bounds.has(s: Bounds, p: Pos) -> bool {
+    s.holds(p.dim, p.x, p.y, p.z)
+}
+
+/// True when the two boxes share a block.
+pub fn Bounds.meets(a: Bounds, b: Bounds) -> bool {
+    a.dim == b.dim && a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h && a.z < b.z + b.d && b.z < a.z + a.d
+}
+
+/// The box `part`, given inside a box at the origin, as it lies in this one.
+pub fn Bounds.inner(s: Bounds, part: Bounds) -> Bounds {
+    Bounds { dim: s.dim, x: s.x + part.x, y: s.y + part.y, z: s.z + part.z, w: part.w, h: part.h, d: part.d }
+}
+
+/// The same size at the origin.
+pub fn Bounds.bare(s: Bounds) -> Bounds {
+    Bounds { dim: 0i32, x: 0i32, y: 0i32, z: 0i32, ..s }
+}
+
+/// Number of the block at `(x, y, z)`, counted from the lowest corner: along x first, then z,
+/// then up.
+pub fn Bounds.index(s: Bounds, x: i32, y: i32, z: i32) -> u64 {
+    (y.to_u64() * s.d.to_u64() + z.to_u64()) * s.w.to_u64() + x.to_u64()
+}
+
+/// Where the block with number `i` is, from the lowest corner.
+pub fn Bounds.spot(s: Bounds, i: u64) -> (i32, i32, i32) {
+    let w: u64 = s.w.to_u64()
+    let d: u64 = s.d.to_u64()
+    ((i % w).to_i32(), (i / (w * d)).to_i32(), ((i / w) % d).to_i32())
+}
+
+/// The size after `turn` quarter turns clockwise, seen from above.
+pub fn Bounds.turned(s: Bounds, turn: u8) -> Bounds {
+    if (turn & 1u8) == 1u8 { Bounds { w: s.d, d: s.w, ..s } } else { s }
+}
+
+/// Where `(x, z)` of a box of this size goes when it is turned `turn` quarters clockwise.
+pub fn Bounds.turn_spot(s: Bounds, turn: u8, x: i32, z: i32) -> (i32, i32) {
+    match turn & 3u8 {
+        1u8 => (s.d - 1i32 - z, x),
+        2u8 => (s.w - 1i32 - x, s.d - 1i32 - z),
+        3u8 => (z, s.w - 1i32 - x),
+        _ => (x, z),
+    }
+}
+
+/// The side that `face` looks to after `turn` quarter turns clockwise.
+pub fn turn_face(face: u8, turn: u8) -> u8 {
+    let f: u8 = face
+    for _ in 0u8..(turn & 3u8) {
+        f = match f {
+            2u8 => FACE_EAST,
+            5u8 => FACE_SOUTH,
+            3u8 => FACE_WEST,
+            4u8 => FACE_NORTH,
+            _ => f,
+        }
+    }
+    f
+}
+
+/// Most blocks that one step of a move copies, compares or clears. The game does a step this
+/// size in well under a tick.
+pub const CUT_BLOCKS: u64 = 12288u64
+priv const CUT_SIDE: i32 = 16i32
+priv const CUT_HEIGHT: i32 = 48i32
+
+/// The box in pieces small enough for one step each, given from its lowest corner. The lowest
+/// come first, so what stands on something is copied after what it stands on.
+pub fn Bounds.cuts(s: Bounds) -> Vec<Bounds> {
+    let out: Vec<Bounds> = Vec.new<Bounds>()
+    let y: i32 = 0i32
+    while y < s.h {
+        let h: i32 = if s.h - y < CUT_HEIGHT { s.h - y } else { CUT_HEIGHT }
+        let z: i32 = 0i32
+        while z < s.d {
+            let d: i32 = if s.d - z < CUT_SIDE { s.d - z } else { CUT_SIDE }
+            let x: i32 = 0i32
+            while x < s.w {
+                let w: i32 = if s.w - x < CUT_SIDE { s.w - x } else { CUT_SIDE }
+                out.push(Bounds { dim: 0i32, x, y, z, w, h, d })
+                x = x + CUT_SIDE
+            }
+            z = z + CUT_SIDE
+        }
+        y = y + CUT_HEIGHT
+    }
+    out
+}
+
+/// The box in pieces that do not reach across the edge of a chunk, given from its lowest corner,
+/// the lowest first. The game writes a chunk to disk whole, so after a stop each of these is
+/// either there or not.
+pub fn Bounds.chunk_cuts(s: Bounds) -> Vec<Bounds> {
+    let out: Vec<Bounds> = Vec.new<Bounds>()
+    let y: i32 = 0i32
+    while y < s.h {
+        let h: i32 = if s.h - y < CUT_HEIGHT { s.h - y } else { CUT_HEIGHT }
+        let z: i32 = 0i32
+        while z < s.d {
+            let to_z: i32 = (((s.z + z) >> 4i32) + 1i32) * 16i32 - s.z
+            let d: i32 = (if to_z < s.d { to_z } else { s.d }) - z
+            let x: i32 = 0i32
+            while x < s.w {
+                let to_x: i32 = (((s.x + x) >> 4i32) + 1i32) * 16i32 - s.x
+                let w: i32 = (if to_x < s.w { to_x } else { s.w }) - x
+                out.push(Bounds { dim: 0i32, x, y, z, w, h, d })
+                x = x + w
+            }
+            z = z + d
+        }
+        y = y + h
+    }
+    out
+}
+
+/// The box in two halves across its longest side.
+pub fn Bounds.halves(s: Bounds) -> (Bounds, Bounds) {
+    if s.h >= s.w && s.h >= s.d {
+        let n: i32 = s.h / 2i32
+        (Bounds { h: n, ..s }, Bounds { y: s.y + n, h: s.h - n, ..s })
+    } else if s.w >= s.d {
+        let n: i32 = s.w / 2i32
+        (Bounds { w: n, ..s }, Bounds { x: s.x + n, w: s.w - n, ..s })
+    } else {
+        let n: i32 = s.d / 2i32
+        (Bounds { d: n, ..s }, Bounds { z: s.z + n, d: s.d - n, ..s })
+    }
+}
+
+/// The states of a box of blocks, in the order of `Bounds.index`, as runs of the same state.
+pub struct Runs {
+    pub states: Vec<u32>
+    pub counts: Vec<u32>
+}
+
+/// No blocks.
+pub fn Runs.new() -> Runs {
+    Runs { states: Vec.new<u32>(), counts: Vec.new<u32>() }
+}
+
+/// Adds the next block.
+pub fn Runs.push(mut r: Runs, state: u32) {
+    let n: u64 = r.states.len()
+    if n > 0u64 && r.states[n - 1u64] == state {
+        r.counts[n - 1u64] = r.counts[n - 1u64] + 1u32
+    } else {
+        r.states.push(state)
+        r.counts.push(1u32)
+    }
+}
+
+/// Every block in turn.
+pub fn Runs.unpack(r: Runs) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    for i in 0u64..r.states.len() {
+        for _ in 0u32..r.counts[i] {
+            out.push(r.states[i])
+        }
+    }
+    out
+}
+
+/// Something about a box of blocks that keeps it from being moved whole.
+@derive(Copy)
+pub struct Snag {
+    /// Its place from the lowest corner.
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub state: u32
+}
+
+/// Why the blocks in `cells` cannot be moved, if they cannot.
+pub enum Unfit {
+    /// This kind of block is never moved.
+    Never { at: Snag },
+    /// A door, bed or the like is half in the box and half out of it.
+    Halved { at: Snag },
+}
+
+/// Looks for a reason why the block with this state, `(x, y, z)` from the lowest corner of a box
+/// of this size, cannot be moved. `ours` says that a block of a mod is one of bloodnet's.
+pub fn Bounds.unfit(s: Bounds, atlas: Atlas, state: u32, x: i32, y: i32, z: i32, ours: bool) -> Option<Unfit> {
+    let at: Snag = Snag { x, y, z, state }
+    if state >= GAME_STATES {
+        return if ours { .None } else { .Some(Unfit.Never { at }) }
+    }
+    if atlas.bulk(state) == Bulk.Refused {
+        return .Some(Unfit.Never { at })
+    }
+    let side: u8 = atlas.partner(state)
+    if side != SIDE_WHOLE && !s.bare().has(Pos.at(0i32, x, y, z).step(side)) {
+        return .Some(Unfit.Halved { at })
+    }
+    .None
+}

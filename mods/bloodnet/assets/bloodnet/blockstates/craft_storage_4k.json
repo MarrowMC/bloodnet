@@ -1,0 +1,2612 @@
+{
+  "multipart": [
+    {
+      "when": {
+        "active": "true",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/craft_storage_4k_on_face"
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/craft_storage_4k_on_face",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/craft_storage_4k_on_face",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/craft_storage_4k_on_face",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/craft_storage_4k_on_face",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/craft_storage_4k_on_face",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "north": "false",
+        "east": "false",
+        "west": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_alone"
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "north": "false",
+        "west": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_l"
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "north": "false",
+        "east": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_r"
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "west": "true",
+        "north": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lr"
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "up": "true",
+        "north": "false",
+        "east": "false",
+        "west": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_t"
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "up": "true",
+        "north": "false",
+        "west": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lt"
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "up": "true",
+        "north": "false",
+        "east": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_rt"
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "west": "true",
+        "up": "true",
+        "north": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lrt"
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "down": "true",
+        "north": "false",
+        "east": "false",
+        "west": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_b"
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "down": "true",
+        "north": "false",
+        "west": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lb"
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "down": "true",
+        "north": "false",
+        "east": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_rb"
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "west": "true",
+        "down": "true",
+        "north": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lrb"
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "up": "true",
+        "down": "true",
+        "north": "false",
+        "east": "false",
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_tb"
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "up": "true",
+        "down": "true",
+        "north": "false",
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_ltb"
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "up": "true",
+        "down": "true",
+        "north": "false",
+        "east": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_rtb"
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "false",
+        "south": "false",
+        "north": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_alone",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "south": "true",
+        "east": "false",
+        "north": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_l",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "north": "true",
+        "east": "false",
+        "south": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_r",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "south": "true",
+        "north": "true",
+        "east": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lr",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "up": "true",
+        "east": "false",
+        "south": "false",
+        "north": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_t",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "south": "true",
+        "up": "true",
+        "east": "false",
+        "north": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lt",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "north": "true",
+        "up": "true",
+        "east": "false",
+        "south": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_rt",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "south": "true",
+        "north": "true",
+        "up": "true",
+        "east": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lrt",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "down": "true",
+        "east": "false",
+        "south": "false",
+        "north": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_b",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "south": "true",
+        "down": "true",
+        "east": "false",
+        "north": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lb",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "north": "true",
+        "down": "true",
+        "east": "false",
+        "south": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_rb",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "south": "true",
+        "north": "true",
+        "down": "true",
+        "east": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lrb",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "up": "true",
+        "down": "true",
+        "east": "false",
+        "south": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_tb",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "south": "true",
+        "up": "true",
+        "down": "true",
+        "east": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_ltb",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "north": "true",
+        "up": "true",
+        "down": "true",
+        "east": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_rtb",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "south": "false",
+        "west": "false",
+        "east": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_alone",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "south": "false",
+        "east": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_l",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "south": "false",
+        "west": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_r",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "east": "true",
+        "south": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lr",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "up": "true",
+        "south": "false",
+        "west": "false",
+        "east": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_t",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "up": "true",
+        "south": "false",
+        "east": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lt",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "up": "true",
+        "south": "false",
+        "west": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_rt",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "east": "true",
+        "up": "true",
+        "south": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lrt",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "down": "true",
+        "south": "false",
+        "west": "false",
+        "east": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_b",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "down": "true",
+        "south": "false",
+        "east": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lb",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "down": "true",
+        "south": "false",
+        "west": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_rb",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "east": "true",
+        "down": "true",
+        "south": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lrb",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "up": "true",
+        "down": "true",
+        "south": "false",
+        "west": "false",
+        "east": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_tb",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "up": "true",
+        "down": "true",
+        "south": "false",
+        "east": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_ltb",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "up": "true",
+        "down": "true",
+        "south": "false",
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_rtb",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "false",
+        "north": "false",
+        "south": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_alone",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "north": "true",
+        "west": "false",
+        "south": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_l",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "south": "true",
+        "west": "false",
+        "north": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_r",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "north": "true",
+        "south": "true",
+        "west": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lr",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "up": "true",
+        "west": "false",
+        "north": "false",
+        "south": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_t",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "north": "true",
+        "up": "true",
+        "west": "false",
+        "south": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lt",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "south": "true",
+        "up": "true",
+        "west": "false",
+        "north": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_rt",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "north": "true",
+        "south": "true",
+        "up": "true",
+        "west": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lrt",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "down": "true",
+        "west": "false",
+        "north": "false",
+        "south": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_b",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "north": "true",
+        "down": "true",
+        "west": "false",
+        "south": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lb",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "south": "true",
+        "down": "true",
+        "west": "false",
+        "north": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_rb",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "north": "true",
+        "south": "true",
+        "down": "true",
+        "west": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lrb",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "up": "true",
+        "down": "true",
+        "west": "false",
+        "north": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_tb",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "north": "true",
+        "up": "true",
+        "down": "true",
+        "west": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_ltb",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "south": "true",
+        "up": "true",
+        "down": "true",
+        "west": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_rtb",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "down": "false",
+        "east": "false",
+        "west": "false",
+        "north": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_alone",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "down": "false",
+        "west": "false",
+        "north": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_l",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "down": "false",
+        "east": "false",
+        "north": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_r",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "west": "true",
+        "down": "false",
+        "north": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lr",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "north": "true",
+        "down": "false",
+        "east": "false",
+        "west": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_t",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "north": "true",
+        "down": "false",
+        "west": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lt",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "north": "true",
+        "down": "false",
+        "east": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_rt",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "west": "true",
+        "north": "true",
+        "down": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lrt",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "south": "true",
+        "down": "false",
+        "east": "false",
+        "west": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_b",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "south": "true",
+        "down": "false",
+        "west": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lb",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "south": "true",
+        "down": "false",
+        "east": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_rb",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "west": "true",
+        "south": "true",
+        "down": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lrb",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "north": "true",
+        "south": "true",
+        "down": "false",
+        "east": "false",
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_tb",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "north": "true",
+        "south": "true",
+        "down": "false",
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_ltb",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "north": "true",
+        "south": "true",
+        "down": "false",
+        "east": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_rtb",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "up": "false",
+        "east": "false",
+        "west": "false",
+        "south": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_alone",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "up": "false",
+        "west": "false",
+        "south": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_l",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "up": "false",
+        "east": "false",
+        "south": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_r",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "west": "true",
+        "up": "false",
+        "south": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lr",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "south": "true",
+        "up": "false",
+        "east": "false",
+        "west": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_t",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "south": "true",
+        "up": "false",
+        "west": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lt",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "south": "true",
+        "up": "false",
+        "east": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_rt",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "west": "true",
+        "south": "true",
+        "up": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lrt",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "north": "true",
+        "up": "false",
+        "east": "false",
+        "west": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_b",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "north": "true",
+        "up": "false",
+        "west": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lb",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "north": "true",
+        "up": "false",
+        "east": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_rb",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "west": "true",
+        "north": "true",
+        "up": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_lrb",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "south": "true",
+        "north": "true",
+        "up": "false",
+        "east": "false",
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_tb",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "east": "true",
+        "south": "true",
+        "north": "true",
+        "up": "false",
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_ltb",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "true",
+        "west": "true",
+        "south": "true",
+        "north": "true",
+        "up": "false",
+        "east": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_on_rtb",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/craft_storage_4k_off_face"
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/craft_storage_4k_off_face",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/craft_storage_4k_off_face",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/craft_storage_4k_off_face",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/craft_storage_4k_off_face",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/craft_storage_4k_off_face",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "north": "false",
+        "east": "false",
+        "west": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_alone"
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "north": "false",
+        "west": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_l"
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "north": "false",
+        "east": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_r"
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "west": "true",
+        "north": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lr"
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "up": "true",
+        "north": "false",
+        "east": "false",
+        "west": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_t"
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "up": "true",
+        "north": "false",
+        "west": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lt"
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "up": "true",
+        "north": "false",
+        "east": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_rt"
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "west": "true",
+        "up": "true",
+        "north": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lrt"
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "down": "true",
+        "north": "false",
+        "east": "false",
+        "west": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_b"
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "down": "true",
+        "north": "false",
+        "west": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lb"
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "down": "true",
+        "north": "false",
+        "east": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_rb"
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "west": "true",
+        "down": "true",
+        "north": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lrb"
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "up": "true",
+        "down": "true",
+        "north": "false",
+        "east": "false",
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_tb"
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "up": "true",
+        "down": "true",
+        "north": "false",
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_ltb"
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "up": "true",
+        "down": "true",
+        "north": "false",
+        "east": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_rtb"
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "false",
+        "south": "false",
+        "north": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_alone",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "south": "true",
+        "east": "false",
+        "north": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_l",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "north": "true",
+        "east": "false",
+        "south": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_r",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "south": "true",
+        "north": "true",
+        "east": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lr",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "up": "true",
+        "east": "false",
+        "south": "false",
+        "north": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_t",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "south": "true",
+        "up": "true",
+        "east": "false",
+        "north": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lt",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "north": "true",
+        "up": "true",
+        "east": "false",
+        "south": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_rt",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "south": "true",
+        "north": "true",
+        "up": "true",
+        "east": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lrt",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "down": "true",
+        "east": "false",
+        "south": "false",
+        "north": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_b",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "south": "true",
+        "down": "true",
+        "east": "false",
+        "north": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lb",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "north": "true",
+        "down": "true",
+        "east": "false",
+        "south": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_rb",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "south": "true",
+        "north": "true",
+        "down": "true",
+        "east": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lrb",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "up": "true",
+        "down": "true",
+        "east": "false",
+        "south": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_tb",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "south": "true",
+        "up": "true",
+        "down": "true",
+        "east": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_ltb",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "north": "true",
+        "up": "true",
+        "down": "true",
+        "east": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_rtb",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "south": "false",
+        "west": "false",
+        "east": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_alone",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "south": "false",
+        "east": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_l",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "south": "false",
+        "west": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_r",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "east": "true",
+        "south": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lr",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "up": "true",
+        "south": "false",
+        "west": "false",
+        "east": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_t",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "up": "true",
+        "south": "false",
+        "east": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lt",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "up": "true",
+        "south": "false",
+        "west": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_rt",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "east": "true",
+        "up": "true",
+        "south": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lrt",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "down": "true",
+        "south": "false",
+        "west": "false",
+        "east": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_b",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "down": "true",
+        "south": "false",
+        "east": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lb",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "down": "true",
+        "south": "false",
+        "west": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_rb",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "east": "true",
+        "down": "true",
+        "south": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lrb",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "up": "true",
+        "down": "true",
+        "south": "false",
+        "west": "false",
+        "east": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_tb",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "up": "true",
+        "down": "true",
+        "south": "false",
+        "east": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_ltb",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "up": "true",
+        "down": "true",
+        "south": "false",
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_rtb",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "false",
+        "north": "false",
+        "south": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_alone",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "north": "true",
+        "west": "false",
+        "south": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_l",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "south": "true",
+        "west": "false",
+        "north": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_r",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "north": "true",
+        "south": "true",
+        "west": "false",
+        "up": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lr",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "up": "true",
+        "west": "false",
+        "north": "false",
+        "south": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_t",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "north": "true",
+        "up": "true",
+        "west": "false",
+        "south": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lt",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "south": "true",
+        "up": "true",
+        "west": "false",
+        "north": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_rt",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "north": "true",
+        "south": "true",
+        "up": "true",
+        "west": "false",
+        "down": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lrt",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "down": "true",
+        "west": "false",
+        "north": "false",
+        "south": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_b",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "north": "true",
+        "down": "true",
+        "west": "false",
+        "south": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lb",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "south": "true",
+        "down": "true",
+        "west": "false",
+        "north": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_rb",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "north": "true",
+        "south": "true",
+        "down": "true",
+        "west": "false",
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lrb",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "up": "true",
+        "down": "true",
+        "west": "false",
+        "north": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_tb",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "north": "true",
+        "up": "true",
+        "down": "true",
+        "west": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_ltb",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "south": "true",
+        "up": "true",
+        "down": "true",
+        "west": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_rtb",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "down": "false",
+        "east": "false",
+        "west": "false",
+        "north": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_alone",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "down": "false",
+        "west": "false",
+        "north": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_l",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "down": "false",
+        "east": "false",
+        "north": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_r",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "west": "true",
+        "down": "false",
+        "north": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lr",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "north": "true",
+        "down": "false",
+        "east": "false",
+        "west": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_t",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "north": "true",
+        "down": "false",
+        "west": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lt",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "north": "true",
+        "down": "false",
+        "east": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_rt",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "west": "true",
+        "north": "true",
+        "down": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lrt",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "south": "true",
+        "down": "false",
+        "east": "false",
+        "west": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_b",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "south": "true",
+        "down": "false",
+        "west": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lb",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "south": "true",
+        "down": "false",
+        "east": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_rb",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "west": "true",
+        "south": "true",
+        "down": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lrb",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "north": "true",
+        "south": "true",
+        "down": "false",
+        "east": "false",
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_tb",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "north": "true",
+        "south": "true",
+        "down": "false",
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_ltb",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "north": "true",
+        "south": "true",
+        "down": "false",
+        "east": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_rtb",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "up": "false",
+        "east": "false",
+        "west": "false",
+        "south": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_alone",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "up": "false",
+        "west": "false",
+        "south": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_l",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "up": "false",
+        "east": "false",
+        "south": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_r",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "west": "true",
+        "up": "false",
+        "south": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lr",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "south": "true",
+        "up": "false",
+        "east": "false",
+        "west": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_t",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "south": "true",
+        "up": "false",
+        "west": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lt",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "south": "true",
+        "up": "false",
+        "east": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_rt",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "west": "true",
+        "south": "true",
+        "up": "false",
+        "north": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lrt",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "north": "true",
+        "up": "false",
+        "east": "false",
+        "west": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_b",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "north": "true",
+        "up": "false",
+        "west": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lb",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "north": "true",
+        "up": "false",
+        "east": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_rb",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "west": "true",
+        "north": "true",
+        "up": "false",
+        "south": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_lrb",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "south": "true",
+        "north": "true",
+        "up": "false",
+        "east": "false",
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_tb",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "east": "true",
+        "south": "true",
+        "north": "true",
+        "up": "false",
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_ltb",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "active": "false",
+        "west": "true",
+        "south": "true",
+        "north": "true",
+        "up": "false",
+        "east": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/cpu_frame_off_rtb",
+        "x": 270
+      }
+    }
+  ]
+}

@@ -1,0 +1,271 @@
+namespace bloodnet
+
+// What a player puts into lines and Mask Writers and takes out: nothing doubles and nothing is lost.
+
+/// A line with the mask for logic dies in it and a Mask Writer, both open to the player of `t_world`, who has
+/// nothing.
+priv fn fu_live(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Live {
+    let live: Live = live_fresh()
+    live.shapes = Shapes.new()
+    live.grid = Grid.unmetered()
+    live.grid.fabs.book = FabBook.sample()
+    fw_row(mut live.grid, fw_line(), FACE_NORTH)
+    assert live.grid.place(fu_desk(), Kind.MaskWriter)
+    assert live.grid.line_mask(0u64, 0u64, id_of("mask_logic")) is .Some(_)
+    for item in [fw_mc("redstone"), id_of("die_logic"), id_of("blank_mask")] {
+        live.grid.crafts.sizes.insert(item, 64u64)
+    }
+    live.screen_player = T_PLAYER
+    live.want_player = T_PLAYER
+    live.grid.begin_tick()
+    live
+}
+
+priv fn fu_desk() -> Pos {
+    cw(9i32, 0i32, 9i32)
+}
+
+/// The Etcher of the line: every machine of it does the same.
+priv fn fu_node(live: Live) -> u64 {
+    live.grid.graph.find(fw_line().step(FACE_EAST)) ?? NONE
+}
+
+priv fn fu_writer(live: Live) -> u64 {
+    live.grid.graph.find(fu_desk()) ?? NONE
+}
+
+priv fn fu_do(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut live: Live, node: u64, kind: u8, slot: u64, item: u64, one: bool, left: u64) {
+    let _: bool = provide { marrow.SimHost(s) } { live.fab_action(node, UiAction { kind, slot, item, one, left, age: 0u64 }); true }
+}
+
+priv fn fu_click(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut live: Live, node: u64, item: u64) -> bool {
+    live.want_item = item
+    provide { marrow.SimHost(s) } { live.fab_from_hand(node) }
+}
+
+/// Fills the whole inventory with dirt.
+priv fn fu_fill(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    for i in 0u64..INV_SLOTS {
+        t_give(s, i, fw_mc("dirt"), 64u64, 0u64)
+    }
+}
+
+test "a mask in hand goes into the line that is clicked, once for each design" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = t_world(0u8, Stuff.Items, 1u64)
+    defer marrow.sim_close(move s)
+    let live: Live = fu_live(s)
+    let node: u64 = fu_node(live)
+    let (power, logic): (u64, u64) = (id_of("mask_power"), id_of("mask_logic"))
+    t_give(s, INV_MAIN, power, 2u64, 0u64)
+    assert fu_click(s, mut live, node, power) && t_have(s, mut live, power) == 1u64 && live.grid.fabs.lines[0u64].masks[1u64] == power
+    // The second one stays in the hand, and the player hears why.
+    live.toast = ""
+    assert fu_click(s, mut live, node, power) && t_have(s, mut live, power) == 1u64 && live.toast != ""
+    assert live.grid.fabs.lines[0u64].masks[2u64] == 0u64
+    // With anything else, and with nothing, the screen opens.
+    t_give(s, INV_MAIN, fw_mc("redstone"), 9u64, 0u64)
+    assert !fu_click(s, mut live, node, fw_mc("redstone")) && !fu_click(s, mut live, node, 0u64)
+    assert t_have(s, mut live, fw_mc("redstone")) == 9u64 && live.grid.fabs.lines[0u64].stock.is_empty()
+    // The hand holds something else by the time the click is worked on.
+    assert !fu_click(s, mut live, node, id_of("mask_sensor")) && !live.grid.fabs.lines[0u64].masks.contains(id_of("mask_sensor"))
+    // A machine that is in no line takes no mask.
+    let lone: Pos = cw(20i32, 0i32, 0i32)
+    assert live.grid.place(lone, Kind.Etcher)
+    t_give(s, INV_MAIN, logic, 1u64, 0u64)
+    assert !fu_click(s, mut live, live.grid.graph.find(lone) ?? NONE, logic) && t_have(s, mut live, logic) == 1u64
+}
+
+test "nine masks fill a line, and the tenth stays with the player" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = t_world(0u8, Stuff.Items, 1u64)
+    defer marrow.sim_close(move s)
+    let live: Live = fu_live(s)
+    for i in 1u64..FAB_MASKS + 1u64 {
+        live.grid.fabs.book.masks.push(FabMask { design: 900u64 + i, mask: 1900u64 + i, blank: id_of("blank_mask"), lays: 1u64, costs: no_costs(), fits: 0u8 })
+        t_give(s, INV_MAIN, 1900u64 + i, 1u64, 0u64)
+        assert fu_click(s, mut live, fu_node(live), 1900u64 + i)
+        assert t_have(s, mut live, 1900u64 + i) == (if i == FAB_MASKS { 1u64 } else { 0u64 })
+    }
+    assert live.toast != "" && !live.grid.fabs.lines[0u64].masks.contains(0u64)
+}
+
+test "blanks in hand fill the Mask Writer that is clicked" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = t_world(0u8, Stuff.Items, 1u64)
+    defer marrow.sim_close(move s)
+    let live: Live = fu_live(s)
+    let blank: u64 = id_of("blank_mask")
+    t_give(s, INV_MAIN, blank, 20u64, 0u64)
+    assert fu_click(s, mut live, fu_writer(live), blank) && t_have(s, mut live, blank) == 20u64 - DESK_BLANKS && live.grid.fabs.desks[0u64].blank.count == DESK_BLANKS
+    live.toast = ""
+    assert fu_click(s, mut live, fu_writer(live), blank) && t_have(s, mut live, blank) == 20u64 - DESK_BLANKS && live.toast != ""
+    assert !fu_click(s, mut live, fu_writer(live), id_of("mask_logic"))
+    // They come back out, and a design is chosen.
+    fu_do(s, mut live, fu_writer(live), ACT_FAB_OUT, 0u64, blank, true, FAB_STOCK)
+    assert t_have(s, mut live, blank) == 21u64 - DESK_BLANKS && live.grid.fabs.desks[0u64].blank.count == DESK_BLANKS - 1u64
+    fu_do(s, mut live, fu_writer(live), ACT_FAB_ONLY, 0u64, id_of("mask_power"), false, 0u64)
+    assert live.grid.fabs.desks[0u64].want == id_of("mask_power")
+    fu_do(s, mut live, fu_writer(live), ACT_FAB_ONLY, 0u64, fw_mc("dirt"), false, 0u64)
+    assert live.grid.fabs.desks[0u64].want == id_of("mask_power")
+    fu_do(s, mut live, fu_writer(live), ACT_FAB_ONLY, 0u64, 0u64, false, 0u64)
+    assert live.grid.fabs.desks[0u64].want == 0u64
+}
+
+test "the screen of a line moves ingredients in and out, by the stack or one at a time" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = t_world(0u8, Stuff.Items, 1u64)
+    defer marrow.sim_close(move s)
+    let live: Live = fu_live(s)
+    let (node, red): (u64, u64) = (fu_node(live), fw_mc("redstone"))
+    t_give(s, 3u64, red, 40u64, 0u64)
+    t_give(s, 4u64, red, 40u64, 0u64)
+    fu_do(s, mut live, node, ACT_FAB_IN, 3u64, red, true, 0u64)
+    assert t_have(s, mut live, red) == 79u64 && count_in(live.grid.fabs.lines[0u64].stock, red) == 1u64
+    fu_do(s, mut live, node, ACT_FAB_IN, 3u64, red, false, 0u64)
+    fu_do(s, mut live, node, ACT_FAB_IN, 4u64, red, false, 0u64)
+    assert t_have(s, mut live, red) == 16u64 && count_in(live.grid.fabs.lines[0u64].stock, red) == LINE_STOCK
+    // Full, something else in the slot, an empty slot, and a slot there is not.
+    fu_do(s, mut live, node, ACT_FAB_IN, 4u64, red, false, 0u64)
+    fu_do(s, mut live, node, ACT_FAB_IN, 4u64, fw_mc("quartz"), false, 0u64)
+    fu_do(s, mut live, node, ACT_FAB_IN, 3u64, red, false, 0u64)
+    fu_do(s, mut live, node, ACT_FAB_IN, 999u64, red, false, 0u64)
+    assert t_have(s, mut live, red) == 16u64 && count_in(live.grid.fabs.lines[0u64].stock, red) == LINE_STOCK
+    fu_do(s, mut live, node, ACT_FAB_OUT, 0u64, red, true, FAB_STOCK)
+    assert t_have(s, mut live, red) == 17u64
+    // Two players take the rest in the same tick: the second one finds nothing.
+    fu_do(s, mut live, node, ACT_FAB_OUT, 0u64, red, false, FAB_STOCK)
+    fu_do(s, mut live, node, ACT_FAB_OUT, 0u64, red, false, FAB_STOCK)
+    assert t_have(s, mut live, red) == 80u64 && live.grid.fabs.lines[0u64].stock.is_empty()
+}
+
+test "with a full inventory everything stays in the line" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = t_world(0u8, Stuff.Items, 1u64)
+    defer marrow.sim_close(move s)
+    let live: Live = fu_live(s)
+    let (node, die, logic): (u64, u64, u64) = (fu_node(live), id_of("die_logic"), id_of("mask_logic"))
+    add_to(mut live.grid.fabs.lines[0u64].out, die, 30u64)
+    fu_fill(s)
+    fu_do(s, mut live, node, ACT_FAB_OUT, 0u64, die, false, FAB_DONE)
+    fu_do(s, mut live, node, ACT_FAB_OUT, 0u64, logic, false, FAB_MASK)
+    assert count_in(live.grid.fabs.lines[0u64].out, die) == 30u64 && live.grid.fabs.lines[0u64].masks[0u64] == logic && t_dropped(s) == 0u64
+    // Room for five on a stack that is there.
+    t_give(s, 7u64, die, 59u64, 0u64)
+    fu_do(s, mut live, node, ACT_FAB_OUT, 0u64, die, false, FAB_DONE)
+    assert t_have(s, mut live, die) == 64u64 && count_in(live.grid.fabs.lines[0u64].out, die) == 25u64
+    // A mask comes out of its own slot only, and once.
+    t_give(s, 8u64, 0u64, 0u64, 0u64)
+    fu_do(s, mut live, node, ACT_FAB_OUT, 1u64, logic, false, FAB_MASK)
+    fu_do(s, mut live, node, ACT_FAB_OUT, 99u64, logic, false, FAB_MASK)
+    assert t_have(s, mut live, logic) == 0u64
+    fu_do(s, mut live, node, ACT_FAB_OUT, 0u64, logic, false, FAB_MASK)
+    fu_do(s, mut live, node, ACT_FAB_OUT, 0u64, logic, false, FAB_MASK)
+    assert t_have(s, mut live, logic) == 1u64 && live.grid.fabs.lines[0u64].masks[0u64] == 0u64
+}
+
+test "a mask that a wafer still needs stays in the line" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = t_world(0u8, Stuff.Items, 1u64)
+    defer marrow.sim_close(move s)
+    let live: Live = fu_live(s)
+    let (node, logic): (u64, u64) = (fu_node(live), id_of("mask_logic"))
+    for st in live.grid.fabs.book.takes(0u64) {
+        assert live.grid.line_put(0u64, st.item, 1u64, false) == 1u64
+    }
+    fw_run(s, mut live.grid, 3u64)
+    live.toast = ""
+    fu_do(s, mut live, node, ACT_FAB_OUT, 0u64, logic, false, FAB_MASK)
+    assert t_have(s, mut live, logic) == 0u64 && live.grid.fabs.lines[0u64].masks[0u64] == logic && live.toast != ""
+    // What it is to make is a die there is a recipe for.
+    fu_do(s, mut live, node, ACT_FAB_ONLY, 0u64, id_of("die_logic"), false, 0u64)
+    fu_do(s, mut live, node, ACT_FAB_ONLY, 0u64, fw_mc("dirt"), false, 0u64)
+    assert live.grid.fabs.lines[0u64].only == id_of("die_logic")
+}
+
+test "optics in hand go into the line that is clicked, and its screen gives them back" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = t_world(0u8, Stuff.Items, 1u64)
+    defer marrow.sim_close(move s)
+    let live: Live = fu_live(s)
+    live.grid.fabs.book = FabBook.sample_tiers()
+    let (node, set): (u64, u64) = (fu_node(live), optics_item(1u8))
+    t_give(s, INV_MAIN, set, 2u64, 0u64)
+    assert fu_click(s, mut live, node, set) && t_have(s, mut live, set) == 1u64 && live.grid.fabs.lines[0u64].optics == 1u8
+    // The same ones again: nothing moves, and the player hears why.
+    live.toast = ""
+    assert fu_click(s, mut live, node, set) && t_have(s, mut live, set) == 1u64 && live.toast != ""
+    // Only what is really in it comes out.
+    fu_do(s, mut live, node, ACT_FAB_OUT, 0u64, id_of("mask_logic"), true, FAB_OPTICS)
+    assert live.grid.fabs.lines[0u64].optics == 1u8
+    fu_do(s, mut live, node, ACT_FAB_OUT, 0u64, set, true, FAB_OPTICS)
+    assert t_have(s, mut live, set) == 2u64 && live.grid.fabs.lines[0u64].optics == 0u8
+    fu_do(s, mut live, node, ACT_FAB_OUT, 0u64, set, true, FAB_OPTICS)
+    assert t_have(s, mut live, set) == 2u64
+    // With no room they stay in the line.
+    assert live.grid.line_optics(0u64, set) == .Some(0u64)
+    fu_fill(s)
+    fu_do(s, mut live, node, ACT_FAB_OUT, 0u64, set, true, FAB_OPTICS)
+    assert live.grid.fabs.lines[0u64].optics == 1u8 && t_have(s, mut live, set) == 0u64
+}
+
+test "a Mask Writer takes circuits for the chosen design, and gives them back when another is chosen" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = t_world(0u8, Stuff.Items, 1u64)
+    defer marrow.sim_close(move s)
+    let live: Live = fu_live(s)
+    live.grid.fabs.book = FabBook.sample_tiers()
+    let (node, memory): (u64, u64) = (fu_writer(live), id_of("circuit_memory"))
+    live.grid.crafts.sizes.insert(memory, 64u64)
+    t_give(s, INV_MAIN, memory, 20u64, 0u64)
+    // Without a design it only says that one has to be chosen.
+    live.toast = ""
+    assert fu_click(s, mut live, node, memory) && t_have(s, mut live, memory) == 20u64 && live.toast != ""
+    fu_do(s, mut live, node, ACT_FAB_ONLY, 0u64, id_of("mask_routing"), false, 0u64)
+    assert fu_click(s, mut live, node, memory) && t_have(s, mut live, memory) == 0u64
+    assert count_in(live.grid.fabs.desks[0u64].parts, memory) == 20u64
+    fu_do(s, mut live, node, ACT_FAB_OUT, 0u64, memory, true, FAB_STOCK)
+    assert t_have(s, mut live, memory) == 1u64 && count_in(live.grid.fabs.desks[0u64].parts, memory) == 19u64
+    // The Logic Mask costs none of them.
+    fu_do(s, mut live, node, ACT_FAB_ONLY, 0u64, id_of("mask_logic"), false, 0u64)
+    assert t_have(s, mut live, memory) == 20u64 && live.grid.fabs.desks[0u64].parts.is_empty()
+    // With a full inventory they stay in the machine, and none is lost.
+    fu_do(s, mut live, node, ACT_FAB_ONLY, 0u64, id_of("mask_routing"), false, 0u64)
+    assert fu_click(s, mut live, node, memory)
+    fu_fill(s)
+    fu_do(s, mut live, node, ACT_FAB_ONLY, 0u64, id_of("mask_logic"), false, 0u64)
+    assert count_in(live.grid.fabs.desks[0u64].parts, memory) == 20u64 && live.grid.desk_spare(0u64).len() == 1u64
+}
+
+test "Power Circuits in hand go into a line that lacks some, no more than it needs, and its screen gives them back" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = t_world(0u8, Stuff.Items, 1u64)
+    defer marrow.sim_close(move s)
+    let live: Live = fu_live(s)
+    let (node, part): (u64, u64) = (fu_node(live), machine_part())
+    live.grid.crafts.sizes.insert(part, 64u64)
+    // One of each kind takes none: the click opens the screen, and there the player hears why.
+    t_give(s, INV_MAIN, part, 20u64, 0u64)
+    assert !fu_click(s, mut live, node, part) && t_have(s, mut live, part) == 20u64
+    live.toast = ""
+    fu_do(s, mut live, node, ACT_FAB_IN, INV_MAIN, part, false, 0u64)
+    assert t_have(s, mut live, part) == 20u64 && live.toast != ""
+    // Two more Etchers.
+    let row: Vec<Pos> = live.grid.fabs.lines[0u64].blocks.clone()
+    let front: u8 = live.grid.fabs.lines[0u64].front
+    let step: u8 = face_opposite(left_of(front))
+    let pos: Pos = row[row.len() - 1u64]
+    for _ in 0u64..2u64 {
+        pos = pos.step(step)
+        assert live.grid.place(pos, Kind.Etcher) && live.grid.set_front(live.grid.graph.find(pos) ?? NONE, front)
+    }
+    assert live.grid.fabs.lines[0u64].wants_parts() == 16u64 && !live.grid.fabs.lines[0u64].runs(4u64)
+    assert fu_click(s, mut live, node, part) && t_have(s, mut live, part) == 4u64 && live.grid.fabs.lines[0u64].parts == 16u64 && live.grid.fabs.lines[0u64].runs(4u64)
+    // All have theirs now.
+    assert !fu_click(s, mut live, node, part) && t_have(s, mut live, part) == 4u64
+    fu_do(s, mut live, node, ACT_FAB_OUT, 0u64, part, true, FAB_PARTS)
+    assert t_have(s, mut live, part) == 5u64 && live.grid.fabs.lines[0u64].parts == 15u64
+    fu_do(s, mut live, node, ACT_FAB_IN, INV_MAIN, part, true, 0u64)
+    assert live.grid.fabs.lines[0u64].parts == 16u64 && t_have(s, mut live, part) == 4u64
+    // Another item is not taken for them, and all come out at once.
+    fu_do(s, mut live, node, ACT_FAB_OUT, 0u64, part, false, FAB_PARTS)
+    assert live.grid.fabs.lines[0u64].parts == 0u64 && t_have(s, mut live, part) == 20u64
+    fu_do(s, mut live, node, ACT_FAB_OUT, 0u64, part, false, FAB_PARTS)
+    assert t_have(s, mut live, part) == 20u64
+    // With no room they stay.
+    assert live.grid.line_fit(0u64, 16u64, false) == 16u64
+    fu_fill(s)
+    fu_do(s, mut live, node, ACT_FAB_OUT, 0u64, part, false, FAB_PARTS)
+    assert live.grid.fabs.lines[0u64].parts == 16u64 && t_have(s, mut live, part) == 0u64
+}

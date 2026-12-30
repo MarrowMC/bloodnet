@@ -1,0 +1,119 @@
+namespace bloodnet
+
+priv fn n_pos(x: i32) -> Pos {
+    Pos.at(0i32, x, 64i32, 0i32)
+}
+
+/// What the owner of the port answers to a move of `amount` of `item` at side `face` of `pos`.
+priv fn n_move(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid, op: u8, pos: Pos, face: u8, item: u64, meta: u32, amount: i64, simulate: bool) -> i64 {
+    n_ask(s, mut g, marrow.PortIoRequest {
+        op, face: prim.FACE_NONE, simulate, query_face: face, dim: pos.dim, x: pos.x, y: pos.y, z: pos.z,
+        domain: marrow.PORT_DOMAIN_ITEM, resource_hash: item, meta_id: meta, slot_start: marrow.PORT_IO_SLOT_ANY, amount,
+    }).0
+}
+
+/// The slots that side `face` of `pos` shows.
+priv fn n_look(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid, pos: Pos, face: u8) -> Vec<marrow.PortSlotView> {
+    n_ask(s, mut g, marrow.PortIoRequest {
+        op: marrow.PORT_IO_OP_QUERY, face: prim.FACE_NONE, simulate: false, query_face: face, dim: pos.dim, x: pos.x, y: pos.y, z: pos.z,
+        domain: marrow.PORT_DOMAIN_ITEM, resource_hash: 0u64, meta_id: 0u32, slot_start: 0u32, amount: 64i64,
+    }).1
+}
+
+priv fn n_ask(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid, q: marrow.PortIoRequest) -> (i64, Vec<marrow.PortSlotView>) {
+    marrow.sim_set_port_io_request(s, .Some(q))
+    let _: bool = provide { marrow.SimHost(s) } { g.answer(q) }
+    let .Some(r) = marrow.sim_take_port_io_reply(s) else { return (-1i64, Vec.new<marrow.PortSlotView>()) }
+    (r.amount_or_total, r.slots.clone())
+}
+
+test "hoppers put cells into a Drive from every side but its front, and take them out again" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = Grid.unmetered()
+    let at: Pos = n_pos(0i32)
+    assert g.place(at, Kind.Drive)
+    let drive: u64 = g.graph.find(at) ?? NONE
+    let _: bool = g.set_front(drive, FACE_SOUTH)
+    let cell: u64 = id_of(cell_path(0u8, Stuff.Items))
+    let (put, pull): (u8, u8) = (marrow.PORT_IO_OP_INSERT, marrow.PORT_IO_OP_EXTRACT)
+    // Asking changes nothing.
+    assert n_move(s, mut g, put, at, FACE_UP, cell, 0u32, 1i64, true) == 1i64 && g.cells.is_empty()
+    assert n_move(s, mut g, put, at, FACE_SOUTH, cell, 0u32, 1i64, false) == 0i64
+    assert n_move(s, mut g, put, at, FACE_UP, marrow.channel_hash("minecraft:coal"), 0u32, 1i64, false) == 0i64
+    assert n_move(s, mut g, put, at, FACE_UP, cell, 0u32, 1i64, false) == 1i64
+    assert n_move(s, mut g, put, at, FACE_WEST, cell, 0u32, 1i64, false) == 1i64
+    assert g.cells.len() == 2u64 && g.graph.nodes[drive].slots[0u64] != 0u64 && g.graph.nodes[drive].slots[1u64] != 0u64
+    // A blank cell comes out as a new one, a used one keeps its record.
+    let used: u64 = g.graph.nodes[drive].slots[1u64]
+    g.cells[g.cell_of.lookup(used) ?? NONE].force(5u64, 9u64)
+    let seen: Vec<marrow.PortSlotView> = n_look(s, mut g, at, FACE_DOWN)
+    let meta: u32 = Carried { what: CARRY_CELL, id: used }.meta()
+    assert seen.len() == DRIVE_SLOTS && seen[0u64].meta_id == 0u32 && seen[1u64].meta_id == meta && seen[2u64].amount == 0i64
+    assert n_look(s, mut g, at, FACE_SOUTH).is_empty()
+    assert n_move(s, mut g, pull, at, FACE_DOWN, cell, 0u32, 1i64, false) == 1i64 && g.cells.len() == 1u64
+    assert n_move(s, mut g, pull, at, FACE_DOWN, cell, meta, 1i64, false) == 1i64 && g.cells.len() == 1u64
+    assert n_move(s, mut g, put, at, FACE_DOWN, cell, meta, 1i64, false) == 1i64 && g.graph.nodes[drive].slots[0u64] == used
+    // A cell from another world is not taken.
+    assert n_move(s, mut g, put, at, FACE_DOWN, cell, Carried { what: CARRY_CELL, id: 77u64 }.meta(), 1i64, false) == 0i64
+}
+
+test "an IO Port takes cells at its top and bottom and gives them at its sides once they are done" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = Grid.unmetered()
+    let at: Pos = n_pos(0i32)
+    assert g.place(at, Kind.IoPort)
+    let port: u64 = g.graph.find(at) ?? NONE
+    let cell: u64 = id_of(cell_path(1u8, Stuff.Items))
+    let (put, pull): (u8, u8) = (marrow.PORT_IO_OP_INSERT, marrow.PORT_IO_OP_EXTRACT)
+    assert n_move(s, mut g, put, at, FACE_WEST, cell, 0u32, 1i64, false) == 0i64
+    assert n_move(s, mut g, put, at, FACE_UP, cell, 0u32, 1i64, false) == 1i64 && g.graph.nodes[port].slots[0u64] != 0u64
+    assert n_move(s, mut g, pull, at, FACE_WEST, cell, 0u32, 1i64, false) == 0i64 && n_move(s, mut g, pull, at, FACE_DOWN, cell, 0u32, 1i64, false) == 0i64
+    let id: u64 = g.slot_take(port, 0u64)
+    assert g.slot_put(port, PORT_SIDE + 2u64, id) == id
+    let seen: Vec<marrow.PortSlotView> = n_look(s, mut g, at, FACE_WEST)
+    assert seen.len() == PORT_SIDE && seen[2u64].amount == 1i64 && seen[2u64].resource_hash == cell
+    assert n_move(s, mut g, pull, at, FACE_WEST, cell, 0u32, 1i64, false) == 1i64 && g.cells.is_empty()
+}
+
+test "hoppers feed a Generator, a Wireless Access Point and a Pattern Provider" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = Grid.unmetered()
+    let (burner, point, provider, drive): (Pos, Pos, Pos, Pos) = (n_pos(0i32), n_pos(1i32), n_pos(2i32), n_pos(3i32))
+    assert g.place(burner, Kind.Burner) && g.place(point, Kind.AccessPoint) && g.place(provider, Kind.Provider) && g.place(drive, Kind.Drive)
+    let coal: u64 = marrow.channel_hash("minecraft:coal")
+    let (put, pull): (u8, u8) = (marrow.PORT_IO_OP_INSERT, marrow.PORT_IO_OP_EXTRACT)
+    assert n_move(s, mut g, put, burner, FACE_UP, coal, 0u32, 64i64, false) == 64i64 && n_move(s, mut g, put, burner, FACE_UP, coal, 0u32, 1i64, false) == 0i64
+    assert n_move(s, mut g, pull, burner, FACE_DOWN, coal, 0u32, 1i64, false) == 0i64
+    // What burnt lava leaves behind can be taken out.
+    let bucket: u64 = marrow.channel_hash("minecraft:bucket")
+    let at: u64 = g.graph.find(burner) ?? NONE
+    g.graph.nodes[at].fuel_item = bucket
+    g.graph.nodes[at].fuel_count = 1u64
+    assert n_move(s, mut g, put, burner, FACE_UP, coal, 0u32, 1i64, false) == 0i64 && n_look(s, mut g, burner, FACE_DOWN)[0u64].resource_hash == bucket
+    assert n_move(s, mut g, pull, burner, FACE_DOWN, bucket, 0u32, 1i64, true) == 1i64 && n_move(s, mut g, pull, burner, FACE_DOWN, bucket, 0u32, 1i64, false) == 1i64
+    assert n_move(s, mut g, pull, burner, FACE_DOWN, bucket, 0u32, 1i64, false) == 0i64 && n_move(s, mut g, put, burner, FACE_UP, coal, 0u32, 1i64, false) == 1i64
+    let booster: u64 = id_of("wireless_booster")
+    assert n_move(s, mut g, put, point, FACE_UP, coal, 0u32, 1i64, false) == 0i64 && n_move(s, mut g, put, point, FACE_UP, booster, 0u32, 3i64, false) == 3i64
+    assert n_move(s, mut g, pull, point, FACE_DOWN, booster, 0u32, 1i64, false) == 1i64 && g.graph.nodes[g.graph.find(point) ?? NONE].boosters == 2u64
+    // What a machine pushes into a Provider goes on into the network.
+    assert g.slot_put(g.graph.find(drive) ?? NONE, 0u64, g.new_cell(0u8, Stuff.Items)) != 0u64
+    assert n_move(s, mut g, put, provider, FACE_NORTH, coal, 0u32, 80i64, false) == 64i64
+    assert n_move(s, mut g, pull, provider, FACE_NORTH, coal, 0u32, 1i64, false) == 0i64
+    g.run_returns()
+    assert g.states[g.state_at(provider) ?? NONE].ledger.count(coal) == 64u64
+}
+
+test "ports follow the blocks they belong to" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = Grid.unmetered()
+    assert g.place(n_pos(0i32), Kind.Drive) && g.place(n_pos(1i32), Kind.Capillary) && g.place(n_pos(1i32).on(FACE_UP), Kind.FlatProvider)
+    provide { marrow.SimHost(s) } { g.run_wharves() }
+    assert g.wharves.len() == 3u64
+    assert g.remove(n_pos(1i32).on(FACE_UP)) is .Some(_)
+    provide { marrow.SimHost(s) } { g.run_wharves() }
+    assert g.wharves.len() == 1u64
+}

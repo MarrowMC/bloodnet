@@ -1,0 +1,213 @@
+namespace bloodnet
+
+// The Terminal, and the pages that every Terminal has beside its list: the history of an item, the
+// storage plan and the network.
+
+/// `Live.tab`: the list itself, and the pages.
+pub const PAGE_LIST: u32 = 0u32
+pub const PAGE_PLAN: u32 = 1u32
+pub const PAGE_NETWORK: u32 = 2u32
+pub const PAGE_HISTORY: u32 = 3u32
+/// Height of a page.
+priv const PAGE_H: f32 = 208.0f32
+/// Width of the part of a page beside its list of items.
+priv const PAGE_SIDE: f32 = 158.0f32
+
+/// The items in `rows` with how much of each there is in network `state`, in a page at `ox`, `oy`
+/// that is `w` wide. A click picks one. 0 stands for all that has no rule of its own, and the ones
+/// before `ruled` are marked.
+priv fn draw_names(mut live: Live, th: kit_vanilla.VanillaTheme, rows: Vec<u64>, ruled: u64, ox: f32, oy: f32, w: f32, state: u64) needs { marrow.Ui, marrow.Input } {
+    let well: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "bloodnet.plan.well", marrow.rect(ox + 8.0f32, oy + 20.0f32, w - 182.0f32, 180.0f32))
+    let row_h: f32 = 12.0f32
+    let content_h: f32 = rows.len().to_f32() * row_h
+    let off: f32 = ink_scroll(live.mouse(), "bloodnet.plan", well, content_h, row_h)
+    let first: u64 = (off / row_h).to_u64()
+    let last: u64 = least(rows.len(), first + (well.h / row_h).to_u64() + 2u64)
+    marrow.Ui.push_clip(well)
+    for i in first..last {
+        let item: u64 = rows[i]
+        let y: f32 = well.y + i.to_f32() * row_h - off
+        let name: str = if item == 0u64 { "Every other item" } else { live.names.label(item) }
+        if kit_vanilla.mc_list_row_sdk(th, "bloodnet.plan.row.${i}", ui_fit(name, well.w - 44.0f32), live.picked == item, marrow.rect(well.x, y, well.w, row_h)) {
+            live.picked = item
+        }
+        if item != 0u64 && i < ruled {
+            ui_text_right("bloodnet.plan.tag.${i}", "rule", well.x + well.w - 4.0f32, y + 2.0f32, UI_ACCENT)
+        } else if item != 0u64 {
+            ui_text_right("bloodnet.plan.tag.${i}", amount_brief(live.stuff_of(item), live.grid.states[state].ledger.count(item)), well.x + well.w - 4.0f32, y + 2.0f32, UI_DIM)
+        }
+    }
+    marrow.Ui.pop_clip()
+}
+
+/// Everything network `state` has in storage, in the order of the list.
+priv fn Live.all_stored(mut live: Live, state: u64) -> Vec<u64> {
+    let liked: Habit = Habit.new((0u64, 0u64))
+    liked.show = Show.Stored
+    live.stock.refresh(live.grid, live.names, live.catalog, state, PickFrom.Stored, "", liked, Vec.new<u64>(), false)
+    [st.item for st in live.stock.rows]
+}
+
+/// How much there was of an item in the last minute, and what came and went.
+priv fn draw_history(mut live: Live, th: kit_vanilla.VanillaTheme, ox: f32, oy: f32, w: f32, state: u64) needs { marrow.Ui, marrow.Input } {
+    let rows: Vec<u64> = live.all_stored(state)
+    if live.picked == 0u64 && !rows.is_empty() {
+        live.picked = rows[0u64]
+    }
+    draw_names(mut live, th, rows, 0u64, ox, oy, w, state)
+    let px: f32 = ox + w - PAGE_SIDE - 8.0f32
+    let item: u64 = live.picked
+    if item == 0u64 {
+        ui_text("bloodnet.card.hint", "Nothing is stored here.", px, oy + 22.0f32, UI_DIM)
+        return
+    }
+    let stuff: Stuff = live.stuff_of(item)
+    draw_named(live, item, px, oy + 22.0f32, state)
+    let unit: str = if stuff == Stuff.Fluids { " buckets" } else { "" }
+    let came: u64 = live.grid.states[state].meter.inflow(item)
+    let went: u64 = live.grid.states[state].meter.outflow(item)
+    ui_text("bloodnet.card.in", "In: ${amount_brief(stuff, came)}${unit} a minute", px, oy + 48.0f32, UI_TEXT)
+    ui_text("bloodnet.card.out", "Out: ${amount_brief(stuff, went)}${unit} a minute", px, oy + 58.0f32, UI_TEXT)
+    let stock: Vec<u64> = if live.grid.states[state].meter.item_slot.lookup(item) is .Some(at) {
+        live.grid.states[state].meter.items[at].stock.to_vec()
+    } else {
+        Vec.new<u64>()
+    }
+    ui_text("bloodnet.card.chart", "Stored in the last minute", px, oy + 78.0f32, UI_DIM)
+    ui_spark(marrow.rect(px, oy + 90.0f32, PAGE_SIDE, 70.0f32), stock, UI_ACCENT)
+    if stock.is_empty() {
+        ui_text("bloodnet.card.none", "It has not moved lately.", px + 4.0f32, oy + 94.0f32, UI_DIM)
+    }
+    if live.grid.states[state].ledger.rule(item) is .Some(rule) {
+        ui_text("bloodnet.card.rule", rule_text(rule, stuff), px, oy + 170.0f32, UI_TEXT)
+    } else {
+        ui_text("bloodnet.card.rule", "No rule for this item.", px, oy + 170.0f32, UI_DIM)
+    }
+}
+
+/// The item a page is about, with how much of it there is.
+priv fn draw_named(live: Live, item: u64, x: f32, y: f32, state: u64) needs { marrow.Ui } {
+    marrow.Ui.item("bloodnet.card.icon", live.icon(item), marrow.rect(x, y, 16.0f32, 16.0f32))
+    ui_text("bloodnet.card.name", ui_fit(live.names.label(item), PAGE_SIDE - 22.0f32), x + 22.0f32, y, UI_TEXT)
+    ui_text("bloodnet.card.count", "${amount_exact(live.stuff_of(item), live.grid.states[state].ledger.count(item))} stored", x + 22.0f32, y + 10.0f32, UI_DIM)
+}
+
+priv fn stepper(th: kit_vanilla.VanillaTheme, id: str, label: str, stuff: Stuff, value: u64, zero: str, x: f32, y: f32, w: f32, step: u64) -> u64 needs { marrow.Ui } {
+    ui_text("${id}.label", label, x, y + 4.0f32, UI_DIM)
+    let shown: str = if value == 0u64 && zero.len() > 0u64 { zero.clone() } else { amount_exact(stuff, value) }
+    ui_text_right("${id}.value", shown, x + w - 42.0f32, y + 4.0f32, UI_TEXT)
+    let out: u64 = value
+    if kit_vanilla.mc_button_sdk(th, "${id}.less", "-", value > 0u64, marrow.rect(x + w - 36.0f32, y, 16.0f32, 16.0f32)) {
+        out = minus(value, step)
+    }
+    if kit_vanilla.mc_button_sdk(th, "${id}.more", "+", true, marrow.rect(x + w - 16.0f32, y, 16.0f32, 16.0f32)) {
+        out = value + step
+    }
+    out
+}
+
+priv fn draw_plan(mut live: Live, th: kit_vanilla.VanillaTheme, ox: f32, oy: f32, w: f32, state: u64) needs { marrow.Ui, marrow.Input } {
+    // Left: the default line, every rule, then stocked items that have no rule yet.
+    let rows: Vec<u64> = [0u64]
+    for r in live.grid.states[state].ledger.rules {
+        rows.push(r.item)
+    }
+    let ruled: u64 = rows.len()
+    for item in live.all_stored(state) {
+        if !live.grid.states[state].ledger.rule_slot.contains(item) {
+            rows.push(item)
+        }
+    }
+    draw_names(mut live, th, rows, ruled, ox, oy, w, state)
+
+    // Right: the rule for the picked line.
+    let pw: f32 = PAGE_SIDE
+    let px: f32 = ox + w - pw - 8.0f32
+    let item: u64 = live.picked
+    let step: u64 = if live.shift { 1024u64 } else { 64u64 }
+    if item == 0u64 {
+        ui_text("bloodnet.plan.name", "Every other item", px, oy + 22.0f32, UI_TEXT)
+        ui_text("bloodnet.plan.sub", "Items with no rule of their own.", px, oy + 32.0f32, UI_DIM)
+        let limit: u64 = live.grid.states[state].ledger.default_limit
+        let now: u64 = stepper(th, "bloodnet.plan.limit", "Limit each", Stuff.Items, limit, "none", px, oy + 70.0f32, pw, step)
+        if now != limit {
+            live.grid.states[state].ledger.default_limit = now
+            live.dirty = true
+        }
+        let voids: bool = live.grid.states[state].ledger.default_overflow == Overflow.Void
+        ui_text("bloodnet.plan.full.label", "When full", px, oy + 114.0f32, UI_DIM)
+        if kit_vanilla.mc_button_sdk(th, "bloodnet.plan.full", if voids { "Destroy" } else { "Refuse" }, true, marrow.rect(px + pw - 62.0f32, oy + 110.0f32, 62.0f32, 16.0f32)) {
+            live.grid.states[state].ledger.default_overflow = if voids { Overflow.Refuse } else { Overflow.Void }
+            live.dirty = true
+        }
+    } else {
+        let has: bool = live.grid.states[state].ledger.rule_slot.contains(item)
+        let rule: Rule = live.grid.states[state].ledger.rule(item) ?? Rule.of(item)
+        draw_named(live, item, px, oy + 22.0f32, state)
+        // A fluid goes by whole buckets.
+        let stuff: Stuff = live.stuff_of(item)
+        let by: u64 = if stuff == Stuff.Items { step } else { step / 64u64 * BUCKET }
+        let limit: u64 = stepper(th, "bloodnet.plan.limit", "Limit", stuff, rule.limit, "none", px, oy + 60.0f32, pw, by)
+        let keep: u64 = stepper(th, "bloodnet.plan.keep", "Keep", stuff, rule.keep, "", px, oy + 82.0f32, pw, by)
+        let voids: bool = rule.overflow == Overflow.Void
+        let flip: bool = kit_vanilla.mc_button_sdk(th, "bloodnet.plan.full", if voids { "Destroy" } else { "Refuse" }, true, marrow.rect(px + pw - 62.0f32, oy + 110.0f32, 62.0f32, 16.0f32))
+        ui_text("bloodnet.plan.full.label", "When full", px, oy + 114.0f32, UI_DIM)
+        if limit != rule.limit || keep != rule.keep || flip {
+            let overflow: Overflow = if voids != flip { Overflow.Void } else { Overflow.Refuse }
+            live.grid.states[state].ledger.set_rule(Rule { item, limit, keep, overflow })
+            live.dirty = true
+        }
+        if has && kit_vanilla.mc_button_sdk(th, "bloodnet.plan.remove", "Remove rule", true, marrow.rect(px, oy + 132.0f32, 76.0f32, 16.0f32)) {
+            let _: bool = live.grid.states[state].ledger.clear_rule(item)
+            live.dirty = true
+        }
+    }
+    ui_text("bloodnet.plan.shift", "Shift: x16", px + 96.0f32, oy + 136.0f32, UI_DIM)
+    ui_text("bloodnet.plan.help.1", "Limit: the most to store.", px, oy + 152.0f32, UI_DIM)
+    ui_text("bloodnet.plan.help.2", "Keep: stock buses leave alone.", px, oy + 162.0f32, UI_DIM)
+}
+
+/// Draws the page the open Terminal is turned to, for network `state`. Returns false when that is
+/// its list.
+pub fn draw_page(mut live: Live, th: kit_vanilla.VanillaTheme, state: u64) -> bool needs { marrow.Ui, marrow.Input } {
+    if live.tab == PAGE_LIST {
+        return false
+    }
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else {
+        live.want_close = true
+        return true
+    }
+    let w: f32 = board_w()
+    let page: u32 = if state == NONE { PAGE_NETWORK } else { live.tab }
+    let title: str = match page { PAGE_PLAN => "Storage plan", PAGE_HISTORY => "History", _ => "Network" }
+    let (ox, oy): (f32, f32) = ui_frame(th, "bloodnet.page", title, w, PAGE_H)
+    match page {
+        PAGE_PLAN => draw_plan(mut live, th, ox, oy, w, state),
+        PAGE_HISTORY => draw_history(mut live, th, ox, oy, w, state),
+        _ => draw_network(live, ox, oy, w, 22.0f32, 200.0f32, node),
+    }
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.close", "Back", true, marrow.rect(ox + w - 46.0f32, oy + 3.0f32, 38.0f32, 13.0f32)) {
+        live.tab = PAGE_LIST
+    }
+    true
+}
+
+/// What a Terminal is called on its title line, where the search box leaves little room.
+pub fn Live.board_title(live: Live) -> str {
+    if live.reach.handset != 0u64 { "Wireless" } else { "Terminal" }
+}
+
+/// The Terminal: the list and the player's inventory.
+pub fn draw_console(mut live: Live) needs { marrow.Ui, marrow.Input } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let state: u64 = live.screen_state()
+    if !live.grid.graph.find(live.screen_pos).is_some() {
+        live.want_close = true
+        return
+    }
+    if draw_page(mut live, th, state) {
+        return
+    }
+    let b: TerminalView = draw_terminal(mut live, th, "bloodnet.console", live.board_title(), BOARD_PLAIN, state, PickFrom.Stored)
+    draw_note(live, b.x + GAME_SLOTS, b.mid + 14.0f32, LIST_W)
+}

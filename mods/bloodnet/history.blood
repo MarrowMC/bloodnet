@@ -1,0 +1,153 @@
+namespace bloodnet
+
+// The longer memory of a network. The Meter keeps one sample a second for a minute; the same
+// figures are gathered here into wider samples, for graphs of ten minutes and of an hour.
+
+/// A figure a network keeps a history of.
+@derive(Copy, Eq)
+pub enum Figure {
+    /// Energy stored, in thousandths of a BU.
+    Energy,
+    /// Energy made and used, in thousandths of a BU a tick.
+    Made,
+    Used,
+    /// Items a second.
+    ItemsIn,
+    ItemsOut,
+    /// Bytes in use.
+    Storage,
+}
+
+/// Every figure, in the order a `Span` keeps them.
+pub fn all_figures() -> Vec<Figure> {
+    [Figure.Energy, Figure.Made, Figure.Used, Figure.ItemsIn, Figure.ItemsOut, Figure.Storage]
+}
+
+priv fn Figure.row(f: Figure) -> u64 {
+    match f {
+        .Energy => 0u64,
+        .Made => 1u64,
+        .Used => 2u64,
+        .ItemsIn => 3u64,
+        .ItemsOut => 4u64,
+        .Storage => 5u64,
+    }
+}
+
+/// True for a figure that is a level at a moment, false for one that is counted over time.
+pub fn Figure.is_level(f: Figure) -> bool {
+    f is .Energy | .Storage
+}
+
+/// How far back a graph looks.
+@derive(Copy, Eq)
+pub enum Reach {
+    Minute,
+    TenMinutes,
+    Hour,
+}
+
+/// Seconds one sample of the graph covers.
+pub fn Reach.step(r: Reach) -> u64 {
+    match r {
+        .Minute => 1u64,
+        .TenMinutes => 5u64,
+        .Hour => 30u64,
+    }
+}
+
+/// Samples across the whole graph.
+pub fn Reach.samples(r: Reach) -> u64 {
+    match r {
+        .Minute => SERIES_LEN,
+        .TenMinutes => 120u64,
+        .Hour => 120u64,
+    }
+}
+
+/// Seconds across the whole graph.
+pub fn Reach.seconds(r: Reach) -> u64 {
+    r.step() * r.samples()
+}
+
+/// One row of samples per figure, all of the same width in time.
+pub struct Span {
+    pub reach: Reach
+    /// Seconds gathered into the sample that is still open.
+    pub gathered: u64
+    /// That sample so far: a sum for what is counted, the last value for a level.
+    pub open: Vec<u64>
+    pub lines: Vec<Series>
+}
+
+priv fn Span.new(reach: Reach) -> Span {
+    Span { reach, gathered: 0u64, open: Vec.new<u64>(), lines: Vec.new<Series>() }
+}
+
+priv fn Span.note(mut s: Span, second: Vec<u64>) {
+    let figures: Vec<Figure> = all_figures()
+    if s.lines.is_empty() {
+        // Most networks never live long enough to need these, so they are made late.
+        for _ in figures {
+            s.lines.push(Series.new(s.reach.samples()))
+            s.open.push(0u64)
+        }
+    }
+    for i in 0u64..figures.len() {
+        s.open[i] = if figures[i].is_level() { second[i] } else { s.open[i] + second[i] }
+    }
+    s.gathered = s.gathered + 1u64
+    if s.gathered < s.reach.step() {
+        return
+    }
+    s.gathered = 0u64
+    for i in 0u64..figures.len() {
+        s.lines[i].push(s.open[i])
+        s.open[i] = 0u64
+    }
+}
+
+/// The wider samples of one network.
+pub struct History {
+    pub spans: Vec<Span>
+}
+
+/// No history yet.
+pub fn History.new() -> History {
+    History { spans: [Span.new(Reach.TenMinutes), Span.new(Reach.Hour)] }
+}
+
+/// Adds the second the meter is about to close.
+pub fn Meter.remember(mut m: Meter, stored: u64, energy: u64) {
+    let second: Vec<u64> = [energy, m.made_now, m.spent_now, m.in_now, m.out_now, stored]
+    for i in 0u64..m.long.spans.len() {
+        m.long.spans[i].note(second)
+    }
+}
+
+/// The history of `f` as far back as `r`, oldest first, in the unit the figure is counted in.
+pub fn Meter.line(m: Meter, f: Figure, r: Reach) -> Vec<f32> {
+    let raw: Vec<u64> = Vec.new<u64>()
+    if r == Reach.Minute {
+        raw = match f {
+            .Energy => m.energy.to_vec(),
+            .Made => m.made.to_vec(),
+            .Used => m.spent.to_vec(),
+            .ItemsIn => m.ins.to_vec(),
+            .ItemsOut => m.outs.to_vec(),
+            .Storage => m.fill.to_vec(),
+        }
+    } else {
+        for s in m.long.spans {
+            if s.reach == r && !s.lines.is_empty() {
+                raw = s.lines[f.row()].to_vec()
+            }
+        }
+    }
+    let per: f32 = match f {
+        .Energy | .Storage => 1.0f32,
+        .Made | .Used => (r.step() * TICKS_PER_SECOND).to_f32(),
+        .ItemsIn | .ItemsOut => r.step().to_f32(),
+    }
+    [v.to_f32() / per for v in raw]
+}

@@ -1,0 +1,261 @@
+namespace bloodnet
+
+priv const G_IRON: u64 = 101u64
+priv const G_COBBLE: u64 = 102u64
+
+priv fn gp(x: i32, z: i32) -> Pos {
+    Pos.at(0i32, x, 64i32, z)
+}
+
+/// Controller, three Glass Cables in a row with a Drive on the first and a Terminal on the far
+/// side of the last. The Drive holds one 4k cell. Nothing needs energy.
+priv fn small_grid() -> Grid {
+    let g: Grid = Grid.unmetered()
+    let _: bool = g.place(gp(0i32, 0i32), Kind.Heart)
+    let _: bool = g.place(gp(1i32, 0i32), Kind.Capillary)
+    let _: bool = g.place(gp(2i32, 0i32), Kind.Capillary)
+    let _: bool = g.place(gp(3i32, 0i32), Kind.Capillary)
+    let _: bool = g.place(gp(1i32, 1i32), Kind.Drive)
+    let _: bool = g.place(gp(3i32, 0i32).on(FACE_EAST), Kind.Console)
+    let drive: u64 = g.graph.find(gp(1i32, 1i32)) ?? NONE
+    let id: u64 = g.new_cell(1u8, Stuff.Items)
+    let _: u64 = g.slot_put(drive, 0u64, id)
+    g
+}
+
+priv fn terminal(g: Grid) -> u64 {
+    g.graph.find(gp(3i32, 0i32).on(FACE_EAST)) ?? NONE
+}
+
+priv fn state_of(g: Grid, pos: Pos) -> u64 {
+    g.state_at(pos) ?? NONE
+}
+
+test "blocks form a network and its cells are its storage" {
+    let g: Grid = small_grid()
+    assert g.graph.nets.len() == 1u64
+    let at: u64 = state_of(g, gp(3i32, 0i32).on(FACE_EAST))
+    assert at != NONE
+    assert g.states[at].root == gp(0i32, 0i32)
+    assert g.states[at].ledger.cells == 1u64
+    assert g.states[at].ledger.capacity == 4096u64
+    assert g.states[at].ledger.used == 0u64
+    assert !g.place(gp(1i32, 1i32), Kind.Drive)
+    let .Some(first) = g.log.at(0u64) else { assert false; return }
+    assert first.kind == EventKind.Placed
+    let .Some(second) = g.log.at(1u64) else { assert false; return }
+    assert second.kind == EventKind.Online
+    assert first.net == at && second.net == at
+    let before: u64 = g.log.filled
+    assert g.remove(gp(3i32, 0i32).on(FACE_EAST)) is .Some(_)
+    let .Some(gone) = g.log.at(before) else { assert false; return }
+    assert gone.kind == EventKind.Removed && gone.net == at
+}
+
+test "a cable carries any number of items at once" {
+    let g: Grid = small_grid()
+    let console: u64 = terminal(g)
+    g.begin_tick()
+    assert g.deposit(console, G_IRON, 5000u64) == Receipt { stored: 5000u64, voided: 0u64, refused: 0u64 }
+    assert g.withdraw(console, G_IRON, 64u64) == 64u64
+    let at: u64 = state_of(g, gp(0i32, 0i32))
+    assert g.states[at].ledger.count(G_IRON) == 4936u64
+    assert g.states[at].meter.total_in == 5000u64
+    assert g.states[at].meter.total_out == 64u64
+    // The traffic is still measured, on every block it passes.
+    assert g.graph.nodes[g.graph.find(gp(2i32, 0i32)) ?? NONE].passed == 5064u64
+}
+
+test "a Drive without a channel is out of reach, and its cells come back with one" {
+    let g: Grid = small_grid()
+    assert g.deposit(terminal(g), G_IRON, 8u64).stored == 8u64
+    // Eight more devices nearer to the Controller than the Drive take every channel first.
+    let _: bool = g.place(gp(0i32, 0i32).step(FACE_WEST), Kind.Vein)
+    let near: Pos = gp(1i32, 0i32)
+    assert g.remove(gp(1i32, 1i32)) is .Some(_)
+    for z in 1i32..9i32 {
+        let _: bool = g.place(gp(1i32, z), Kind.Drive)
+    }
+    let last: u64 = g.graph.find(gp(1i32, 8i32)) ?? NONE
+    let id: u64 = g.new_cell(1u8, Stuff.Items)
+    let _: u64 = g.slot_put(last, 0u64, id)
+    assert !g.graph.online(last)
+    assert g.states[state_of(g, near)].ledger.cells == 0u64
+    assert g.faults(0u64)[0u64].kind == FaultKind.NoChannel
+    let .Some(why) = g.block_fault(gp(1i32, 8i32)) else { assert false; return }
+    assert why.kind == FaultKind.NoChannel && why.pos == gp(1i32, 8i32) && why.value == 8u64
+    // One device less, and the Drive works again.
+    assert g.remove(gp(3i32, 0i32).on(FACE_EAST)) is .Some(_)
+    assert g.graph.online(g.graph.find(gp(1i32, 8i32)) ?? NONE)
+    assert g.states[state_of(g, near)].ledger.cells == 1u64
+}
+
+test "a cut network becomes two, and stock stays in the cells" {
+    let g: Grid = small_grid()
+    g.begin_tick()
+    assert g.deposit(terminal(g), G_IRON, 8u64).stored == 8u64
+    let main: u64 = state_of(g, gp(0i32, 0i32))
+    g.states[main].ledger.set_rule(Rule { keep: 3u64, ..Rule.of(G_IRON) })
+    assert g.remove(gp(2i32, 0i32)) == .Some(Kind.Capillary)
+    assert g.graph.nets.len() == 2u64
+    // The piece with the Controller and the Drive keeps the records.
+    assert state_of(g, gp(1i32, 1i32)) == main
+    assert g.states[main].ledger.count(G_IRON) == 8u64
+    // The other runs on, ad-hoc, with the same plan but no cells.
+    let off: u64 = state_of(g, gp(3i32, 0i32).on(FACE_EAST))
+    assert off != NONE && off != main
+    assert g.states[off].ledger.cells == 0u64
+    assert g.states[off].ledger.rule(G_IRON) is .Some(_)
+    g.begin_tick()
+    assert g.withdraw(terminal(g), G_IRON, 8u64) == 0u64
+    assert g.deposit(terminal(g), G_IRON, 8u64).stored == 0u64
+    assert g.faults(g.graph.nodes[terminal(g)].net)[0u64].kind == FaultKind.NoStorage
+    // Joined again, there is one network with the old records.
+    assert g.place(gp(2i32, 0i32), Kind.Vein)
+    assert g.graph.nets.len() == 1u64
+    assert state_of(g, gp(3i32, 0i32).on(FACE_EAST)) == main
+    assert g.withdraw(terminal(g), G_IRON, 8u64) == 8u64
+}
+
+test "a network works without a Controller, and taking one away loses nothing" {
+    let g: Grid = small_grid()
+    g.begin_tick()
+    assert g.deposit(terminal(g), G_IRON, 8u64).stored == 8u64
+    assert g.remove(gp(0i32, 0i32)) == .Some(Kind.Heart)
+    assert g.graph.nets.len() == 1u64
+    assert g.summary(0u64).hearts == 0u64
+    g.begin_tick()
+    assert g.withdraw(terminal(g), G_IRON, 5u64) == 5u64
+    assert g.deposit(terminal(g), G_COBBLE, 2u64).stored == 2u64
+    assert g.place(gp(0i32, 0i32), Kind.Heart)
+    let at: u64 = state_of(g, gp(0i32, 0i32))
+    assert g.states[at].ledger.count(G_IRON) == 3u64
+    assert g.states[at].ledger.count(G_COBBLE) == 2u64
+}
+
+test "a cell carries its contents from one Drive to another" {
+    let g: Grid = small_grid()
+    let _: bool = g.place(gp(40i32, 0i32), Kind.Drive)
+    let near: u64 = g.graph.find(gp(1i32, 1i32)) ?? NONE
+    let far: u64 = g.graph.find(gp(40i32, 0i32)) ?? NONE
+    let main: u64 = state_of(g, gp(0i32, 0i32))
+    assert g.store(main, G_IRON, 100u64).stored == 100u64
+    let id: u64 = g.slot_take(near, 0u64)
+    assert id == 1u64
+    assert g.states[main].ledger.total == 0u64
+    assert g.store(main, G_IRON, 1u64).refused == 1u64
+    assert g.slot_take(near, 0u64) == 0u64
+    assert g.slot_put(far, 3u64, id) == id
+    let other: u64 = state_of(g, gp(40i32, 0i32))
+    assert g.states[other].ledger.count(G_IRON) == 100u64
+    assert g.take(other, G_IRON, 30u64, false) == 30u64
+    // The slot is taken now, and there is no cell 99.
+    assert g.slot_put(far, 3u64, id) == 0u64
+    assert g.slot_put(far, 4u64, 99u64) == 0u64
+    // The same cell in a second slot, as a creative copy of the item, is a cell of its own.
+    let copy: u64 = g.slot_put(near, 0u64, id)
+    assert copy != id && copy != 0u64
+    assert g.states[main].ledger.count(G_IRON) == 70u64
+    assert g.take(main, G_IRON, 70u64, false) == 70u64
+    assert g.states[other].ledger.count(G_IRON) == 70u64
+}
+
+test "higher priority storage fills first and empties last" {
+    let g: Grid = Grid.unmetered()
+    let _: bool = g.place(gp(0i32, 0i32), Kind.Drive)
+    let _: bool = g.place(gp(1i32, 0i32), Kind.Vein)
+    let _: bool = g.place(gp(2i32, 0i32), Kind.Drive)
+    let low: u64 = g.graph.find(gp(0i32, 0i32)) ?? NONE
+    let high: u64 = g.graph.find(gp(2i32, 0i32)) ?? NONE
+    let a: u64 = g.new_cell(0u8, Stuff.Items)
+    let b: u64 = g.new_cell(0u8, Stuff.Items)
+    let _: u64 = g.slot_put(low, 0u64, a)
+    let _: u64 = g.slot_put(high, 0u64, b)
+    let at: u64 = state_of(g, gp(1i32, 0i32))
+    // Equal priority: what comes first goes to the first cell, and more of it follows there.
+    assert g.store(at, G_IRON, 10u64).stored == 10u64
+    assert g.cells[0u64].count(G_IRON) == 10u64
+    g.set_rank(high, 5i32)
+    assert g.store(at, G_IRON, 10u64).stored == 10u64
+    assert g.cells[1u64].count(G_IRON) == 10u64
+    assert g.take(at, G_IRON, 12u64, false) == 12u64
+    assert g.cells[0u64].count(G_IRON) == 0u64
+    assert g.cells[1u64].count(G_IRON) == 8u64
+    // A cell set to an item comes before an ordinary one of the same priority.
+    g.set_rank(high, 0i32)
+    g.cells[1u64].program = Program.of_items([G_COBBLE])
+    assert g.store(at, G_COBBLE, 4u64).stored == 4u64
+    assert g.cells[1u64].count(G_COBBLE) == 4u64
+}
+
+test "fluids only go into fluid cells" {
+    let g: Grid = small_grid()
+    let drive: u64 = g.graph.find(gp(1i32, 1i32)) ?? NONE
+    let at: u64 = state_of(g, gp(0i32, 0i32))
+    g.fluids.insert(900u64, true)
+    assert g.store(at, 900u64, 1000u64) == Receipt { stored: 0u64, voided: 0u64, refused: 1000u64 }
+    let tank: u64 = g.new_cell(0u8, Stuff.Fluids)
+    let _: u64 = g.slot_put(drive, 1u64, tank)
+    assert g.store(at, 900u64, 1000u64).stored == 1000u64
+    assert g.states[at].ledger.count(900u64) == 1000u64
+    assert g.cells[1u64].count(900u64) == 1000u64
+}
+
+test "the summary adds a network up and the route names its fullest cable" {
+    let g: Grid = small_grid()
+    let console: u64 = terminal(g)
+    g.begin_tick()
+    let _: Receipt = g.deposit(console, G_COBBLE, 320u64)
+    assert g.graph.route(console).len() == 5u64
+    let .Some(tight) = g.graph.tightest(console) else { assert false; return }
+    // The first cable from the Controller carries the Drive's channel as well.
+    assert tight.pos == gp(1i32, 0i32) && tight.channels == 2u64 && tight.limit == 8u64
+    let s: Summary = g.summary(0u64)
+    assert s.online && s.hearts == 1u64
+    assert s.blocks == 6u64 && s.cables == 3u64 && s.devices == 2u64
+    assert s.channels == 2u64 && s.wanted == 2u64
+    assert s.stored == 320u64
+    assert s.types == 1u64
+    // 32 bytes for the type and one for every 8 items.
+    assert s.used == 72u64 && s.capacity == 4096u64
+    assert s.max_depth == 4u32
+}
+
+test "a dashboard reads live numbers and history" {
+    let g: Grid = small_grid()
+    let console: u64 = terminal(g)
+    // A sample closes at the start of ticks 20 and 40, before that tick's own deposit.
+    for _ in 0u64..45u64 {
+        g.begin_tick()
+        let _: Receipt = g.deposit(console, G_IRON, 3u64)
+    }
+    let storage: Reading = g.read(0u64, Widget { gauge: Gauge.Storage, look: Look.Bar, item: 0u64 })
+    assert storage.value == 49u64
+    assert storage.full == 4096u64
+    assert storage.history == [40u64, 47u64]
+    assert !storage.alert
+    let stock: Reading = g.read(0u64, Widget { gauge: Gauge.Stock, look: Look.Number, item: G_IRON })
+    assert stock.value == 135u64 && stock.full == 0u64
+    let came: Reading = g.read(0u64, Widget { gauge: Gauge.ItemIn, look: Look.Chart, item: G_IRON })
+    assert came.value == 117u64
+    assert came.history == [57u64, 60u64]
+    let band: Reading = g.read(0u64, Widget { gauge: Gauge.Traffic, look: Look.Chart, item: 0u64 })
+    assert band.history == [57u64, 60u64]
+    let faults: Reading = g.read(0u64, Widget { gauge: Gauge.Faults, look: Look.Number, item: 0u64 })
+    assert faults.value == 0u64 && !faults.alert
+
+    let b: Board = Board.standard()
+    assert b.widgets.len() == 4u64
+    assert b.add(Widget { gauge: Gauge.Stock, look: Look.Number, item: G_IRON })
+    assert b.raise(4u64)
+    assert b.widgets[3u64].gauge == Gauge.Stock
+    assert b.drop(0u64)
+    assert b.widgets[0u64].gauge == Gauge.Traffic
+    assert b.widgets.len() == 4u64
+    assert !b.drop(9u64)
+    for code in 1u8..=13u8 {
+        let .Some(gauge) = Gauge.from_code(code) else { assert false; return }
+        assert gauge.code() == code
+    }
+    assert Look.Chart.next() == Look.Number
+}

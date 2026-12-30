@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "GRG",
+    "ILI"
+  ],
+  "key": {
+    "G": "minecraft:gold_nugget",
+    "R": "minecraft:chest",
+    "I": "minecraft:iron_ingot",
+    "L": "bloodnet:circuit_memory"
+  },
+  "result": {
+    "id": "bloodnet:card_capacity",
+    "count": 1
+  }
+}

@@ -1,0 +1,217 @@
+namespace bloodnet
+
+// What item, fluid and energy tunnels carry. Whatever is pushed into the input, by a pipe of
+// another mod or by a bus, waits there until the next tick and then goes into what the outputs
+// face. Nothing is pulled: as in AE2, two chests with a tunnel between them stay as they are.
+
+/// The most an input takes in at a time: items, and thousandths of a bucket.
+priv const TUNNEL_ITEMS: u64 = 64u64
+priv const TUNNEL_FLUID: u64 = 4000u64
+
+/// What waits in the input of a tunnel, counted the way ports count it.
+@derive(Copy)
+pub struct Load {
+    /// The number it goes by in the Grid, with its data if it has any.
+    pub item: u64
+    pub count: u64
+    /// Only in an old save: which of its `Pin`s has the data. `Grid.adopt_pins` sets it to 0.
+    pub pin: u32
+}
+
+/// Nothing.
+pub fn Load.none() -> Load {
+    Load { item: 0u64, count: 0u64, pin: 0u32 }
+}
+
+/// The data of stacks that waited in tunnels, the way saves had it before every item with data got
+/// a number of its own.
+pub struct Pin {
+    pub meta: u32
+    pub data: Vec<u8>
+}
+
+/// Reads the pins of an old save.
+pub fn Grid.decode_pins(mut g: Grid, bytes: [u8]) -> Option<bool> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    while r.remaining() > 0u64 {
+        let meta: u32 = r.u32_le()?
+        let size: u32 = r.u32_le()?
+        let data: Vec<u8> = Vec.new<u8>()
+        for _ in 0u32..size {
+            data.push(r.u8()?)
+        }
+        g.pins.push(Pin { meta, data: move data })
+    }
+    .Some(true)
+}
+
+/// `l` from an old save with the number that its item goes by now.
+priv fn Grid.adopt(mut g: Grid, l: Load) -> Load {
+    for i in 0u64..g.pins.len() {
+        if l.pin != 0u32 && g.pins[i].meta == l.pin {
+            let data: Vec<u8> = g.pins[i].data.clone()
+            let item: u64 = g.learn_always(l.item, move data, Facts { size: 1u64, damage: 0u32, max_damage: 0u32, glint: false, name: "" })
+            return Load { item, count: l.count, pin: 0u32 }
+        }
+    }
+    Load { pin: 0u32, ..l }
+}
+
+/// Gives everything in the tunnels of an old save the number it goes by now, in the world and in
+/// spatial cells.
+pub fn Grid.adopt_pins(mut g: Grid) {
+    if g.pins.is_empty() {
+        return
+    }
+    for i in 0u64..g.graph.nodes.len() {
+        let l: Load = g.graph.nodes[i].end.load
+        g.graph.nodes[i].end.load = g.adopt(l)
+    }
+    for p in 0u64..g.reach.spatial.pieces.len() {
+        for i in 0u64..g.reach.spatial.pieces[p].crew.nodes.len() {
+            let l: Load = g.reach.spatial.pieces[p].crew.nodes[i].end.load
+            g.reach.spatial.pieces[p].crew.nodes[i].end.load = g.adopt(l)
+        }
+    }
+    g.pins.clear()
+}
+
+/// What is left where the input of a tunnel was: its open port and what waited in it.
+@derive(Copy)
+pub struct Remnant {
+    pub pos: Pos
+    pub mode: TunnelMode
+    pub load: Load
+}
+
+/// The part of `count` that goes to the `nth` of `n` outputs: as even as can be, with one more
+/// for the first ones.
+pub fn share(count: u64, n: u64, nth: u64) -> u64 {
+    if n == 0u64 { 0u64 } else { count / n + (if nth < count % n { 1u64 } else { 0u64 }) }
+}
+
+/// The working ends on the other side of the tunnel end at node `at`; none while it does not
+/// work itself.
+pub fn Graph.working_partners(g: Graph, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    if !g.online(at) {
+        return out
+    }
+    for i in g.partners(at) {
+        if g.online(i) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Takes note that the end at node `at` is about to change or go: what waits in it has to come
+/// out, and its port has to close.
+pub fn Grid.leave_end(mut g: Grid, at: u64) {
+    let end: End = g.graph.nodes[at].end
+    if g.graph.nodes[at].kind != Kind.Tunnel || (!end.wired && end.load.count == 0u64) {
+        return
+    }
+    g.remnants.push(Remnant { pos: g.graph.nodes[at].pos, mode: end.mode, load: end.load })
+    g.graph.nodes[at].end.wired = false
+    g.graph.nodes[at].end.load = Load.none()
+}
+
+/// Takes in what has arrived at the port of the input at node `at`.
+priv fn Grid.collect_end(mut g: Grid, at: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let end: End = g.graph.nodes[at].end
+    if g.graph.nodes[at].kind != Kind.Tunnel || !end.wired {
+        return false
+    }
+    let got: Load = port_empty(mut g, g.graph.nodes[at].pos, end.mode)
+    if got.count == 0u64 {
+        return false
+    }
+    g.graph.nodes[at].end.load = Load { count: end.load.count + got.count, ..got }
+    true
+}
+
+/// Takes in what has arrived at every input, so that it is saved. Returns true when there was
+/// anything.
+pub fn Grid.collect_tunnels(mut g: Grid) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let any: bool = false
+    for at in 0u64..g.graph.nodes.len() {
+        any = g.collect_end(at) || any
+    }
+    any
+}
+
+/// One tick of the tunnel whose input is at node `at`. Returns true when anything moved.
+priv fn Grid.run_input(mut g: Grid, at: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let arrived: bool = g.collect_end(at)
+    let mode: TunnelMode = g.graph.nodes[at].end.mode
+    let pos: Pos = g.graph.nodes[at].pos
+    let outs: Vec<u64> = g.graph.working_partners(at)
+    let load: Load = g.graph.nodes[at].end.load
+    let before: u64 = load.count
+    let turn: u64 = g.graph.nodes[at].end.turn
+    // First each gets its share, then what some had no room for goes to whoever takes it.
+    for evenly in [true, false] {
+        let count: u64 = load.count
+        for i in 0u64..outs.len() {
+            let part: u64 = if evenly { least(share(count, outs.len(), i), load.count) } else { load.count }
+            let to: Pos = g.graph.nodes[outs[(turn + i) % outs.len()]].pos
+            load.count = minus(load.count, port_pass(mut g, to, mode, Load { count: part, ..load }))
+        }
+    }
+    let sent: u64 = before - load.count
+    if sent > 0u64 && mode == TunnelMode.Energy {
+        let state: u64 = g.graph.nets[g.graph.nodes[at].net].state
+        let _: u64 = g.drain(state, g.graph.tuning.toll(sent))
+    }
+    g.graph.nodes[at].end.load = if load.count == 0u64 { Load.none() } else { load }
+    g.graph.nodes[at].end.sent = sent
+    if sent > 0u64 {
+        g.graph.nodes[at].end.turn = turn + 1u64
+    }
+    let room: u64 = if outs.is_empty() || load.count > 0u64 {
+        0u64
+    } else {
+        match mode {
+            .Channels => 0u64,
+            .Items => TUNNEL_ITEMS,
+            .Fluids => TUNNEL_FLUID * FLUID_UNITS,
+            .Energy => {
+                let sum: u64 = 0u64
+                for o in outs {
+                    sum = least(sum + power_room(g.graph.nodes[o].pos), POWER_RATE_MAX)
+                }
+                sum
+            }
+        }
+    }
+    g.graph.nodes[at].end.wired = port_offer(pos, mode, room)
+    arrived || sent > 0u64
+}
+
+/// Runs every item, fluid and energy tunnel for one tick, and clears up behind those that are
+/// gone or changed.
+pub fn Live.run_tunnels(mut live: Live) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for r in std.mem.replace<Vec<Remnant>>(mut live.grid.remnants, Vec.new<Remnant>()) {
+        let late: Load = port_empty(mut live.grid, r.pos, r.mode)
+        port_close(r.pos, r.mode)
+        // Items fall to the ground. Fluid and power that were on their way are gone, as they are
+        // when a tank is broken.
+        if r.mode == TunnelMode.Items {
+            live.grid.drop_stack(r.pos.block(), r.load.item, r.load.count)
+            live.grid.drop_stack(r.pos.block(), late.item, late.count)
+        }
+        live.dirty = true
+    }
+    for at in 0u64..live.grid.graph.nodes.len() {
+        if live.grid.graph.nodes[at].kind != Kind.Tunnel {
+            continue
+        }
+        let end: End = live.grid.graph.nodes[at].end
+        if end.mode != TunnelMode.Channels && !end.output && end.link != 0u32 {
+            if live.grid.run_input(at) {
+                live.dirty = true
+            }
+        }
+    }
+}

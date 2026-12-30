@@ -1,0 +1,41 @@
+namespace bloodnet
+
+test "the game's blocks are found by the number of their state" {
+    let a: Atlas = Atlas.new()
+    assert a.names.len() == 1311u64
+    assert a.path(0u32) == "air"
+    assert a.path(1u32) == "stone"
+    assert a.path(9u32) == "grass_block"
+    // chest[facing=west], as read in the game.
+    assert a.path(5556u32) == "chest"
+    assert a.label(5556u32) == "Chest"
+    assert a.path(GAME_STATES - 1u32) == a.names[1310u64]
+    assert a.bulk(0u32) == Bulk.Air
+    assert a.bulk(1u32) == Bulk.Cube
+    assert a.bulk(GAME_STATES + 5u32) == Bulk.Cube
+}
+
+test "doors and beds know where their other half is" {
+    let a: Atlas = Atlas.new()
+    // oak_door[facing=north,half=upper,...] comes first, half=lower eight states later.
+    assert a.path(7243u32) == "oak_door"
+    assert a.partner(7243u32) == FACE_DOWN
+    assert a.partner(7251u32) == FACE_UP
+    // red_bed[facing=north,occupied=true,part=head], then part=foot.
+    assert a.path(2254u32) == "red_bed"
+    assert a.partner(2254u32) == FACE_SOUTH
+    assert a.partner(2255u32) == FACE_NORTH
+    assert a.partner(1u32) == SIDE_WHOLE
+    assert a.partner(5556u32) == SIDE_WHOLE
+}
+
+test "what a player cannot take is never moved" {
+    let a: Atlas = Atlas.new()
+    let refused: u64 = 0u64
+    for i in 0u64..a.names.len() {
+        if a.bulks[i] == Bulk.Refused {
+            refused = refused + 1u64
+        }
+    }
+    assert refused == 16u64
+}

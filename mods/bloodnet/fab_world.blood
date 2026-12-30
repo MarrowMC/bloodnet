@@ -1,0 +1,233 @@
+namespace bloodnet
+
+// Where a fabrication line and a Mask Writer meet the world: which way a new machine looks, when a line is lit,
+// and what goes from them to the blocks beside them.
+
+/// True when the machine at node `at` shows that it runs: its line has all its machines, a channel and energy, and it
+/// is one of those that work.
+/// Whether there is anything to do makes no difference, so it does not blink between two wafers.
+pub fn Grid.machine_lit(g: Grid, at: u64) -> bool {
+    if g.fabs.line_of.lookup(g.graph.nodes[at].pos) is .Some(l) {
+        g.line_lit(l) && g.fabs.lines[l].runs(g.fabs.lines[l].place_of(g.graph.nodes[at].pos))
+    } else {
+        false
+    }
+}
+
+/// Which way a machine looks that a player puts at `pos` while `front` is the side towards them. Beside a machine of a
+/// line, on its left or its right, it looks the way that one does, so that the two join. When there are several, one
+/// that looks at the player comes first, and then the one on the side `against`, which the player clicked.
+pub fn Graph.row_front(g: Graph, pos: Pos, front: u8, against: u8) -> u8 {
+    let best: u8 = SIDE_WHOLE
+    for face in [against, FACE_NORTH, FACE_SOUTH, FACE_WEST, FACE_EAST] {
+        let .Some(next) = g.find(pos.step(face)) else { continue }
+        let theirs: u8 = g.nodes[next].front
+        if !g.nodes[next].kind.in_line() || theirs == SIDE_WHOLE || (face != left_of(theirs) && face != face_opposite(left_of(theirs))) {
+            continue
+        }
+        if theirs == front {
+            return front
+        }
+        best = if best == SIDE_WHOLE { theirs } else { best }
+    }
+    if best == SIDE_WHOLE { front } else { best }
+}
+
+// ---------------------------------------------------------------- what goes in and comes out
+
+/// The slot of line `l` that the mask `item` goes into: the first free one. Nothing when all are taken, or when a mask
+/// of its design is in the line.
+pub fn Grid.mask_slot(g: Grid, l: u64, item: u64) -> Option<u64> {
+    let m: FabMask = g.fabs.book.mask_item(item)?
+    if m.fits != 0u8 {
+        return .None
+    }
+    let free: u64 = NONE
+    for i in 0u64..g.fabs.lines[l].masks.len() {
+        let there: u64 = g.fabs.lines[l].masks[i]
+        if there == 0u64 {
+            free = least(free, i)
+        } else if there == item || (if g.fabs.book.mask_item(there) is .Some(other) { other.design == m.design } else { false }) {
+            return .None
+        }
+    }
+    if free == NONE { .None } else { .Some(free) }
+}
+
+/// Puts up to `amount` of `item` into the line or the Mask Writer that the block at `node` is part of: ingredients and
+/// masks into a line, blanks and the circuits of the chosen design into a Mask Writer. Returns how many went in, or with `dry` how many would.
+pub fn Grid.fab_add(mut g: Grid, node: u64, item: u64, amount: u64, dry: bool) -> u64 {
+    if item == 0u64 || amount == 0u64 {
+        return 0u64
+    }
+    let pos: Pos = g.graph.nodes[node].pos
+    if g.fabs.desk_of.lookup(pos) is .Some(d) {
+        return g.desk_put(d, item, amount, dry)
+    }
+    let .Some(l) = g.fabs.line_of.lookup(pos) else { return 0u64 }
+    // Optics are changed by hand only: a pipe would swap them back and forth.
+    if !g.fabs.book.is_mask(item) {
+        return g.line_put(l, item, amount, dry)
+    }
+    let .Some(slot) = g.mask_slot(l, item) else { return 0u64 }
+    if dry || g.line_mask(l, slot, item) is .Some(_) { 1u64 } else { 0u64 }
+}
+
+/// Takes up to `amount` of `item` out of what the line or the Mask Writer at `node` has finished. Nothing else ever
+/// comes out this way. Returns how many came, or with `dry` how many would.
+pub fn Grid.fab_pull(mut g: Grid, node: u64, item: u64, amount: u64, dry: bool) -> u64 {
+    if item == 0u64 || amount == 0u64 {
+        return 0u64
+    }
+    let pos: Pos = g.graph.nodes[node].pos
+    if g.fabs.desk_of.lookup(pos) is .Some(d) {
+        return g.desk_pull(d, item, amount, dry)
+    }
+    let .Some(l) = g.fabs.line_of.lookup(pos) else { return 0u64 }
+    g.line_pull(l, item, amount, dry)
+}
+
+/// What the line or the Mask Writer at `node` has finished and what waits in it to be used, masks of a line left out.
+pub fn Grid.fab_holds(g: Grid, node: u64) -> (Vec<Stack>, Vec<Stack>) {
+    let pos: Pos = g.graph.nodes[node].pos
+    if g.fabs.desk_of.lookup(pos) is .Some(d) {
+        let waits: Vec<Stack> = if g.fabs.desks[d].blank.count == 0u64 { Vec.new<Stack>() } else { [g.fabs.desks[d].blank] }
+        waits.append_cloned(g.fabs.desks[d].parts)
+        return (g.fabs.desks[d].out.clone(), move waits)
+    }
+    let .Some(l) = g.fabs.line_of.lookup(pos) else { return (Vec.new<Stack>(), Vec.new<Stack>()) }
+    (g.fabs.lines[l].out.clone(), g.fabs.lines[l].stock.clone())
+}
+
+/// The machine that what is in the block at `node` belongs to, as an index in `Graph.nodes`: the Lithography Machine
+/// of its line, or the Mask Writer. `NONE` for a machine without a line.
+pub fn Grid.fab_head(g: Grid, node: u64) -> u64 {
+    let pos: Pos = g.graph.nodes[node].pos
+    if g.fabs.desk_of.contains(pos) {
+        return node
+    }
+    let .Some(l) = g.fabs.line_of.lookup(pos) else { return NONE }
+    g.graph.find(g.fabs.lines[l].pos) ?? NONE
+}
+
+/// True when `a` and `b` are the same block or in the same line: what goes into one can come out of the other.
+pub fn Grid.one_machine(g: Grid, a: Pos, b: Pos) -> bool {
+    a == b || (if g.fabs.line_of.lookup(a) is .Some(l) { g.fabs.line_of.lookup(b) == .Some(l) } else { false })
+}
+
+// ---------------------------------------------------------------- the blocks beside a line
+
+/// Ticks between two looks at what is beside a line.
+priv const SEND_EVERY: u64 = 5u64
+
+/// The Pattern Providers and Interfaces that touch the block at `pos`, with the side of theirs that does. Those whose
+/// network does not run are left out.
+priv fn Grid.helpers_at(g: Grid, pos: Pos) -> Vec<(u64, u8)> {
+    let out: Vec<(u64, u8)> = Vec.new<(u64, u8)>()
+    for face in 0u8..6u8 {
+        let .Some(node) = g.graph.nook_at(pos.step(face), face_opposite(face)) else { continue }
+        let kind: Kind = g.graph.nodes[node].kind
+        if (kind.is_provider() || kind.is_interface()) && g.state_of(node) != NONE {
+            out.push((node, face_opposite(face)))
+        }
+    }
+    out
+}
+
+/// Hands the dies that wait in lines to the Pattern Providers and Interfaces beside them, and takes what a line can use
+/// out of those Interfaces that are set to keep it. Returns true when anything went.
+///
+/// A Provider whose network waits for a die fetches it itself, see `Grid.fetch`. So that two networks on one line get
+/// what each of them ordered, as many dies as they wait for are left for that. The rest goes to the network the line is
+/// in, and to another one only if that has no Provider or Interface at the line.
+pub fn Grid.send_dies(mut g: Grid) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let any: bool = false
+    if g.still {
+        return false
+    }
+    for l in 0u64..g.fabs.lines.len() {
+        if (g.tick + l) % SEND_EVERY != 0u64 {
+            continue
+        }
+        let helpers: Vec<(u64, u8)> = Vec.new<(u64, u8)>()
+        for pos in g.fabs.lines[l].blocks {
+            for h in g.helpers_at(pos) {
+                helpers.push(h)
+            }
+        }
+        if helpers.is_empty() {
+            continue
+        }
+        any = g.hand_dies(l, helpers) || any
+        any = g.draw_feed(l, helpers) || any
+    }
+    any
+}
+
+/// Gives the dies of line `l` that nobody waits for to `helpers`.
+priv fn Grid.hand_dies(mut g: Grid, l: u64, helpers: Vec<(u64, u8)>) -> bool needs { marrow.WorldRead } {
+    let any: bool = false
+    let home: u64 = g.home_of(g.fabs.lines[l].pos)
+    let at_home: bool = false
+    for (node, _) in helpers {
+        at_home = at_home || g.state_of(node) == home
+    }
+    let from: Pos = g.fabs.lines[l].pos
+    for st in g.fabs.lines[l].out.clone() {
+        let kept: u64 = 0u64
+        let asked: Vec<u64> = Vec.new<u64>()
+        for (node, _) in helpers {
+            let state: u64 = g.state_of(node)
+            if g.graph.nodes[node].kind.is_provider() && !asked.contains(state) {
+                asked.push(state)
+                kept = kept + g.all_due(state).count(st.item)
+            }
+        }
+        let left: u64 = minus(st.count, kept)
+        for (node, face) in helpers {
+            if left == 0u64 || (at_home && g.state_of(node) != home) {
+                continue
+            }
+            let fits: u64 = g.nook_put(node, face, Stuff.Items, st.item, 0u32, left, true)
+            let sent: u64 = g.line_pull(l, st.item, fits, false)
+            if sent == 0u64 {
+                continue
+            }
+            let s: u64 = g.crafts.supply_of.lookup(g.graph.nodes[node].pos) ?? NONE
+            if s == NONE {
+                let _: u64 = g.nook_put(node, face, Stuff.Items, st.item, 0u32, sent, false)
+            } else {
+                g.crafts.supplies[s].back.add(st.item, sent)
+            }
+            g.result_out(from, st.item, sent, s)
+            left = left - sent
+            any = true
+        }
+    }
+    any
+}
+
+/// Moves what the Interfaces in `helpers` keep and line `l` has room for into the line. What only passes through an
+/// Interface on its way into the network stays there.
+priv fn Grid.draw_feed(mut g: Grid, l: u64, helpers: Vec<(u64, u8)>) -> bool {
+    let any: bool = false
+    let head: u64 = g.graph.find(g.fabs.lines[l].pos) ?? NONE
+    for (node, _) in helpers {
+        if !g.graph.nodes[node].kind.is_interface() {
+            continue
+        }
+        for slot in 0u64..SHELF_SLOTS {
+            let have: Stack = g.graph.nodes[node].shelf.have[slot]
+            if have.count == 0u64 || g.graph.nodes[node].shelf.much[slot] == 0u64 {
+                continue
+            }
+            let fits: u64 = g.fab_add(head, have.item, have.count, true)
+            let got: u64 = g.shelf_pull(node, slot, have.item, fits, false)
+            if got > 0u64 {
+                let _: u64 = g.fab_add(head, have.item, got, false)
+                any = true
+            }
+        }
+    }
+    any
+}

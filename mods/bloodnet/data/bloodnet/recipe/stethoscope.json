@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "F F",
+    "F F",
+    " I "
+  ],
+  "key": {
+    "F": "bloodnet:filament",
+    "I": "minecraft:iron_ingot"
+  },
+  "result": {
+    "id": "bloodnet:stethoscope",
+    "count": 1
+  }
+}

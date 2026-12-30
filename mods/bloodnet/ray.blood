@@ -1,0 +1,94 @@
+namespace bloodnet
+
+// The game tells a mod which block and which side were clicked, not where on the block. A cable
+// can carry something different on every face, so the exact spot is worked out here, from where
+// the player's eye is and which way it looks.
+
+/// A line of sight: where it starts, and a direction one block long.
+@derive(Copy)
+pub struct Ray {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub dx: f64
+    pub dy: f64
+    pub dz: f64
+}
+
+/// The line of sight of an eye at `(x, y, z)` turned `yaw` and `pitch` degrees, the way the game
+/// measures them.
+pub fn Ray.look(x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> Ray {
+    let to_rad: f32 = 0.017453292f32
+    let cp: f32 = std.f32.cos(pitch * to_rad)
+    Ray {
+        x
+        y
+        z
+        dx: (-std.f32.sin(yaw * to_rad) * cp).to_f64()
+        dy: (-std.f32.sin(pitch * to_rad)).to_f64()
+        dz: (std.f32.cos(yaw * to_rad) * cp).to_f64()
+    }
+}
+
+/// A box inside a block, in pixels: 16 to a block.
+@derive(Copy, Eq)
+pub struct Cuboid {
+    pub x0: i16
+    pub y0: i16
+    pub z0: i16
+    pub x1: i16
+    pub y1: i16
+    pub z1: i16
+}
+
+/// Builds a box from its lowest and highest corner.
+pub fn Cuboid.of(x0: i16, y0: i16, z0: i16, x1: i16, y1: i16, z1: i16) -> Cuboid {
+    Cuboid { x0, y0, z0, x1, y1, z1 }
+}
+
+/// This box, built for the north face, moved to `face`.
+pub fn Cuboid.on(c: Cuboid, face: u8) -> Cuboid {
+    if face == FACE_NORTH {
+        c
+    } else if face == FACE_SOUTH {
+        Cuboid.of(16i16 - c.x1, c.y0, 16i16 - c.z1, 16i16 - c.x0, c.y1, 16i16 - c.z0)
+    } else if face == FACE_WEST {
+        Cuboid.of(c.z0, c.y0, 16i16 - c.x1, c.z1, c.y1, 16i16 - c.x0)
+    } else if face == FACE_EAST {
+        Cuboid.of(16i16 - c.z1, c.y0, c.x0, 16i16 - c.z0, c.y1, c.x1)
+    } else if face == FACE_UP {
+        Cuboid.of(16i16 - c.x1, 16i16 - c.z1, 16i16 - c.y1, 16i16 - c.x0, 16i16 - c.z0, 16i16 - c.y0)
+    } else {
+        Cuboid.of(c.x0, c.z0, 16i16 - c.y1, c.x1, c.z1, 16i16 - c.y0)
+    }
+}
+
+/// How far a ray runs along one axis before it enters and leaves a slab. Entering after leaving
+/// means it never crosses.
+priv fn slab(from: f64, step: f64, lo: f64, hi: f64) -> (f64, f64) {
+    let far: f64 = 1.0e9f64
+    if step < 1.0e-9f64 && step > -1.0e-9f64 {
+        return if from >= lo && from <= hi { (-far, far) } else { (far, -far) }
+    }
+    let a: f64 = (lo - from) / step
+    let b: f64 = (hi - from) / step
+    if a < b { (a, b) } else { (b, a) }
+}
+
+/// How many blocks along the ray the box `c` of the block at `pos` is met, if it is at all.
+pub fn Ray.meets(r: Ray, pos: Pos, c: Cuboid) -> Option<f64> {
+    let px: f64 = 0.0625f64
+    let (bx, by, bz): (f64, f64, f64) = (pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64())
+    let (x0, x1): (f64, f64) = slab(r.x, r.dx, bx + c.x0.to_f64() * px, bx + c.x1.to_f64() * px)
+    let (y0, y1): (f64, f64) = slab(r.y, r.dy, by + c.y0.to_f64() * px, by + c.y1.to_f64() * px)
+    let (z0, z1): (f64, f64) = slab(r.z, r.dz, bz + c.z0.to_f64() * px, bz + c.z1.to_f64() * px)
+    let enter: f64 = 0.0f64
+    for v in [x0, y0, z0] {
+        if v > enter { enter = v }
+    }
+    let leave: f64 = 1.0e9f64
+    for v in [x1, y1, z1] {
+        if v < leave { leave = v }
+    }
+    if enter > leave { .None } else { .Some(enter) }
+}

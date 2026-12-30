@@ -1,0 +1,93 @@
+namespace bloodnet
+
+// Dyed cables. Each of the sixteen colours of each cable is a block and an item of its own, and
+// the network knows the colour as `Node.tint`.
+
+/// What an item or a block of bloodnet is: its kind and, for a cable, its colour.
+@derive(Copy, Eq, Hash)
+pub struct Ware {
+    pub kind: Kind
+    /// A dye number, or `TINT_PLAIN`.
+    pub tint: u8
+}
+
+/// The five kinds of cable.
+pub fn cable_kinds() -> Vec<Kind> {
+    let out: Vec<Kind> = Vec.new<Kind>()
+    for k in all_kinds() {
+        if k.is_cable() {
+            out.push(k)
+        }
+    }
+    out
+}
+
+priv fn dyed_path(dye: Dye, path: str) -> str {
+    "${dye.path}_dyed_${path}"
+}
+
+/// Registry path of this kind in one colour.
+pub fn Kind.path_in(k: Kind, tint: u8) -> str {
+    if tint >= TINT_COUNT || !k.is_cable() { k.path() } else { dyed_path(all_dyes()[tint.to_u64()], k.path()) }
+}
+
+/// Name of this kind in one colour, as players see it.
+pub fn Kind.label_in(k: Kind, tint: u8) -> str {
+    if tint >= TINT_COUNT || !k.is_cable() { k.label() } else { "${all_dyes()[tint.to_u64()].name} ${k.label()}" }
+}
+
+/// Everything that comes in a colour, in every colour.
+pub fn dyed_wares() -> Vec<Ware> {
+    let out: Vec<Ware> = Vec.new<Ware>()
+    for kind in cable_kinds() {
+        for tint in 0u8..TINT_COUNT {
+            out.push(Ware { kind, tint })
+        }
+    }
+    out
+}
+
+/// The look of every block bloodnet registers but the stand-ins. A dyed cable differs from the
+/// cable it comes from in name and picture only.
+pub fn block_looks() -> Vec<BlockLook> {
+    let out: Vec<BlockLook> = all_looks()
+    let dyes: Vec<Dye> = all_dyes()
+    let cables: Vec<Kind> = cable_kinds()
+    for look in all_looks() {
+        for k in cables {
+            if k.path() == look.path {
+                for dye in dyes {
+                    out.push(BlockLook { path: dyed_path(dye, look.path), ..look })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What the block or item with the id hash `hash` is, if it is one of bloodnet's.
+pub fn ware_of_hash(hash: u64) -> Option<Ware> {
+    if hash == 0u64 {
+        return .None
+    }
+    for kind in all_kinds() {
+        if id_of(kind.path()) == hash {
+            return .Some(Ware { kind, tint: TINT_PLAIN })
+        }
+    }
+    let dyes: Vec<Dye> = all_dyes()
+    for kind in cable_kinds() {
+        let path: str = kind.path()
+        for tint in 0u8..TINT_COUNT {
+            if id_of(dyed_path(dyes[tint.to_u64()], path)) == hash {
+                return .Some(Ware { kind, tint })
+            }
+        }
+    }
+    .None
+}
+
+/// The colour of a light in a cable of this colour: the network's red when it has none.
+pub fn tint_light(tint: u8) -> u32 {
+    if tint >= TINT_COUNT { 0xE82C3EFFu32 } else { all_dyes()[tint.to_u64()].light }
+}

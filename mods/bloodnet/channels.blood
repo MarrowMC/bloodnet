@@ -1,0 +1,122 @@
+namespace bloodnet
+
+// Channels work as they do in AE2. Each device takes one along its whole route to the
+// Controller, every block on the way can pass on only so many, and a device that finds its
+// route full does not work. A network without a Controller has eight for all its devices, and
+// when it has more devices than that, none of them work.
+
+/// Gives the block at `node` a channel if it needs one and its route has one left.
+pub fn Graph.serve(mut g: Graph, mut net: Net, node: u64) {
+    if g.nodes[node].fed {
+        return
+    }
+    net.wanted = net.wanted + 1u64
+    let nested: bool = g.carries_channels(node)
+    let at: u64 = node
+    while at != NONE && g.nodes[at].kind != Kind.Heart {
+        if at_limit(g.nodes[at].channels, g.tuning.channels_of(g.nodes[at].kind)) {
+            return
+        }
+        // The channel of a channel tunnel cannot pass through another one.
+        if g.nodes[at].leap is .Some(leap) {
+            if nested || g.leap_full(leap) {
+                return
+            }
+        }
+        at = g.nodes[at].parent
+    }
+    at = node
+    while at != NONE && g.nodes[at].kind != Kind.Heart {
+        g.nodes[at].channels = g.nodes[at].channels + 1u64
+        if g.nodes[at].leap is .Some(leap) {
+            g.leap_add(leap)
+        }
+        at = g.nodes[at].parent
+    }
+    net.channels = net.channels + 1u64
+    g.feed(node)
+}
+
+/// Gives every device of a network without a Controller its channel, or none of them.
+pub fn Graph.serve_ad_hoc(mut g: Graph, mut net: Net, members: Vec<u64>) {
+    for m in members {
+        if !g.nodes[m].fed {
+            net.wanted = net.wanted + 1u64
+            if !(g.carries_channels(m) && g.leaps(m)) {
+                g.feed(m)
+            }
+        }
+    }
+    if g.tuning.ad_hoc() == 0u64 || net.wanted <= g.tuning.ad_hoc() {
+        net.channels = net.wanted
+    } else {
+        for m in members {
+            g.nodes[m].fed = g.nodes[m].kind.need() == Need.None
+        }
+    }
+    for m in members {
+        g.nodes[m].channels = net.channels
+    }
+}
+
+/// Marks the block at `node` as served, and with it the blocks that share its channel.
+priv fn Graph.feed(mut g: Graph, node: u64) {
+    g.nodes[node].fed = true
+    let need: Need = g.nodes[node].kind.need()
+    if need == Need.Line {
+        for left in [true, false] {
+            let next: u64 = g.line_beside(node, left)
+            while next != NONE && !g.nodes[next].fed {
+                g.nodes[next].fed = true
+                next = g.line_beside(next, left)
+            }
+        }
+        return
+    }
+    if !(need is .Cpu | .Pylon) {
+        return
+    }
+    let queue: Vec<u64> = [node]
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let here: Pos = g.nodes[queue[head]].pos
+        head = head + 1u64
+        for face in 0u8..6u8 {
+            let .Some(next) = g.index.lookup(here.step(face)) else { continue }
+            if !g.nodes[next].fed && g.nodes[next].kind.need() == need {
+                g.nodes[next].fed = true
+                queue.push(next)
+            }
+        }
+    }
+}
+
+/// Adds what the channels of `net` cost: 1/128 BU a tick for every block each one passes.
+pub fn Graph.charge_channels(g: Graph, mut net: Net, members: Vec<u64>) {
+    let passes: u64 = 0u64
+    for m in members {
+        passes = passes + g.nodes[m].channels
+    }
+    net.draw = net.draw + passes * MILLI / 128u64
+}
+
+/// Counts `amount` items as moved between the device at `node` and the root of its network, for
+/// the diagnostics.
+pub fn Graph.note_passed(mut g: Graph, node: u64, amount: u64) {
+    if amount == 0u64 {
+        return
+    }
+    let at: u64 = node
+    while at != NONE {
+        g.nodes[at].passed = g.nodes[at].passed + amount
+        at = g.nodes[at].parent
+    }
+}
+
+/// Starts a new tick: folds the last tick's traffic into the smoothed rate of every block.
+pub fn Graph.begin_tick(mut g: Graph) {
+    for i in 0u64..g.nodes.len() {
+        g.nodes[i].rate = (g.nodes[i].rate * 7u64 + g.nodes[i].passed * MILLI) / 8u64
+        g.nodes[i].passed = 0u64
+    }
+}

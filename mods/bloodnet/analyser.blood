@@ -1,0 +1,225 @@
+namespace bloodnet
+
+// What the analyser remembers between frames: which page, layer and view are open, where the
+// map is, and what is selected. The selection outlives the screen, because it is also marked in
+// the world.
+
+/// The pages of the analyser.
+@derive(Copy, Eq)
+pub enum Page {
+    Map,
+    Timeline,
+    Problems,
+}
+
+/// Every page, in order.
+pub fn all_pages() -> Vec<Page> {
+    [Page.Map, Page.Timeline, Page.Problems]
+}
+
+pub fn Page.label(p: Page) -> str {
+    match p {
+        .Map => "Map",
+        .Timeline => "Timeline",
+        .Problems => "Problems",
+    }
+}
+
+/// Interface pixels one block takes up at each step of the zoom.
+pub fn zoom_steps() -> Vec<f32> {
+    [1.0f32, 1.5f32, 2.0f32, 2.5f32, 3.0f32, 3.5f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 10.0f32, 12.0f32, 14.0f32, 16.0f32, 20.0f32, 24.0f32, 32.0f32]
+}
+
+/// The zoom at which a single block can be told from its neighbours: 8 pixels to a block.
+pub const SHOW_ZOOM: u64 = 10u64
+
+/// The mouse as a drag began, and where the map was.
+@derive(Copy)
+pub struct Grab {
+    pub mx: f32
+    pub my: f32
+    pub cu: f32
+    pub cv: f32
+}
+
+pub struct Analyser {
+    pub page: Page
+    pub layer: Layer
+    pub view: View
+    pub reach: Reach
+    /// Step of the zoom.
+    pub zoom: u64
+    /// The point of the map in the middle of the screen.
+    pub cu: f32
+    pub cv: f32
+    /// The map is to be fitted to the screen, or moved to the selected block, when it is drawn.
+    pub want_fit: bool
+    pub want_show: bool
+    /// The selected block is to be kept in sight, because the map got narrower.
+    pub want_see: bool
+    /// The selected block, which may be gone by now.
+    pub picked: Option<Pos>
+    pub grab: Option<Grab>
+    /// True once the mouse moved far enough for a press to be a drag.
+    pub dragged: bool
+    pub sheet: Sheet
+    pub pixels: Pixels
+    /// How tall the details panel was when it was last drawn.
+    pub tall: f32
+    /// True while the Network Tool is in the player's hand.
+    pub tool: bool
+    /// True while the panel with every figure of the network is open.
+    pub facts: bool
+    /// Where the middle of the map was on the screen when it was last drawn; 0 before that.
+    pub mid: f32
+}
+
+pub fn Analyser.new() -> Analyser {
+    Analyser {
+        page: Page.Map
+        layer: Layer.Health
+        view: View.Top
+        reach: Reach.Minute
+        zoom: SHOW_ZOOM
+        cu: 0.0f32
+        cv: 0.0f32
+        want_fit: true
+        want_show: false
+        want_see: false
+        picked: .None
+        grab: .None
+        dragged: false
+        sheet: Sheet.new()
+        pixels: Pixels.new()
+        tall: 0.0f32
+        tool: false
+        facts: false
+        mid: 0.0f32
+    }
+}
+
+/// Interface pixels one block takes up now.
+pub fn Analyser.span(a: Analyser) -> f32 {
+    zoom_steps()[a.zoom]
+}
+
+/// Chooses the largest step of the zoom at which the whole map fits in `w` by `h`, and puts its
+/// middle in the middle. Above and below, some room stays free for names.
+pub fn Analyser.fit(mut a: Analyser, w: f32, h: f32) {
+    let steps: Vec<f32> = zoom_steps()
+    let du: f32 = a.sheet.u1 - a.sheet.u0 + 1.6f32
+    let dv: f32 = a.sheet.v1 - a.sheet.v0 + 1.6f32
+    a.zoom = 0u64
+    for i in 0u64..steps.len() {
+        // The largest steps are for looking closer; a small network does not need them.
+        if steps[i] <= 24.0f32 && du * steps[i] <= w && dv * steps[i] <= h - 20.0f32 {
+            a.zoom = i
+        }
+    }
+    a.cu = (a.sheet.u0 + a.sheet.u1) * 0.5f32
+    a.cv = (a.sheet.v0 + a.sheet.v1) * 0.5f32
+}
+
+/// Zooms in or out by `steps`, keeping the point `(px, py)` from the middle of the map in place.
+pub fn Analyser.zoom_by(mut a: Analyser, steps: i32, px: f32, py: f32) {
+    let was: f32 = a.span()
+    let last: i32 = zoom_steps().len().to_i32() - 1i32
+    let to: i32 = a.zoom.to_i32() + steps
+    a.zoom = (if to < 0i32 { 0i32 } else if to > last { last } else { to }).to_u64()
+    let now: f32 = a.span()
+    a.cu = a.cu + px / was - px / now
+    a.cv = a.cv + py / was - py / now
+}
+
+/// Selects the block at `pos` and turns to it on the map.
+pub fn Analyser.show(mut a: Analyser, pos: Pos) {
+    a.picked = .Some(pos)
+    a.page = Page.Map
+    a.want_show = true
+}
+
+/// Goes to another view. The map is fitted again, because the views have nothing in common.
+pub fn Analyser.look(mut a: Analyser, v: View) {
+    if a.view != v {
+        a.view = v
+        a.want_fit = true
+    }
+}
+
+/// Selects what lies under a point of the map: the nearest block, or, when that one is selected
+/// already, the next one under the same point. Nothing there takes the selection away.
+pub fn Analyser.pick(mut a: Analyser, s: Scan, u: f32, v: f32, reach: f32) {
+    let found: Vec<u64> = a.sheet.near(s, u, v, reach)
+    if found.is_empty() {
+        a.picked = .None
+        return
+    }
+    let at: u64 = 0u64
+    if a.picked is .Some(pos) {
+        for i in 0u64..found.len() {
+            if s.spots[found[i]].pos == pos {
+                at = (i + 1u64) % found.len()
+            }
+        }
+    }
+    a.picked = .Some(s.spots[found[at]].pos)
+}
+
+/// Turns the analyser to the network of the block at `pos`.
+pub fn Live.point_analyser(mut live: Live, pos: Pos) {
+    let before: u64 = live.scan.state
+    live.scan.anchor = .Some(pos)
+    if live.grid.graph.find(pos) is .Some(node) {
+        if live.grid.graph.nodes[node].home != before {
+            // Another network: nothing that was set up for the last one fits it.
+            live.analyser.want_fit = true
+            live.analyser.picked = .None
+        }
+    }
+}
+
+/// The item in the hand of the player at the screen, or 0.
+priv fn held_now() -> u64 needs { marrow.WorldRead } {
+    let ids: [u32; 1] = [0u32; 1]
+    if marrow.WorldRead.player_list(mut ids) == 0u32 {
+        return 0u64
+    }
+    held_of(marrow.WorldRead.player_slot_get(ids[0], marrow.WorldRead.player_selected_slot(ids[0].to_u64()).to_u16())).item
+}
+
+/// Keeps the copy of the network going while somebody looks: with the tool in hand, or with the
+/// analyser open. Everything else about it rests.
+pub fn Live.run_analyser(mut live: Live) needs { marrow.WorldRead } {
+    let tool: bool = held_now() == id_of("stethoscope")
+    live.analyser.tool = tool
+    if tool || live.screen == Screen.Analyser {
+        live.scan.run(mut live.grid)
+    } else {
+        live.scan.stop(mut live.grid)
+    }
+}
+
+/// The Network Tool used in the air opens the analyser on the network it was last pointed at.
+/// With sneak held it goes to the next layer instead.
+pub fn Live.use_tool(mut live: Live, ev: marrow.EventContext) {
+    if ev.hand != 0u8 || live.screen != Screen.Closed {
+        return
+    }
+    if (ev.flags & 1u32) != 0u32 {
+        live.analyser.layer = live.analyser.layer.after()
+        return
+    }
+    if live.want_open {
+        // It was used on one of our blocks, which has asked for the screen already.
+        return
+    }
+    let .Some(pos) = live.scan.home(live.grid) else {
+        live.say("Point the Network Tool at a bloodnet block first.")
+        return
+    }
+    live.want_open = true
+    live.want_info = true
+    live.want_pos = pos
+    live.want_player = ev.player_id
+    live.want_tick = live.grid.tick
+}

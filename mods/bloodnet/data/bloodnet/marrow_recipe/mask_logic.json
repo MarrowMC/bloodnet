@@ -1,0 +1,10 @@
+{
+  "type": "bloodnet:mask",
+  "design": "bloodnet:logic",
+  "blank": "bloodnet:blank_mask",
+  "lays": "minecraft:redstone",
+  "result": {
+    "id": "bloodnet:mask_logic",
+    "count": 1
+  }
+}

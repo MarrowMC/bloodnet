@@ -1,0 +1,171 @@
+namespace bloodnet
+
+priv fn tp(x: i32, y: i32, z: i32) -> Pos {
+    Pos.at(0i32, x, y, z)
+}
+
+priv fn cable(mut g: Graph, x: i32, tint: u8) {
+    assert g.add(tp(x, 64i32, 0i32), Kind.Vein)
+    g.nodes[g.nodes.len() - 1u64].tint = tint
+}
+
+test "blocks that touch are one network, with or without a Controller" {
+    let g: Graph = Graph.new()
+    assert g.add(tp(1i32, 64i32, 0i32), Kind.Vein)
+    assert g.add(tp(2i32, 64i32, 0i32), Kind.Vein)
+    assert g.add(tp(2i32, 65i32, 0i32), Kind.Drive)
+    assert g.add(tp(9i32, 64i32, 0i32), Kind.EnergyCell)
+    assert !g.add(tp(1i32, 64i32, 0i32), Kind.Artery)
+    g.rebuild()
+    assert g.nets.len() == 2u64
+    assert g.nets[0u64].size == 3u64 && g.nets[0u64].hearts == 0u64
+    assert g.nets[0u64].root_pos == tp(1i32, 64i32, 0i32)
+    assert g.nets[1u64].size == 1u64
+    let .Some(drive) = g.find(tp(2i32, 65i32, 0i32)) else { assert false; return }
+    assert g.nodes[drive].depth == 2u32
+    assert g.nodes[g.nodes[drive].parent].pos == tp(2i32, 64i32, 0i32)
+    assert g.online(drive)
+    // With a Controller, every route leads there.
+    assert g.add(tp(3i32, 64i32, 0i32), Kind.Heart)
+    g.rebuild()
+    assert g.nets[0u64].root_pos == tp(3i32, 64i32, 0i32)
+    assert g.nets[0u64].hearts == 1u64 && g.nets[0u64].max_depth == 2u32
+}
+
+test "breaking a cable splits the network and removal keeps the index right" {
+    let g: Graph = Graph.new()
+    assert g.add(tp(0i32, 64i32, 0i32), Kind.Heart)
+    assert g.add(tp(1i32, 64i32, 0i32), Kind.Vein)
+    assert g.add(tp(2i32, 64i32, 0i32), Kind.Vein)
+    assert g.add(tp(3i32, 64i32, 0i32), Kind.Drive)
+    g.rebuild()
+    assert g.nets.len() == 1u64
+    assert g.remove(tp(1i32, 64i32, 0i32)) == .Some(Kind.Vein)
+    assert g.remove(tp(1i32, 64i32, 0i32)) == Option<Kind>.None
+    assert g.dirty
+    g.rebuild()
+    assert g.nets.len() == 2u64
+    assert g.nets[0u64].size == 1u64
+    let .Some(drive) = g.find(tp(3i32, 64i32, 0i32)) else { assert false; return }
+    assert g.nodes[drive].kind == Kind.Drive
+    assert g.nodes[drive].slots.len() == DRIVE_SLOTS
+}
+
+test "Controller blocks that touch are one Controller" {
+    let g: Graph = Graph.new()
+    for x in 0i32..7i32 {
+        assert g.add(tp(x, 64i32, 0i32), Kind.Heart)
+    }
+    g.rebuild()
+    assert g.nets.len() == 1u64
+    assert g.nets[0u64].hearts == 7u64
+    assert g.nets[0u64].fault == HeartFault.None
+    assert g.nets[0u64].energy_cap == 7u64 * 8000u64 * MILLI
+    assert g.nets[0u64].draw == 7u64 * 6000u64
+    // An eighth in a row is too long.
+    assert g.add(tp(7i32, 64i32, 0i32), Kind.Heart)
+    g.rebuild()
+    assert g.nets[0u64].fault == HeartFault.TooLarge
+    assert !g.online(0u64)
+}
+
+test "a Controller must not cross itself, nor share its network with another" {
+    let g: Graph = Graph.new()
+    for x in 0i32..3i32 {
+        assert g.add(tp(x, 64i32, 0i32), Kind.Heart)
+    }
+    // A corner is fine: the middle block has two neighbours along one axis only.
+    assert g.add(tp(1i32, 65i32, 0i32), Kind.Heart)
+    g.rebuild()
+    assert g.nets[0u64].fault == HeartFault.None
+    assert g.add(tp(1i32, 63i32, 0i32), Kind.Heart)
+    g.rebuild()
+    assert g.nets[0u64].fault == HeartFault.Crossed
+
+    let two: Graph = Graph.new()
+    assert two.add(tp(0i32, 64i32, 0i32), Kind.Heart)
+    cable(mut two, 1i32, TINT_PLAIN)
+    assert two.add(tp(2i32, 64i32, 0i32), Kind.Heart)
+    two.rebuild()
+    assert two.nets.len() == 1u64
+    assert two.nets[0u64].fault == HeartFault.Split
+    assert !two.online(1u64)
+}
+
+test "dyed cables join their own colour and plain ones" {
+    let g: Graph = Graph.new()
+    cable(mut g, 0i32, 14u8)
+    cable(mut g, 1i32, 14u8)
+    cable(mut g, 2i32, 3u8)
+    cable(mut g, 3i32, TINT_PLAIN)
+    cable(mut g, 4i32, 14u8)
+    g.rebuild()
+    assert g.nets.len() == 2u64
+    assert g.nets[0u64].size == 2u64
+    assert g.nets[1u64].size == 3u64
+    // A machine takes a cable of any colour.
+    assert g.recast(tp(1i32, 64i32, 0i32), Kind.Vein, TINT_PLAIN)
+    g.rebuild()
+    assert g.nets.len() == 1u64
+}
+
+test "parts share a cable's block and take up its faces" {
+    let g: Graph = Graph.new()
+    let at: Pos = tp(0i32, 64i32, 0i32)
+    assert !g.add(at.on(FACE_UP), Kind.Console)
+    cable(mut g, 0i32, TINT_PLAIN)
+    cable(mut g, 1i32, TINT_PLAIN)
+    assert g.add(at.on(FACE_UP), Kind.Console)
+    assert g.add(at.on(FACE_NORTH), Kind.Intake)
+    assert !g.add(at.on(FACE_NORTH), Kind.Outlet)
+    // A block cannot take a part's place, nor a part a block's.
+    assert !g.add(at.on(FACE_SOUTH), Kind.Vein)
+    assert !g.add(tp(5i32, 64i32, 0i32), Kind.Console)
+    g.rebuild()
+    assert g.nets.len() == 1u64 && g.nets[0u64].size == 4u64
+    let .Some(part) = g.find(at.on(FACE_UP)) else { assert false; return }
+    assert g.nodes[g.nodes[part].parent].pos == at
+    assert g.nodes[part].depth == 1u32
+    // The cable cannot go while parts are on it, but can become another cable.
+    assert g.remove(at) is .None
+    assert g.recast(at, Kind.Vein, 5u8)
+    assert g.part_on(0u64, FACE_UP) == part
+    // An anchor on the side of the next cable cuts the two apart.
+    assert g.add(at.on(FACE_EAST), Kind.Anchor)
+    g.rebuild()
+    assert g.nets.len() == 2u64
+    assert g.remove(at.on(FACE_EAST)) == .Some(Kind.Anchor)
+    g.rebuild()
+    assert g.nets.len() == 1u64
+}
+
+test "a toggle bus opens and closes a connection" {
+    let g: Graph = Graph.new()
+    cable(mut g, 0i32, TINT_PLAIN)
+    cable(mut g, 1i32, TINT_PLAIN)
+    assert g.add(tp(0i32, 64i32, 0i32).on(FACE_EAST), Kind.Toggle)
+    g.rebuild()
+    assert g.nets.len() == 2u64
+    g.nodes[2u64].open = true
+    g.rebuild()
+    assert g.nets.len() == 1u64
+    assert g.remove(tp(0i32, 64i32, 0i32).on(FACE_EAST)) == .Some(Kind.Toggle)
+    // Without a signal, the inverted one lets the connection through.
+    assert g.add(tp(1i32, 64i32, 0i32).on(FACE_WEST), Kind.ToggleInverted)
+    g.rebuild()
+    assert g.nets.len() == 1u64
+}
+
+test "a shunt joins one network and never bridges two" {
+    let g: Graph = Graph.new()
+    assert g.add(tp(0i32, 64i32, 0i32), Kind.Heart)
+    assert g.add(tp(1i32, 64i32, 0i32), Kind.Shunt)
+    assert g.add(tp(2i32, 64i32, 0i32), Kind.Shunt)
+    assert g.add(tp(3i32, 64i32, 0i32), Kind.Heart)
+    g.rebuild()
+    assert g.nets.len() == 2u64
+    assert g.nets[0u64].fault == HeartFault.None
+    let .Some(a) = g.find(tp(1i32, 64i32, 0i32)) else { assert false; return }
+    let .Some(b) = g.find(tp(2i32, 64i32, 0i32)) else { assert false; return }
+    assert g.nodes[a].net != g.nodes[b].net
+}

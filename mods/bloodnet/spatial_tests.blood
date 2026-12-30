@@ -1,0 +1,431 @@
+namespace bloodnet
+
+priv fn pylon(mut g: Grid, x: i32, y: i32, z: i32) {
+    assert g.place(Pos.at(0i32, x, y, z), Kind.SpatialPylon)
+}
+
+/// Three lines of pylons from one corner round an inside of `n` blocks a side, and a port.
+priv fn corner(mut g: Grid, n: i32) {
+    for i in 0i32..n + 2i32 {
+        pylon(mut g, i, 0i32, 0i32)
+        if i > 0i32 {
+            pylon(mut g, 0i32, i, 0i32)
+            pylon(mut g, 0i32, 0i32, i)
+        }
+    }
+}
+
+test "three lines of pylons frame the box between them" {
+    let g: Grid = Grid.unmetered()
+    corner(mut g, 3i32)
+    let f: PylonFrame = g.graph.frame(0u64)
+    assert f.fault == FrameFault.None
+    assert f.inner == Bounds { dim: 0i32, x: 1i32, y: 1i32, z: 1i32, w: 3i32, h: 3i32, d: 3i32 }
+    assert f.pylons == 13u64
+    // 4 x 4 x 4 between the outermost pylons: 48 * 3 / 8.
+    assert f.wanted == 18u64
+    assert f.efficiency() == 722u64
+}
+
+test "pylons that do not frame a box say so" {
+    let g: Grid = Grid.unmetered()
+    let port: Pos = Pos.at(0i32, -1i32, 0i32, 0i32)
+    assert g.place(port, Kind.SpatialPort)
+    assert g.graph.frame(0u64).fault == FrameFault.Missing
+    corner(mut g, 3i32)
+    assert g.graph.frame(0u64).fault == FrameFault.None
+    // A cable to a pylon in the middle of the box.
+    for i in 1i32..3i32 {
+        assert g.place(Pos.at(0i32, 0i32, i, 1i32), Kind.Vein)
+    }
+    pylon(mut g, 1i32, 2i32, 1i32)
+    assert g.graph.frame(0u64).fault == FrameFault.Inside { at: Pos.at(0i32, 1i32, 2i32, 1i32) }
+    let flat: Grid = Grid.unmetered()
+    for i in 0i32..4i32 {
+        pylon(mut flat, i, 0i32, 0i32)
+    }
+    assert flat.graph.frame(0u64).fault == FrameFault.Flat
+}
+
+test "a pylon on its own is named" {
+    let g: Grid = Grid.unmetered()
+    corner(mut g, 3i32)
+    assert g.place(Pos.at(0i32, 1i32, 4i32, 0i32), Kind.Vein)
+    pylon(mut g, 2i32, 4i32, 0i32)
+    assert g.graph.frame(0u64).fault == FrameFault.Lone { at: Pos.at(0i32, 2i32, 4i32, 0i32) }
+}
+
+test "a bigger piece costs more, and so do too few pylons" {
+    let small: Bounds = Bounds { w: 1i32, h: 1i32, d: 1i32, ..Bounds.none() }
+    let large: Bounds = Bounds { w: 16i32, h: 16i32, d: 16i32, ..Bounds.none() }
+    assert Tuning.usual().move_cost_of(small, 1000u64) == 10000u64 * MILLI
+    assert Tuning.usual().move_cost_of(large, 1000u64) == 6141250u64 * MILLI
+    assert Tuning.usual().move_cost_of(large, 500u64) > 10u64 * Tuning.usual().move_cost_of(large, 1000u64)
+    // The largest cell with the fewest pylons still fits the numbers.
+    let most_of_all: Bounds = Bounds { w: 128i32, h: 128i32, d: 128i32, ..Bounds.none() }
+    assert Tuning.usual().move_cost_of(most_of_all, 0u64) > Tuning.usual().move_cost_of(most_of_all, 1000u64)
+    assert Tuning.usual().move_cost_of(most_of_all, 0u64) < 0xFFFF_FFFF_FFFF_FFFFu64 / 1000u64
+}
+
+test "no piece is stored so near to the desk that the game cannot let go of it" {
+    let s: Spatial = Spatial.new()
+    let desk: Pos = desk_corner()
+    for _ in 0u64..5u64 {
+        assert plot_corner(0i32, s.new_plot(0i32)).x / 16i32 - desk.x / 16i32 > 13i32
+    }
+    // The row behind it, too.
+    s.plots[0u64] = STRIP_ROW
+    assert s.new_plot(0i32) == STRIP_ROW + 2u64
+    assert (plot_corner(0i32, 2u64 * STRIP_ROW).z - desk.z) / 16i32 > 13i32
+    // There is no desk in the Nether.
+    assert s.new_plot(-1i32) == 0u64
+}
+
+test "plots do not overlap and stay inside the world" {
+    let big: Bounds = Bounds { w: 128i32, h: 128i32, d: 128i32, ..Bounds.none() }
+    let a: Bounds = plot_span(0i32, 0u64, big)
+    assert !a.meets(plot_span(0i32, 1u64, big))
+    assert !a.meets(plot_span(0i32, STRIP_ROW, big))
+    let last: Bounds = plot_span(0i32, STRIP_ROW * STRIP_ROWS - 1u64, big)
+    assert last.x + last.w < 29999984i32 && last.z + last.d < 29999984i32
+    assert a.y + a.h <= 320i32
+    for dim in [-1i32, 1i32] {
+        let s: Bounds = plot_span(dim, 0u64, big)
+        assert s.y + s.h <= 256i32
+    }
+    assert a.x % 16i32 == 8i32 && a.z % 16i32 == 8i32
+}
+
+test "blocks of ours keep what they hold when they move" {
+    let g: Grid = Grid.new()
+    let drive: Pos = Pos.at(0i32, 1i32, 64i32, 1i32)
+    let cell: Pos = Pos.at(0i32, 2i32, 64i32, 1i32)
+    let cable: Pos = Pos.at(0i32, 2i32, 64i32, 2i32)
+    let board: Pos = cable.on(FACE_SOUTH)
+    let outside: Pos = Pos.at(0i32, 9i32, 64i32, 1i32)
+    assert g.place(drive, Kind.Drive) && g.place(cell, Kind.EnergyCell) && g.place(cable, Kind.Vein)
+    assert g.place(board, Kind.Monitor) && g.place(outside, Kind.EnergyCell)
+    let id: u64 = g.new_cell(1u8, Stuff.Items)
+    assert g.slot_put(g.graph.find(drive) ?? NONE, 3u64, id) == id
+    let net: u64 = g.graph.nets[g.graph.nodes[g.graph.find(cell) ?? NONE].net].state
+    let _: u64 = g.charge(net, 150000u64 * MILLI)
+    g.states[net].ledger.set_rule(Rule { item: 77u64, limit: 5u64, keep: 1u64, overflow: Overflow.Refuse })
+    g.boards[g.board_of.lookup(board) ?? NONE].widgets.truncate(1u64)
+    let held: u64 = g.energy_of(net)
+    let from: Bounds = Bounds { dim: 0i32, x: 0i32, y: 64i32, z: 0i32, w: 4i32, h: 1i32, d: 6i32 }
+    let crew: Crew = g.take_crew(from)
+    assert crew.nodes.len() == 4u64
+    assert g.graph.nodes.len() == 1u64 && g.graph.index.contains(outside)
+    assert g.board_of.len() == 0u64
+    // Set down in the Nether, turned once.
+    let to: Bounds = Bounds { dim: -1i32, x: 100i32, y: 80i32, z: 100i32, ..from }
+    let there: Vec<Pos> = g.put_crew(crew, from, to.turned(1u8), 1u8)
+    assert there.len() == 4u64
+    let (x, z): (i32, i32) = from.turn_spot(1u8, 1i32, 1i32)
+    let new_drive: u64 = g.graph.find(Pos.at(-1i32, 100i32 + x, 80i32, 100i32 + z)) ?? NONE
+    assert g.graph.nodes[new_drive].slots[3u64] == id
+    let (a, b): (i32, i32) = from.turn_spot(1u8, 2i32, 2i32)
+    // A part that looked south looks west after a quarter turn clockwise.
+    let new_board: Pos = Pos.at(-1i32, 100i32 + a, 80i32, 100i32 + b).on(FACE_WEST)
+    assert g.boards[g.board_of.lookup(new_board) ?? NONE].widgets.len() == 1u64
+    let home: u64 = g.graph.nets[g.graph.nodes[new_drive].net].state
+    assert g.energy_of(home) == held
+    assert g.states[home].ledger.allowed(77u64) == 5u64
+    assert g.graph.nets[g.graph.nodes[new_drive].net].size == 4u64
+}
+
+test "a Drive keeps its cells and what is in them when it moves" {
+    let from: Bounds = Bounds { dim: 0i32, x: 0i32, y: 64i32, z: 0i32, w: 3i32, h: 1i32, d: 2i32 }
+    for turn in 0u8..4u8 {
+        let g: Grid = Grid.unmetered()
+        let drive: Pos = Pos.at(0i32, 1i32, 64i32, 1i32)
+        let other: Pos = Pos.at(0i32, 9i32, 64i32, 1i32)
+        assert g.place(drive, Kind.Drive) && g.place(drive.step(FACE_EAST), Kind.Artery) && g.place(other, Kind.Drive)
+        let id: u64 = g.new_cell(1u8, Stuff.Items)
+        let node: u64 = g.graph.find(drive) ?? NONE
+        assert g.slot_put(node, 3u64, id) == id && g.set_front(node, FACE_NORTH)
+        assert g.deposit(node, 77u64, 500u64).stored == 500u64
+        let crew: Crew = g.take_crew(from)
+        g.reach.spatial.next_piece = 2u64
+        g.reach.spatial.pieces.push(Piece { id: 1u64, size: from.bare(), dim: 0i32, plot: 1u64, turned: turn, solid: 2u64, beasts: false, hung: Vec.new<(Pos, u8)>(), mini: Mini.none(), crew: move crew })
+        // The world is saved and loaded while the piece is in its cell.
+        let back: Option<Grid> = Grid.decode(g.encode().view_of())
+        assert back is .Some
+        let h: Grid = back ?? Grid.new()
+        h.free_power = true
+        // A second item for the same cell, as a creative player can make, does not share it.
+        let twin: u64 = h.slot_put(h.graph.find(other) ?? NONE, 0u64, id)
+        assert twin != 0u64 && twin != id
+        let to: Bounds = Bounds { x: 100i32, z: 200i32, ..from }.turned(turn)
+        let stored: Crew = std.mem.replace<Crew>(mut h.reach.spatial.pieces[0u64].crew, Crew.none())
+        assert h.put_crew(stored, from.bare(), to, turn).len() == 2u64
+        let there: u64 = h.graph.find(turn_pos(Pos.at(0i32, 1i32, 0i32, 1i32), from.bare(), to, turn)) ?? NONE
+        assert h.graph.nodes[there].slots[3u64] == id
+        assert h.graph.nodes[there].front == turn_face(FACE_NORTH, turn)
+        assert h.withdraw(there, 77u64, 600u64) == 500u64
+    }
+}
+
+/// A cable with a part on three sides and a Hub with one, next to each other.
+priv fn wired(mut g: Grid, at: Pos) {
+    let hub: Pos = at.step(FACE_EAST)
+    assert g.place(at, Kind.Nerve) && g.place(hub, Kind.Hub)
+    assert g.place(at.on(FACE_NORTH), Kind.Console) && g.place(at.on(FACE_SOUTH), Kind.Intake)
+    assert g.place(at.on(FACE_UP), Kind.Toggle) && g.place(hub.on(FACE_SOUTH), Kind.Outlet)
+}
+
+test "cables keep their parts when they move, whichever way they are turned" {
+    let shapes: Shapes = Shapes.new()
+    let from: Bounds = Bounds { dim: 0i32, x: 0i32, y: 64i32, z: 0i32, w: 5i32, h: 2i32, d: 3i32 }
+    let cable: Pos = Pos.at(0i32, 1i32, 64i32, 1i32)
+    for turn in 0u8..4u8 {
+        let g: Grid = Grid.new()
+        wired(mut g, cable)
+        let crew: Crew = g.take_crew(from)
+        assert crew.nodes.len() == 6u64 && g.graph.nodes.len() == 0u64
+        g.reach.spatial.next_piece = 2u64
+        g.reach.spatial.pieces.push(Piece { id: 1u64, size: from.bare(), dim: 0i32, plot: 1u64, turned: turn, solid: 2u64, beasts: false, hung: Vec.new<(Pos, u8)>(), mini: Mini.none(), crew: move crew })
+        // The world is saved and loaded while the piece is in its cell.
+        let back: Option<Grid> = Grid.decode(g.encode().view_of())
+        assert back is .Some
+        let h: Grid = back ?? Grid.new()
+        let to: Bounds = Bounds { x: 100i32, z: 200i32, ..from }.turned(turn)
+        let stored: Crew = std.mem.replace<Crew>(mut h.reach.spatial.pieces[0u64].crew, Crew.none())
+        assert h.put_crew(stored, from.bare(), to, turn).len() == 6u64
+        let there: Pos = turn_pos(Pos.at(0i32, 1i32, 0i32, 1i32), from.bare(), to, turn)
+        let hub: Pos = there.step(turn_face(FACE_EAST, turn))
+        for (pos, face, kind) in [(there, FACE_NORTH, Kind.Console), (there, FACE_SOUTH, Kind.Intake), (there, FACE_UP, Kind.Toggle), (hub, FACE_SOUTH, Kind.Outlet)] {
+            let node: u64 = h.graph.find(pos.on(turn_face(face, turn))) ?? NONE
+            assert node != NONE
+            assert h.graph.nodes[node].kind == kind
+        }
+        let c: u64 = h.graph.find(there) ?? NONE
+        let faces: u8 = 1u8 << turn_face(FACE_NORTH, turn) | 1u8 << turn_face(FACE_SOUTH, turn) | 1u8 << FACE_UP
+        assert h.graph.nodes[c].kind == Kind.Nerve && h.graph.nodes[c].parts == faces
+        // The world shows the block with exactly these parts, of which the Terminal is a screen.
+        let shown: Vec<Reshape> = h.reshape(shapes, there, true)
+        assert shown[0u64].pos == there && shown[0u64].state == shapes.stand_in(faces, 1u8 << turn_face(FACE_NORTH, turn), true)
+    }
+}
+
+/// Lifts the blocks of `g` in `from` out as piece 1, saves and loads the world, and sets them down
+/// at `(100, 64, 200)` after `turn` quarter turns. Gives the world and where the piece lies.
+priv fn carried_over(mut g: Grid, from: Bounds, turn: u8) -> (Grid, Bounds) {
+    let crew: Crew = g.take_crew(from)
+    g.reach.spatial.next_piece = 2u64
+    g.reach.spatial.pieces.push(Piece { id: 1u64, size: from.bare(), dim: 0i32, plot: 1u64, turned: turn, solid: 2u64, beasts: false, hung: Vec.new<(Pos, u8)>(), mini: Mini.none(), crew: move crew })
+    let h: Grid = Grid.decode(g.encode().view_of()) ?? Grid.new()
+    h.free_power = true
+    let to: Bounds = Bounds { x: 100i32, z: 200i32, ..from }.turned(turn)
+    let stored: Crew = std.mem.replace<Crew>(mut h.reach.spatial.pieces[0u64].crew, Crew.none())
+    let _: Vec<Pos> = h.put_crew(stored, from.bare(), to, turn)
+    (move h, to)
+}
+
+/// The place at `(x, 64 + y, z)`.
+priv fn spot_at(x: i32, y: i32, z: i32) -> Pos {
+    Pos.at(0i32, x, 64i32 + y, z)
+}
+
+/// Where the block that was at `(x, z)` in the bottom layer of `from` is, now that it lies at `to`.
+priv fn landed(x: i32, z: i32, from: Bounds, to: Bounds, turn: u8) -> Pos {
+    turn_pos(Pos.at(0i32, x, 0i32, z), from.bare(), to, turn)
+}
+
+test "Providers, Assemblers and CPUs keep what they hold and do when they move" {
+    let from: Bounds = Bounds { dim: 0i32, x: 0i32, y: 64i32, z: 0i32, w: 5i32, h: 2i32, d: 3i32 }
+    for turn in 0u8..4u8 {
+        let g: Grid = Grid.unmetered()
+        // A CPU of two blocks, a Provider and an Assembler on a cable, and a Provider outside.
+        assert g.place(spot_at(0i32, 0i32, 0i32), Kind.Memory1k) && g.place(spot_at(1i32, 0i32, 0i32), Kind.CoProcessor)
+        assert g.place(spot_at(1i32, 0i32, 1i32), Kind.Vein) && g.place(spot_at(2i32, 0i32, 1i32), Kind.Provider)
+        assert g.place(spot_at(3i32, 0i32, 1i32), Kind.Workcell) && g.place(spot_at(4i32, 0i32, 1i32), Kind.Workcell)
+        assert g.place(spot_at(5i32, 0i32, 1i32), Kind.Provider)
+        let s: u64 = g.crafts.supply_of.lookup(spot_at(2i32, 0i32, 1i32)) ?? NONE
+        g.crafts.supplies[s].cards[2u64] = 41u64
+        g.crafts.supplies[s].blocking = true
+        g.crafts.supplies[s].out.push(Parcel { face: FACE_NORTH, item: 7u64, count: 3u64 })
+        g.crafts.supplies[s].back.add(8u64, 5u64)
+        let b: u64 = g.crafts.bench_of.lookup(spot_at(3i32, 0i32, 1i32)) ?? NONE
+        g.crafts.benches[b].pattern = 41u64
+        g.crafts.benches[b].work = 4u64
+        g.crafts.benches[b].giver = spot_at(2i32, 0i32, 1i32)
+        g.crafts.benches[b].batch.push(Stack { item: 9u64, count: 1u64 })
+        // This one works for the Provider that stays behind.
+        let far: u64 = g.crafts.bench_of.lookup(spot_at(4i32, 0i32, 1i32)) ?? NONE
+        g.crafts.benches[far].giver = spot_at(5i32, 0i32, 1i32)
+        g.crafts.benches[far].card = 42u64
+        g.crafts.benches[far].squares[3u64] = 11u64
+        g.crafts.benches[far].out.push(Stack { item: 12u64, count: 6u64 })
+        assert g.crafts.cpus.len() == 1u64
+        g.crafts.cpus[0u64].busy = true
+        g.crafts.cpus[0u64].audience = Audience.Players
+        g.crafts.cpus[0u64].held.add(5u64, 40u64)
+        g.crafts.cpus[0u64].due.add(6u64, 2u64)
+        assert g.cut_cpu(from) is .None
+
+        let (h, to): (Grid, Bounds) = carried_over(mut g, from, turn)
+        // Nothing stayed behind or fell to the ground, neither on the way up nor down.
+        assert g.crafts.cpus.is_empty() && g.crafts.supplies.len() == 1u64 && g.crafts.benches.is_empty()
+        assert g.crafts.spill.is_empty() && g.crafts.loose.is_empty()
+        assert h.crafts.spill.is_empty() && h.crafts.loose.is_empty()
+        let s2: Supply = h.crafts.supplies[h.crafts.supply_of.lookup(landed(2i32, 1i32, from, to, turn)) ?? NONE].clone()
+        assert s2.cards[2u64] == 41u64 && s2.blocking && s2.back.count(8u64) == 5u64
+        assert s2.out.len() == 1u64 && s2.out[0u64].face == turn_face(FACE_NORTH, turn) && s2.out[0u64].count == 3u64
+        let b2: Assembler = h.crafts.benches[h.crafts.bench_of.lookup(landed(3i32, 1i32, from, to, turn)) ?? NONE].clone()
+        assert b2.pattern == 41u64 && b2.work == 4u64 && b2.giver == landed(2i32, 1i32, from, to, turn) && b2.batch.len() == 1u64
+        let b3: Assembler = h.crafts.benches[h.crafts.bench_of.lookup(landed(4i32, 1i32, from, to, turn)) ?? NONE].clone()
+        assert b3.giver == landed(4i32, 1i32, from, to, turn)
+        assert b3.card == 42u64 && b3.squares[3u64] == 11u64 && b3.out == [Stack { item: 12u64, count: 6u64 }]
+        assert h.crafts.cpus.len() == 1u64 && h.crafts.cpus[0u64].whole && h.crafts.cpus[0u64].helpers == 1u64
+        assert h.crafts.cpus[0u64].covers(landed(0i32, 0i32, from, to, turn)) && h.crafts.cpus[0u64].covers(landed(1i32, 0i32, from, to, turn))
+        assert h.crafts.cpus[0u64].busy && h.crafts.cpus[0u64].audience == Audience.Players
+        assert h.crafts.cpus[0u64].held.count(5u64) == 40u64 && h.crafts.cpus[0u64].due.count(6u64) == 2u64
+        assert h.crafts.cpus[0u64].home == h.home_of(landed(0i32, 0i32, from, to, turn))
+    }
+}
+
+test "a box may not cut a CPU in two" {
+    let from: Bounds = Bounds { dim: 0i32, x: 0i32, y: 64i32, z: 0i32, w: 2i32, h: 2i32, d: 2i32 }
+    let g: Grid = Grid.unmetered()
+    assert g.place(Pos.at(0i32, 1i32, 64i32, 0i32), Kind.Memory1k)
+    assert g.cut_cpu(from) is .None
+    assert g.place(Pos.at(0i32, 2i32, 64i32, 0i32), Kind.Memory1k)
+    assert g.cut_cpu(from) == .Some(Pos.at(0i32, 1i32, 64i32, 0i32))
+}
+
+test "facades and tunnels come along, with what waits in a tunnel" {
+    let from: Bounds = Bounds { dim: 0i32, x: 0i32, y: 64i32, z: 0i32, w: 3i32, h: 1i32, d: 2i32 }
+    let cable: Pos = Pos.at(0i32, 1i32, 64i32, 0i32)
+    for turn in 0u8..4u8 {
+        let g: Grid = Grid.unmetered()
+        assert g.place(cable, Kind.Vein) && g.place(cable.on(FACE_EAST), Kind.Tunnel)
+        assert g.cover(cable.on(FACE_NORTH), "minecraft:stone") && g.cover(cable.on(FACE_EAST), "minecraft:oak_planks")
+        // One that stays, so that the names of the blocks are numbered anew.
+        let other: Pos = Pos.at(0i32, 30i32, 64i32, 0i32)
+        assert g.place(other, Kind.Vein) && g.cover(other.on(FACE_UP), "minecraft:glass")
+        let at: u64 = g.graph.find(cable.on(FACE_EAST)) ?? NONE
+        g.graph.nodes[at].end = End { mode: TunnelMode.Items, link: 77u32, load: Load { item: 5u64, count: 12u64, pin: 0u32 }, wired: true, turn: 3u64, ..End.new() }
+
+        let (h, to): (Grid, Bounds) = carried_over(mut g, from, turn)
+        // The port closes, and what waited in it is not dropped as well.
+        assert g.remnants.len() == 1u64 && g.remnants[0u64].load.count == 0u64
+        assert g.remnants[0u64].pos == cable.on(FACE_EAST) && g.remnants[0u64].mode == TunnelMode.Items
+        assert g.facades.on.len() == 1u64 && h.facades.on.len() == 3u64
+        let there: Pos = turn_pos(Pos.at(0i32, 1i32, 0i32, 0i32), from.bare(), to, turn)
+        let (north, east): (Pos, Pos) = (there.on(turn_face(FACE_NORTH, turn)), there.on(turn_face(FACE_EAST, turn)))
+        for (seat, name) in [(north, "minecraft:stone"), (east, "minecraft:oak_planks"), (other.on(FACE_UP), "minecraft:glass")] {
+            let look: u64 = h.facades.on.lookup(seat) ?? NONE
+            assert look != NONE && h.facades.names[look] == name
+        }
+        let c: u64 = h.graph.find(there) ?? NONE
+        assert h.graph.nodes[c].covers == (1u8 << north.side | 1u8 << east.side)
+        let e: End = h.graph.nodes[h.graph.find(east) ?? NONE].end
+        assert e.mode == TunnelMode.Items && e.link == 77u32 && !e.output && !e.wired
+        assert e.load.item == 5u64 && e.load.count == 12u64
+        assert h.remnants.is_empty()
+    }
+}
+
+test "a flat Provider moves with its patterns, and a Provider keeps sending to the same neighbour" {
+    let from: Bounds = Bounds { dim: 0i32, x: 0i32, y: 64i32, z: 0i32, w: 3i32, h: 1i32, d: 2i32 }
+    let cable: Pos = Pos.at(0i32, 1i32, 64i32, 0i32)
+    let block: Pos = Pos.at(0i32, 0i32, 64i32, 0i32)
+    for turn in 0u8..4u8 {
+        let g: Grid = Grid.unmetered()
+        assert g.place(cable, Kind.Vein) && g.place(cable.on(FACE_EAST), Kind.FlatProvider) && g.place(block, Kind.Provider)
+        assert g.set_front(g.graph.find(block) ?? NONE, FACE_NORTH)
+        let s: u64 = g.crafts.supply_of.lookup(cable.on(FACE_EAST)) ?? NONE
+        g.crafts.supplies[s].cards[3u64] = 9u64
+        g.crafts.supplies[s].set_lock(Lock.UntilPulse)
+        g.crafts.supplies[s].out.push(Parcel { face: FACE_EAST, item: 5u64, count: 2u64 })
+        let (h, to): (Grid, Bounds) = carried_over(mut g, from, turn)
+        let side: u8 = turn_face(FACE_EAST, turn)
+        let there: Pos = turn_pos(Pos.at(0i32, 1i32, 0i32, 0i32), from.bare(), to, turn).on(side)
+        let i: u64 = h.crafts.supply_of.lookup(there) ?? NONE
+        assert h.kind_at(there) == .Some(Kind.FlatProvider) && h.crafts.supplies[i].cards[3u64] == 9u64
+        assert h.crafts.supplies[i].lock == Lock.UntilPulse && h.sides_of(i) == [side] && h.crafts.supplies[i].out[0u64].face == side
+        let k: u64 = h.crafts.supply_of.lookup(turn_pos(Pos.at(0i32, 0i32, 0i32, 0i32), from.bare(), to, turn)) ?? NONE
+        assert h.sides_of(k) == [turn_face(FACE_NORTH, turn)]
+    }
+}
+
+test "a bus keeps its filter when it moves" {
+    let from: Bounds = Bounds { dim: 0i32, x: 0i32, y: 64i32, z: 0i32, w: 3i32, h: 1i32, d: 2i32 }
+    let cable: Pos = Pos.at(0i32, 1i32, 64i32, 0i32)
+    let g: Grid = Grid.unmetered()
+    assert g.place(cable, Kind.Vein) && g.place(cable.on(FACE_SOUTH), Kind.Intake)
+    let at: u64 = g.graph.find(cable.on(FACE_SOUTH)) ?? NONE
+    g.graph.nodes[at].set_cards(Upgrade.Speed, 2u64)
+    g.graph.nodes[at].set_cards(Upgrade.Capacity, 1u64)
+    g.graph.nodes[at].bus.list[0u64] = 21u64
+    g.graph.nodes[at].bus.list[8u64] = 22u64
+    g.fluids.insert(22u64, true)
+    let (h, to): (Grid, Bounds) = carried_over(mut g, from, 1u8)
+    let there: Pos = turn_pos(Pos.at(0i32, 1i32, 0i32, 0i32).on(FACE_SOUTH), from.bare(), to, 1u8)
+    let b: u64 = h.graph.find(there) ?? NONE
+    assert h.graph.nodes[b].bus.list[0u64] == 21u64 && h.graph.nodes[b].bus.list[8u64] == 22u64
+    assert h.graph.nodes[b].upgrades.count(Upgrade.Speed) == 2u64 && h.graph.nodes[b].upgrades.count(Upgrade.Capacity) == 1u64
+    assert h.fluids.contains(22u64)
+}
+
+priv fn pictured(s: Bounds, cells: Vec<u32>, atlas: Atlas) -> Mini {
+    let v: Survey = Survey.new(s)
+    for c in cells {
+        v.push(atlas, c, false)
+    }
+    v.mini(atlas)
+}
+
+test "the small picture shows a piece at its own size or smaller" {
+    let atlas: Atlas = Atlas.new()
+    let s: Bounds = Bounds { w: 3i32, h: 2i32, d: 2i32, ..Bounds.none() }
+    let cells: Vec<u32> = Vec.filled<u32>(12u64, 0u32)
+    for x in 0i32..3i32 {
+        cells[s.index(x, 0i32, 0i32)] = 1u32
+    }
+    cells[s.index(1i32, 1i32, 0i32)] = 9u32
+    let m: Mini = pictured(s, cells, atlas)
+    assert m.scale == 1i32
+    let bars: Vec<Bar> = m.bars(0u8)
+    assert bars.len() == 2u64
+    assert bars[0u64].len == 3i32 && bars[0u64].rgb == atlas.colour(1u32)
+    assert bars[1u64].x == 1i32 && bars[1u64].y == 1i32
+    // Turned, the row runs along z, so it is three pieces.
+    assert m.bars(1u8).len() == 4u64
+    let big: Bounds = Bounds { w: 50i32, h: 2i32, d: 50i32, ..Bounds.none() }
+    let ground: Mini = pictured(big, Vec.filled<u32>(5000u64, 1u32), atlas)
+    assert ground.scale == 3i32
+    assert ground.size == Bounds { w: 17i32, h: 1i32, d: 17i32, ..Bounds.none() }
+    assert ground.bars(0u8).len() == 17u64
+}
+
+test "monitors keep what they show and Terminals their View Cells when they move" {
+    let from: Bounds = Bounds { dim: 0i32, x: 0i32, y: 64i32, z: 0i32, w: 4i32, h: 1i32, d: 3i32 }
+    let water: u64 = marrow.channel_hash("minecraft:water")
+    for turn in 0u8..4u8 {
+        let g: Grid = Grid.unmetered()
+        let (drive, cable): (Pos, Pos) = (spot_at(1i32, 0i32, 1i32), spot_at(2i32, 0i32, 1i32))
+        assert g.place(drive, Kind.Drive) && g.place(cable, Kind.Vein)
+        assert g.place(cable.on(FACE_NORTH), Kind.Dial) && g.place(cable.on(FACE_EAST), Kind.Till) && g.place(cable.on(FACE_SOUTH), Kind.Console)
+        let node: u64 = g.graph.find(drive) ?? NONE
+        let (id, view): (u64, u64) = (g.new_cell(1u8, Stuff.Items), g.new_view())
+        assert g.slot_put(node, 0u64, id) == id && g.deposit(node, 77u64, 500u64).stored == 500u64
+        assert g.slot_put(g.graph.find(cable.on(FACE_SOUTH)) ?? NONE, 2u64, view) == view
+        g.watch(g.graph.find(cable.on(FACE_NORTH)) ?? NONE, 77u64, false)
+        let till: u64 = g.graph.find(cable.on(FACE_EAST)) ?? NONE
+        g.watch(till, water, true)
+        g.graph.nodes[till].locked = true
+        let (h, to): (Grid, Bounds) = carried_over(mut g, from, turn)
+        let there: Pos = landed(2i32, 1i32, from, to, turn)
+        let dial: u64 = h.graph.find(there.on(turn_face(FACE_NORTH, turn))) ?? NONE
+        assert h.graph.nodes[dial].kind == Kind.Dial && h.graph.nodes[dial].watch == 77u64 && !h.graph.nodes[dial].locked
+        // It counts what the Drive that came along holds.
+        assert h.graph.online(dial) && h.states[h.graph.nets[h.graph.nodes[dial].net].state].ledger.count(77u64) == 500u64
+        let other: u64 = h.graph.find(there.on(turn_face(FACE_EAST, turn))) ?? NONE
+        assert h.graph.nodes[other].kind == Kind.Till && h.graph.nodes[other].watch == water && h.graph.nodes[other].locked
+        assert h.fluids.contains(water)
+        let screen: u64 = h.graph.find(there.on(turn_face(FACE_SOUTH, turn))) ?? NONE
+        assert h.view_slots(ViewPlace.Block { node: screen }) == [0u64, 0u64, view, 0u64, 0u64]
+    }
+}

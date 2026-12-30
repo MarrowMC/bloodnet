@@ -1,0 +1,68 @@
+{
+  "parent": "bloodnet:block/energy_level_emitter",
+  "display": {
+    "gui": {
+      "rotation": [
+        115,
+        0,
+        45
+      ],
+      "scale": [
+        1.867,
+        1.867,
+        1.867
+      ],
+      "translation": [
+        -0.0,
+        -7.191,
+        0
+      ]
+    },
+    "fixed": {
+      "rotation": [
+        0,
+        180,
+        0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ]
+    },
+    "firstperson_righthand": {
+      "rotation": [
+        0,
+        200,
+        0
+      ],
+      "translation": [
+        0,
+        3,
+        2
+      ],
+      "scale": [
+        0.5,
+        0.5,
+        0.5
+      ]
+    },
+    "firstperson_lefthand": {
+      "rotation": [
+        0,
+        200,
+        0
+      ],
+      "translation": [
+        0,
+        3,
+        2
+      ],
+      "scale": [
+        0.5,
+        0.5,
+        0.5
+      ]
+    }
+  }
+}

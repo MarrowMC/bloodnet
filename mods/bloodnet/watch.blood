@@ -1,0 +1,192 @@
+namespace bloodnet
+
+// Keeps an eye on every network, so that a fault leaves a line in the event log when it appears
+// and when it goes, and so that a block remembers when it last had one.
+
+/// Ticks a network is left alone for between two looks at it.
+pub const WATCH_EVERY: u64 = 20u64
+/// Ticks a fault must be gone before it counts as over. Busy links come and go by the second.
+pub const FAULT_LINGER: u64 = 100u64
+/// Blocks whose last fault is remembered at most.
+priv const FAULT_MEMORY: u64 = 8192u64
+
+@derive(Copy, Eq, Hash)
+priv struct TroubleKey {
+    pub kind: u64
+    pub pos: Pos
+}
+
+/// A fault that is there now, and since when.
+@derive(Copy)
+pub struct Trouble {
+    pub kind: FaultKind
+    pub pos: Pos
+    /// Save code of the block it is about.
+    pub block: u8
+    /// The network it is in, as an index in `Grid.states`.
+    pub net: u64
+    pub since: u64
+    pub seen: u64
+}
+
+/// What the lookout remembers.
+pub struct Watch {
+    pub troubles: Vec<Trouble>
+    priv at: Map<TroubleKey, u64>
+    /// The tick each block last had a fault.
+    pub last: Map<Pos, u64>
+    /// Drives with no room left in any cell.
+    pub full: Map<Pos, bool>
+    /// The next network to look at.
+    priv next: u64
+}
+
+/// A lookout that has seen nothing yet.
+pub fn Watch.new() -> Watch {
+    Watch {
+        troubles: Vec.new<Trouble>()
+        at: Map.new<TroubleKey, u64>()
+        last: Map.new<Pos, u64>()
+        full: Map.new<Pos, bool>()
+        next: 0u64
+    }
+}
+
+/// The tick since which the block at `pos` has had the fault `kind`.
+pub fn Watch.since(w: Watch, kind: FaultKind, pos: Pos) -> Option<u64> {
+    let .Some(i) = w.at.lookup(TroubleKey { kind: kind.code(), pos }) else { return .None }
+    .Some(w.troubles[i].since)
+}
+
+/// True for a fault that gets lines in the event log. Things that are merely not set up yet do
+/// not, and running out of energy already has lines of its own.
+priv fn worth_a_line(kind: FaultKind) -> bool {
+    kind.severity() != Severity.Note && kind != FaultKind.NoPower
+}
+
+priv fn Watch.drop_at(mut w: Watch, i: u64) {
+    let gone: Trouble = w.troubles[i]
+    let _: Option<u64> = w.at.remove(TroubleKey { kind: gone.kind.code(), pos: gone.pos })
+    let last: u64 = w.troubles.len() - 1u64
+    if i != last {
+        let moved: Trouble = w.troubles[last]
+        w.troubles[i] = moved
+        w.at.insert(TroubleKey { kind: moved.kind.code(), pos: moved.pos }, i)
+    }
+    w.troubles.truncate(last)
+}
+
+/// Compares what is wrong with network `net` now with what was wrong the last time.
+pub fn Grid.look_over(mut g: Grid, net: u64) {
+    let state: u64 = g.graph.nets[net].state
+    let now: u64 = g.tick
+    if g.watch.last.len() > FAULT_MEMORY {
+        g.watch.last.clear()
+    }
+    let faults: Vec<Fault> = g.faults(net)
+    for f in faults {
+        g.watch.last.insert(f.pos, now)
+        let key: TroubleKey = TroubleKey { kind: f.kind.code(), pos: f.pos }
+        if g.watch.at.lookup(key) is .Some(i) {
+            g.watch.troubles[i].seen = now
+            g.watch.troubles[i].net = state
+            continue
+        }
+        g.watch.at.insert(key, g.watch.troubles.len())
+        g.watch.troubles.push(Trouble { kind: f.kind, pos: f.pos, block: f.block, net: state, since: now, seen: now })
+        if worth_a_line(f.kind) {
+            g.log.push(Event { tick: now, kind: EventKind.Fault, pos: f.pos, a: f.kind.code(), b: f.block.to_u64(), net: state })
+        }
+    }
+    let i: u64 = 0u64
+    while i < g.watch.troubles.len() {
+        let t: Trouble = g.watch.troubles[i]
+        if t.net != state || t.seen == now {
+            i = i + 1u64
+            continue
+        }
+        // A block that is gone takes its faults along without a word: its removal is logged.
+        let there: bool = g.graph.index.contains(t.pos)
+        if there && now < t.seen + FAULT_LINGER {
+            i = i + 1u64
+            continue
+        }
+        g.watch.drop_at(i)
+        if there && worth_a_line(t.kind) {
+            g.log.push(Event { tick: now, kind: EventKind.Cleared, pos: t.pos, a: t.kind.code(), b: t.block.to_u64(), net: state })
+        }
+    }
+    g.watch_drives(net)
+}
+
+/// Bytes in use and bytes in total of the cells in the Drive at `node`.
+pub fn Grid.drive_fill(g: Grid, node: u64) -> (u64, u64) {
+    let used: u64 = 0u64
+    let bytes: u64 = 0u64
+    for id in g.graph.nodes[node].slots {
+        if id == 0u64 {
+            continue
+        }
+        if g.cell_of.lookup(id) is .Some(at) {
+            used = used + g.cells[at].used()
+            bytes = bytes + g.cells[at].bytes()
+        }
+    }
+    (used, bytes)
+}
+
+/// How many cells are in the Drive at `node`, and how many of them have no room left.
+pub fn Grid.drive_cells(g: Grid, node: u64) -> (u64, u64) {
+    let cells: u64 = 0u64
+    let full: u64 = 0u64
+    for id in g.graph.nodes[node].slots {
+        if id == 0u64 {
+            continue
+        }
+        if g.cell_of.lookup(id) is .Some(at) {
+            cells = cells + 1u64
+            if g.cells[at].light() == CellLight.Full {
+                full = full + 1u64
+            }
+        }
+    }
+    (cells, full)
+}
+
+priv fn Grid.watch_drives(mut g: Grid, net: u64) {
+    let state: u64 = g.graph.nets[net].state
+    for node in 0u64..g.graph.nodes.len() {
+        if g.graph.nodes[node].kind != Kind.Drive || g.graph.nodes[node].net != net {
+            continue
+        }
+        let pos: Pos = g.graph.nodes[node].pos
+        let (used, bytes): (u64, u64) = g.drive_fill(node)
+        let was: bool = g.watch.full.contains(pos)
+        if bytes > 0u64 && used >= bytes {
+            if !was {
+                g.watch.full.insert(pos, true)
+                g.log.push(Event { tick: g.tick, kind: EventKind.DriveFull, pos, a: Kind.Drive.code().to_u64(), b: bytes, net: state })
+            }
+        } else if was && permille(used, bytes) < NEARLY_FULL_PM {
+            // Taking out a handful of items does not make it worth telling again.
+            let _: Option<bool> = g.watch.full.remove(pos)
+        }
+    }
+}
+
+/// Looks at one network, if it is time to. Each has its turn about once a second; with very many
+/// of them a round takes longer, and no tick ever pays for more than one.
+pub fn Grid.keep_watch(mut g: Grid) {
+    if g.watch.next >= g.graph.nets.len() {
+        if g.tick % WATCH_EVERY != 0u64 {
+            return
+        }
+        g.watch.next = 0u64
+    }
+    if g.graph.dirty || g.watch.next >= g.graph.nets.len() {
+        return
+    }
+    let net: u64 = g.watch.next
+    g.watch.next = net + 1u64
+    g.look_over(net)
+}

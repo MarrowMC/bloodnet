@@ -1,0 +1,539 @@
+namespace bloodnet
+
+/// Energy it takes to move one item into or out of storage.
+pub const ITEM_ENERGY: u64 = 1000u64
+/// Thousandths of a bucket of fluid that cost as much to move as one item.
+pub const FLUID_PER_ITEM: u64 = 125u64
+/// The most pieces of fuel a Generator holds.
+pub const FUEL_SLOT_MAX: u64 = 64u64
+/// Seconds of upkeep a network must have stored before it starts up again.
+pub const BOOT_SECONDS: u64 = 1u64
+/// Seconds of energy left from which a network counts as running low.
+pub const LOW_POWER_SECONDS: u64 = 60u64
+/// Seconds of energy left from which it is no use to count them: one day of play.
+pub const AMPLE_SECONDS: u64 = 86400u64
+
+/// The woods that have all the usual blocks. Bamboo has some of them.
+priv const WOODS: str = "oak spruce birch jungle acacia dark_oak mangrove cherry pale_oak poplar"
+
+/// Gives the burn time `ticks` to every id in `ids`, with each word of `of` in the place of its `*`.
+priv fn fuel_put(mut t: Map<u64, u64>, ticks: u64, ids: str, of: str) {
+    for word in of.split(" ") {
+        for id in ids.split(" ") {
+            t.insert(marrow.channel_hash("minecraft:${id.replace("*", word)}"), ticks)
+        }
+    }
+}
+
+/// Furnace burn time, in ticks, of everything in the game that burns. Marrow does not say what a
+/// furnace burns, so fuels of other mods are not here.
+pub fn fuel_table() -> Map<u64, u64> {
+    let t: Map<u64, u64> = Map.new<u64, u64>()
+    let dye: str = ""
+    for d in all_dyes() {
+        dye = if dye == "" { d.path.clone() } else { "${dye} ${d.path}" }
+    }
+    let bamboo: str = "${WOODS} bamboo"
+    fuel_put(mut t, 20000u64, "lava_bucket", "")
+    fuel_put(mut t, 16000u64, "coal_block", "")
+    fuel_put(mut t, 4001u64, "dried_kelp_block", "")
+    fuel_put(mut t, 2400u64, "blaze_rod", "")
+    fuel_put(mut t, 1600u64, "coal charcoal", "")
+    fuel_put(mut t, 1200u64, "*_boat *_chest_boat", WOODS)
+    fuel_put(mut t, 1200u64, "bamboo_raft bamboo_chest_raft", "")
+    fuel_put(mut t, 800u64, "*_hanging_sign", bamboo)
+    fuel_put(mut t, 300u64, "*_log *_wood stripped_*_log stripped_*_wood", WOODS)
+    fuel_put(mut t, 300u64, "*_planks *_stairs *_fence *_fence_gate *_pressure_plate *_trapdoor *_shelf", bamboo)
+    fuel_put(mut t, 300u64, "bamboo_block stripped_bamboo_block bamboo_mosaic bamboo_mosaic_stairs mangrove_roots", "")
+    fuel_put(mut t, 300u64, "chest trapped_chest barrel bookshelf chiseled_bookshelf lectern composter ladder", "")
+    fuel_put(mut t, 300u64, "crafting_table cartography_table fletching_table smithing_table loom jukebox note_block daylight_detector", "")
+    fuel_put(mut t, 300u64, "bow crossbow fishing_rod", "")
+    fuel_put(mut t, 300u64, "*_banner", dye)
+    fuel_put(mut t, 200u64, "*_door *_sign", bamboo)
+    fuel_put(mut t, 200u64, "wooden_*", "axe hoe pickaxe shovel spear sword")
+    fuel_put(mut t, 150u64, "*_slab", bamboo)
+    fuel_put(mut t, 150u64, "bamboo_mosaic_slab", "")
+    fuel_put(mut t, 100u64, "*_button", bamboo)
+    fuel_put(mut t, 100u64, "*_sapling", "oak spruce birch jungle acacia dark_oak cherry pale_oak poplar")
+    fuel_put(mut t, 100u64, "mangrove_propagule azalea flowering_azalea dead_bush leaf_litter short_dry_grass tall_dry_grass", "")
+    fuel_put(mut t, 100u64, "stick bowl", "")
+    fuel_put(mut t, 100u64, "*_wool *_wool_stairs", dye)
+    fuel_put(mut t, 67u64, "*_carpet", dye)
+    fuel_put(mut t, 50u64, "*_wool_slab *_cushion", dye)
+    fuel_put(mut t, 50u64, "bamboo scaffolding", "")
+    t
+}
+
+/// What a piece of the fuel `item` leaves behind when it is burnt, or 0.
+priv fn fuel_rest(item: u64) -> u64 {
+    if item == marrow.channel_hash("minecraft:lava_bucket") { marrow.channel_hash("minecraft:bucket") } else { 0u64 }
+}
+
+/// Furnace burn time of `item` in ticks; 0 when a Generator does not burn it.
+pub fn Grid.fuel_ticks(g: Grid, item: u64) -> u64 {
+    g.fuels.lookup(g.base(item)) ?? 0u64
+}
+
+/// The most this Generator makes in a tick: half as much again with each Acceleration Card.
+pub fn Node.burn_most(n: Node, t: Tuning) -> u64 {
+    t.burn_most + t.burn_most / 2u64 * n.upgrades.count(Upgrade.Speed)
+}
+
+/// The energy that fuel worth `energy` gives in this Generator: half as much again with each Energy
+/// Card.
+pub fn Node.burn_worth(n: Node, energy: u64) -> u64 {
+    energy + energy * n.upgrades.count(Upgrade.Energy) / 2u64
+}
+
+/// Burns fuel for `want` energy, or what is left of the piece that is alight. Returns the energy that
+/// came of it.
+priv fn Node.burn_for(mut n: Node, want: u64) -> u64 {
+    let out: u64 = least(want, n.burn_worth(n.burn))
+    let halves: u64 = 2u64 + n.upgrades.count(Upgrade.Energy)
+    n.burn = minus(n.burn, (out * 2u64 + halves - 1u64) / halves)
+    out
+}
+
+/// Shares every network's stored energy out to the blocks that hold it, in proportion to what
+/// each can hold. Done before blocks change hands and before saving, so that a block taken away
+/// takes its share along and a cut network splits its energy fairly.
+pub fn Grid.spread_energy(mut g: Grid) {
+    let caps: Vec<u64> = Vec.filled<u64>(g.states.len(), 0u64)
+    let pools: Vec<u64> = Vec.filled<u64>(g.states.len(), 0u64)
+    let left: Vec<u64> = Vec.filled<u64>(g.states.len(), 0u64)
+    for i in 0u64..g.states.len() {
+        pools[i] = g.states[i].energy
+        left[i] = g.states[i].energy
+        g.states[i].energy = 0u64
+    }
+    for i in 0u64..g.graph.nodes.len() {
+        let home: u64 = g.graph.nodes[i].home
+        if home != NONE {
+            caps[home] = caps[home] + g.graph.nodes[i].kind.spec().energy
+        }
+    }
+    for pass in 0u64..2u64 {
+        for i in 0u64..g.graph.nodes.len() {
+            let home: u64 = g.graph.nodes[i].home
+            if home == NONE || left[home] == 0u64 {
+                continue
+            }
+            let cap: u64 = g.graph.nodes[i].kind.spec().energy
+            let have: u64 = g.graph.nodes[i].energy
+            // The first pass gives each block its share; the second places what rounding left.
+            let share: u64 = if pass == 0u64 {
+                (pools[home].to_f64() * cap.to_f64() / most(caps[home], 1u64).to_f64()).floor().to_u64()
+            } else {
+                left[home]
+            }
+            let add: u64 = least(least(share, minus(cap, have)), left[home])
+            g.graph.nodes[i].energy = have + add
+            left[home] = left[home] - add
+        }
+    }
+}
+
+/// Works out which networks share energy, and whether each one has power.
+pub fn Grid.relink_power(mut g: Grid) {
+    let nets: u64 = g.graph.nets.len()
+    // Every network starts in a group of its own; each fiber joins two groups.
+    let group_of: Vec<u64> = Vec.new<u64>()
+    for n in 0u64..nets {
+        group_of.push(n)
+    }
+    for w in g.graph.wires {
+        let a: u64 = group_of[w.a]
+        let b: u64 = group_of[w.b]
+        if a != b {
+            for n in 0u64..nets {
+                if group_of[n] == b {
+                    group_of[n] = a
+                }
+            }
+        }
+    }
+    for n in 0u64..nets {
+        let at: u64 = g.graph.nets[n].state
+        let shared: Vec<u64> = [at]
+        if !g.graph.wires.is_empty() {
+            for m in 0u64..nets {
+                if m != n && group_of[m] == group_of[n] && g.graph.nets[m].fault == HeartFault.None {
+                    shared.push(g.graph.nets[m].state)
+                }
+            }
+        }
+        g.states[at].shared = move shared
+    }
+    for n in 0u64..nets {
+        let at: u64 = g.graph.nets[n].state
+        if g.endless(at) {
+            g.states[at].powered = true
+        }
+        g.graph.nets[n].powered = g.states[at].powered
+    }
+}
+
+/// True when network `state` never runs short of energy.
+pub fn Grid.endless(g: Grid, state: u64) -> bool {
+    if g.free_power {
+        return true
+    }
+    for s in g.states[state].shared {
+        if g.states[s].endless {
+            return true
+        }
+    }
+    false
+}
+
+/// Energy network `state` can draw on, its own and what it shares.
+pub fn Grid.energy_of(g: Grid, state: u64) -> u64 {
+    let sum: u64 = 0u64
+    for s in g.states[state].shared {
+        sum = sum + g.states[s].energy
+    }
+    sum
+}
+
+/// Energy network `state` still has room for, its own and what it shares.
+pub fn Grid.energy_room(g: Grid, state: u64) -> u64 {
+    let sum: u64 = 0u64
+    for s in g.states[state].shared {
+        sum = sum + minus(g.states[s].energy_cap, g.states[s].energy)
+    }
+    sum
+}
+
+/// Adds up to `amount` of energy to network `state`, then to the ones it shares with. Returns
+/// what fitted.
+pub fn Grid.charge(mut g: Grid, state: u64, amount: u64) -> u64 {
+    let left: u64 = amount
+    for i in 0u64..g.states[state].shared.len() {
+        let s: u64 = g.states[state].shared[i]
+        let add: u64 = least(left, minus(g.states[s].energy_cap, g.states[s].energy))
+        g.states[s].energy = g.states[s].energy + add
+        left = left - add
+    }
+    g.states[state].made_now = g.states[state].made_now + (amount - left)
+    amount - left
+}
+
+/// Takes up to `amount` of energy from network `state`, then from the ones it shares with.
+/// Returns what there was.
+pub fn Grid.drain(mut g: Grid, state: u64, amount: u64) -> u64 {
+    if g.endless(state) {
+        g.states[state].used_now = g.states[state].used_now + amount
+        return amount
+    }
+    let left: u64 = amount
+    for i in 0u64..g.states[state].shared.len() {
+        let s: u64 = g.states[state].shared[i]
+        let sub: u64 = least(left, g.states[s].energy)
+        g.states[s].energy = g.states[s].energy - sub
+        left = left - sub
+    }
+    g.states[state].used_now = g.states[state].used_now + (amount - left)
+    amount - left
+}
+
+/// `amount` of `item` as networks count what they move: a fluid by the eighth of a bucket.
+pub fn Grid.units(g: Grid, item: u64, amount: u64) -> u64 {
+    match g.stuff_of(item) {
+        .Items => amount,
+        .Fluids => (amount + FLUID_PER_ITEM - 1u64) / FLUID_PER_ITEM,
+    }
+}
+
+/// Energy it takes to move `amount` of `item`.
+priv fn move_cost(g: Grid, item: u64, amount: u64) -> u64 {
+    least(g.units(item, amount), 1u64 << 40u64) * g.graph.tuning.per_item()
+}
+
+/// How many of `amount` of `item` network `state` has the energy to move right now.
+pub fn Grid.afford(g: Grid, state: u64, item: u64, amount: u64) -> u64 {
+    if g.endless(state) {
+        return amount
+    }
+    let units: u64 = g.energy_of(state) / g.graph.tuning.per_item()
+    match g.stuff_of(item) {
+        .Items => least(amount, units),
+        .Fluids => least(amount, least(units, 1u64 << 40u64) * FLUID_PER_ITEM),
+    }
+}
+
+/// Takes the energy for moving `amount` of `item` out of network `state`.
+pub fn Grid.pay_moved(mut g: Grid, state: u64, item: u64, amount: u64) {
+    let cost: u64 = move_cost(g, item, amount)
+    let _: u64 = g.drain(state, cost)
+}
+
+/// Puts up to `count` of `item` into the fuel slot of the Generator at `node`. Returns how many
+/// it took: none of an item that does not burn, or while the slot holds a different fuel.
+pub fn Grid.fuel_add(mut g: Grid, node: u64, item: u64, count: u64) -> u64 {
+    let add: u64 = g.fuel_room(node, item, count)
+    if add > 0u64 {
+        g.graph.nodes[node].fuel_item = item
+        g.graph.nodes[node].fuel_count = g.graph.nodes[node].fuel_count + add
+    }
+    add
+}
+
+/// How many of `count` of `item` the fuel slot of the Generator at `node` would take.
+pub fn Grid.fuel_room(g: Grid, node: u64, item: u64, count: u64) -> u64 {
+    if g.graph.nodes[node].kind != Kind.Burner || g.fuel_ticks(item) == 0u64 {
+        return 0u64
+    }
+    let have: u64 = g.graph.nodes[node].fuel_count
+    if have > 0u64 && g.graph.nodes[node].fuel_item != item { 0u64 } else { least(count, minus(g.fuel_most(item), have)) }
+}
+
+/// The most pieces of `item` that a Generator's fuel slot holds: a stack.
+pub fn Grid.fuel_most(g: Grid, item: u64) -> u64 {
+    least(FUEL_SLOT_MAX, if g.specials.at.contains(item) { g.stack_size(item) } else { stack_max(g.crafts.sizes, item) })
+}
+
+/// How many pieces of fuel wait in the Generator at `node`. An empty bucket is none.
+pub fn Grid.fuel_waiting(g: Grid, node: u64) -> u64 {
+    if g.fuel_ticks(g.graph.nodes[node].fuel_item) == 0u64 { 0u64 } else { g.graph.nodes[node].fuel_count }
+}
+
+/// Empties the fuel slot of the Generator at `node` and returns what was in it. The piece that
+/// is already burning stays.
+pub fn Grid.fuel_take(mut g: Grid, node: u64) -> Stack {
+    let out: Stack = Stack { item: g.graph.nodes[node].fuel_item, count: g.graph.nodes[node].fuel_count }
+    g.graph.nodes[node].fuel_item = 0u64
+    g.graph.nodes[node].fuel_count = 0u64
+    out
+}
+
+/// One tick of every Generator and Passive Generator. Returns true when a Generator burned.
+///
+/// A Generator lights a new piece of fuel only while its network has room for energy. A piece
+/// that is alight burns at full rate into that room, and at its lowest rate, wasted, once the
+/// network is full. The last bucket of lava leaves its bucket in the slot. Of several Passive Generators, in one network or in several that share their
+/// energy over a Quartz Fiber, one works.
+pub fn Grid.run_generators(mut g: Grid) -> bool {
+    let burned: bool = false
+    let paced: Vec<bool> = Vec.filled<bool>(g.states.len(), false)
+    for node in 0u64..g.graph.nodes.len() {
+        let kind: Kind = g.graph.nodes[node].kind
+        if !(kind is .Burner | .Pacemaker) {
+            continue
+        }
+        g.graph.nodes[node].out = 0u64
+        let net: u64 = g.graph.nodes[node].net
+        if g.graph.nets[net].fault != HeartFault.None {
+            continue
+        }
+        let at: u64 = g.graph.nets[net].state
+        if kind == Kind.Pacemaker {
+            if !paced[at] {
+                for s in g.states[at].shared {
+                    paced[s] = true
+                }
+                g.graph.nodes[node].out = g.charge(at, g.graph.tuning.passive)
+            }
+            continue
+        }
+        let room: u64 = g.energy_room(at)
+        if g.graph.nodes[node].burn == 0u64 && g.fuel_waiting(node) > 0u64 && room > 0u64 {
+            let ticks: u64 = g.fuel_ticks(g.graph.nodes[node].fuel_item)
+            g.graph.nodes[node].fuel_count = g.graph.nodes[node].fuel_count - 1u64
+            if g.graph.nodes[node].fuel_count == 0u64 {
+                let rest: u64 = fuel_rest(g.graph.nodes[node].fuel_item)
+                g.graph.nodes[node].fuel_item = rest
+                g.graph.nodes[node].fuel_count = if rest == 0u64 { 0u64 } else { 1u64 }
+            }
+            g.graph.nodes[node].burn = ticks * g.graph.tuning.fuel
+        }
+        if g.graph.nodes[node].burn == 0u64 {
+            continue
+        }
+        // It slows down when the network is full, but a piece that is alight cannot be put out.
+        let want: u64 = least(most(room, g.graph.tuning.burn_least), g.graph.nodes[node].burn_most(g.graph.tuning))
+        let out: u64 = g.graph.nodes[node].burn_for(want)
+        g.graph.nodes[node].out = out
+        let _: u64 = g.charge(at, out)
+        burned = true
+    }
+    burned
+}
+
+/// Energy a stopped network must have stored before it starts again.
+pub fn Grid.boot_level(g: Grid, state: u64) -> u64 {
+    let second: u64 = g.states[state].draw * TICKS_PER_SECOND * BOOT_SECONDS
+    least(most(second, MILLI), g.states[state].energy_cap)
+}
+
+/// Charges every network its upkeep for this tick. A network that cannot pay stops, keeps what
+/// energy it has, and starts again once it has stored a second's worth of upkeep.
+pub fn Grid.settle_power(mut g: Grid) {
+    for n in 0u64..g.graph.nets.len() {
+        let at: u64 = g.graph.nets[n].state
+        if g.graph.nets[n].fault != HeartFault.None {
+            continue
+        }
+        let was: bool = g.states[at].powered
+        let need: u64 = g.states[at].draw
+        let have: u64 = g.energy_of(at)
+        let now: bool = if g.endless(at) { true } else if was { have >= need } else { have >= need && have >= g.boot_level(at) }
+        if now {
+            let _: u64 = g.drain(at, need)
+        }
+        g.graph.nets[n].powered = now
+        if now != was {
+            g.states[at].powered = now
+            if g.graph.nets[n].hearts > 0u64 {
+                let root: Pos = g.states[at].root
+                g.note(if now { EventKind.PowerBack } else { EventKind.PowerLost }, root, need, 0u64)
+            }
+            g.track_online(n)
+        }
+    }
+}
+
+/// A unit of power as a mod names it, and what one of it is worth in FE, as a fraction.
+pub struct PowerType {
+    /// Short name of the unit.
+    pub unit: str
+    /// Where players know it from.
+    pub from: str
+    pub fe_num: u64
+    pub fe_den: u64
+}
+
+/// The types of power a Creative Energy Source can give out. Marrow's cables and machines all
+/// speak FE, so the others are turned into FE at the rate their own mods use.
+pub fn power_types(t: Tuning) -> Vec<PowerType> {
+    [
+        PowerType { unit: "FE", from: "Forge Energy", fe_num: 1u64, fe_den: 1u64 },
+        PowerType { unit: "RF", from: "Redstone Flux", fe_num: 1u64, fe_den: 1u64 },
+        PowerType { unit: "J", from: "Mekanism joules", fe_num: 2u64, fe_den: 5u64 },
+        PowerType { unit: "EU", from: "IndustrialCraft", fe_num: 4u64, fe_den: 1u64 },
+        PowerType { unit: "E", from: "TechReborn", fe_num: 4u64, fe_den: 1u64 },
+        PowerType { unit: "BU", from: "Bioenergetic Units", fe_num: t.fe, fe_den: MILLI },
+    ]
+}
+
+/// The type numbered `code`; the first one when there is no such number.
+pub fn power_type(code: u8, tuning: Tuning) -> PowerType {
+    let all: Vec<PowerType> = power_types(tuning)
+    let at: u64 = if code.to_u64() < all.len() { code.to_u64() } else { 0u64 }
+    let t: PowerType = all[at].clone()
+    t
+}
+
+/// What `amount` of this power is worth in FE.
+pub fn PowerType.to_fe(t: PowerType, amount: u64) -> u64 {
+    least(amount, POWER_RATE_MAX) * t.fe_num / t.fe_den
+}
+
+/// The most a Creative Energy Source gives out in a tick, in its own unit.
+pub const POWER_RATE_MAX: u64 = 1000000000000u64
+/// The port face that stands for every side of a block at once.
+pub const FACE_ANY: u8 = 255u8
+
+/// The name Marrow's ports give to FE.
+pub fn fe_key() -> u64 {
+    resource.key_new(.Energy, 1u32, 0u32).bits
+}
+
+/// The power port of the block at `pos` as the game has it now. A port is found by
+/// looking at it from next door, so this looks up from the block below.
+priv fn acceptor_port(pos: Pos) -> marrow.PortView needs { marrow.WorldRead } {
+    let below: Pos = pos.step(FACE_DOWN)
+    marrow.WorldRead.port_query_neighbor(below.dim, below.x, below.y, below.z, FACE_UP, marrow.PORT_DOMAIN_ENERGY)
+}
+
+/// True when a port that is open for `has` should be set anew for a network with room for `room`:
+/// when it lets in too much, or an eighth less than it could. A big Controller has hundreds of
+/// ports, and the room changes a little in every tick.
+pub fn port_is_off(has: u64, room: u64) -> bool {
+    has > room || room - has > room / 8u64
+}
+
+/// Moves the power that reached each Energy Acceptor and Controller into its network, and opens its
+/// port for as much as the network has room for now. A network can take in no more in one tick than
+/// it can store, as in AE2.
+pub fn Grid.run_acceptors(mut g: Grid) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for node in 0u64..g.graph.nodes.len() {
+        if !g.graph.nodes[node].kind.takes_power() {
+            continue
+        }
+        let pos: Pos = g.graph.nodes[node].pos
+        let net: u64 = g.graph.nodes[node].net
+        let at: u64 = g.graph.nets[net].state
+        let sound: bool = g.graph.nets[net].fault == HeartFault.None
+        let port: marrow.PortView = acceptor_port(pos)
+        g.graph.nodes[node].out = 0u64
+        let offered: u64 = if port.present { to_count(port.amount) } else { 0u64 }
+        let room: u64 = if sound { g.graph.tuning.to_fe(g.energy_room(at)) } else { 0u64 }
+        let take: u64 = least(offered, room)
+        if take > 0u64 {
+            g.graph.nodes[node].out = g.charge(at, g.graph.tuning.of_fe(take))
+        }
+        if offered > take {
+            let _: bool = marrow.WorldWrite.port_sync_state(pos.dim, pos.x, pos.y, pos.z, FACE_ANY, marrow.PORT_DOMAIN_ENERGY, port.resource_hash, port.meta_id, to_delta(offered - take))
+            continue
+        }
+        let open: u64 = room - take
+        if !port.present || offered > 0u64 || port_is_off(to_count(port.capacity), open) {
+            let _: bool = marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, FACE_ANY, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_INSERT, to_delta(open))
+        }
+    }
+}
+
+/// Lets every Creative Energy Source push the power it is set to into the blocks around it. The
+/// amount is for each block that takes power, every tick.
+pub fn Grid.run_sources(mut g: Grid) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for node in 0u64..g.graph.nodes.len() {
+        if g.graph.nodes[node].kind != Kind.CreativeSource {
+            continue
+        }
+        let pos: Pos = g.graph.nodes[node].pos
+        let amount: u64 = power_type(g.graph.nodes[node].power_type, g.graph.tuning).to_fe(g.graph.nodes[node].power_rate)
+        let sent: u64 = 0u64
+        let ports: u32 = 0u32
+        for face in 0u8..6u8 {
+            let nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_ENERGY)
+            if !nb.present || (nb.access & marrow.PORT_ACCESS_INSERT) == 0u8 {
+                continue
+            }
+            ports = ports + 1u32
+            if amount > 0u64 {
+                let there: Pos = pos.step(face)
+                sent = sent + to_count(marrow.WorldWrite.port_insert(there.dim, there.x, there.y, there.z, nb.face, marrow.PORT_DOMAIN_ENERGY, fe_key(), 0u32, to_delta(amount), false))
+            }
+        }
+        // Counted in FE, which is what the ports speak.
+        g.graph.nodes[node].out = sent
+        g.graph.nodes[node].ports = ports
+    }
+}
+
+/// One tick of power: creative sources push, generators burn, Acceptors and Controllers take in
+/// what reached them, and every network pays its upkeep.
+pub fn Live.run_power(mut live: Live) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for pos in live.unwire {
+        let _: bool = marrow.WorldWrite.port_unregister(pos.dim, pos.x, pos.y, pos.z, FACE_ANY, marrow.PORT_DOMAIN_ENERGY)
+    }
+    live.unwire.clear()
+    live.grid.run_sources()
+    if live.grid.run_generators() {
+        live.dirty = true
+    }
+    live.grid.run_acceptors()
+    live.grid.settle_power()
+    live.grid.tend_tunnels()
+}
+
+/// A BU amount in whole units, for showing.
+pub fn bu(milli: u64) -> str {
+    group(milli / MILLI)
+}
+
+/// A rate in BU a tick with one decimal, for showing.
+pub fn bu_rate(milli: u64) -> str {
+    let tenths: u64 = (milli + 50u64) / 100u64
+    if tenths % 10u64 == 0u64 { group(tenths / 10u64) } else { "${group(tenths / 10u64)}.${tenths % 10u64}" }
+}

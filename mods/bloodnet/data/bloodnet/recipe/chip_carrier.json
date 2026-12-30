@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "NFN",
+    "BBB"
+  ],
+  "key": {
+    "N": "minecraft:iron_nugget",
+    "F": "bloodnet:filament",
+    "B": "minecraft:brick"
+  },
+  "result": {
+    "id": "bloodnet:chip_carrier",
+    "count": 4
+  }
+}

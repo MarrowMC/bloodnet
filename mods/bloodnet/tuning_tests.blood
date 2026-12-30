@@ -1,0 +1,115 @@
+namespace bloodnet
+
+test "numbers of the settings file read and write alike" {
+    assert thousandths("20") is .Some(20000u64) && thousandths(" 1.35 ") is .Some(1350u64) && thousandths("0.025") is .Some(25u64)
+    assert thousandths("1.23456") is .Some(1234u64) && thousandths(".5") is .Some(500u64)
+    for bad in ["", ".", "ten", "-1", "1.2.3", "1,5"] {
+        assert thousandths(bad) is .None
+    }
+    for n in [0u64, 25u64, 500u64, 1350u64, 20000u64, 1250000u64, 1050u64] {
+        assert (thousandths(thousandths_text(n)) ?? NONE) == n
+    }
+    assert channel_mode("x3") is .Some(3u64) && channel_mode("infinite") is .Some(0u64) && channel_mode("9") is .None
+}
+
+/// A Controller, two cables of the kind `cable` and `parts` cables more with two Terminals each.
+priv fn t_line(cable: Kind, parts: i32, channels: u64, heart: bool) -> Graph {
+    let g: Graph = Graph.new()
+    g.tuning.channels = channels
+    if heart {
+        let _: bool = g.add(Pos.at(0i32, 0i32, 64i32, 0i32), Kind.Heart)
+    }
+    for x in 1i32..parts + 3i32 {
+        let at: Pos = Pos.at(0i32, x, 64i32, 0i32)
+        let _: bool = g.add(at, cable)
+        if x > 2i32 {
+            let _: bool = g.add(at.on(FACE_NORTH), Kind.Console)
+            let _: bool = g.add(at.on(FACE_SOUTH), Kind.Console)
+        }
+    }
+    g.rebuild()
+    g
+}
+
+test "the channel mode sets how many channels a cable carries" {
+    for (mode, most_of_it) in [(1u64, 8u64), (2u64, 16u64), (4u64, 32u64), (0u64, 40u64)] {
+        let g: Graph = t_line(Kind.Nerve, 20i32, mode, true)
+        assert g.nets[0u64].wanted == 40u64 && g.nets[0u64].channels == most_of_it
+        // The cable is full, or has more channels on it than usual: all its lines are lit.
+        let first: u64 = g.find(Pos.at(0i32, 1i32, 64i32, 0i32)) ?? NONE
+        assert g.nodes[first].channels == most_of_it
+    }
+    // Without a Controller all devices work, or none.
+    assert t_line(Kind.Capillary, 5i32, 1u64, false).nets[0u64].channels == 0u64
+    assert t_line(Kind.Capillary, 5i32, 2u64, false).nets[0u64].channels == 10u64
+    assert t_line(Kind.Capillary, 9i32, 2u64, false).nets[0u64].channels == 0u64
+    assert t_line(Kind.Capillary, 9i32, 0u64, false).nets[0u64].channels == 18u64
+    assert of_limit(3u64, 0u64) == "3" && of_limit(3u64, 8u64) == "3 of 8" && !at_limit(99u64, 0u64) && at_limit(8u64, 8u64)
+}
+
+test "energy of other mods is worth what the settings say" {
+    let t: Tuning = Tuning.usual()
+    assert t.to_fe(7u64 * MILLI) == 14u64 && t.of_fe(14u64) == 7u64 * MILLI && t.toll(800u64) == 10u64 * MILLI
+    t.fe = 500u64
+    assert t.to_fe(7u64 * MILLI) == 3u64 && t.of_fe(3u64) == 6u64 * MILLI
+    t.fe = 4000u64
+    t.tunnel_tax = 0u64
+    assert t.to_fe(7u64 * MILLI) == 28u64 && t.toll(800u64) == 0u64
+}
+
+test "a network uses as much more energy as the settings say" {
+    let g: Grid = Grid.new()
+    g.graph.tuning.usage = 2500u64
+    let _: bool = g.place(Pos.at(0i32, 0i32, 64i32, 0i32), Kind.Heart)
+    assert g.states[0u64].draw == 15u64 * MILLI && g.own_draw(0u64) == 15u64 * MILLI
+    let _: u64 = g.charge(0u64, 100u64 * MILLI)
+    let stone: u64 = marrow.channel_hash("minecraft:stone")
+    assert g.afford(0u64, stone, 64u64) == 40u64
+    g.pay_moved(0u64, stone, 10u64)
+    assert g.energy_of(0u64) == 75u64 * MILLI
+}
+
+test "speeds and ranges follow the settings" {
+    let t: Tuning = Tuning.usual()
+    t.bench = 40000u64
+    t.port = 1024000u64
+    t.bus = 2000u64
+    let n: Node = Node.new(Pos.at(0i32, 0i32, 64i32, 0i32), Kind.Workcell)
+    assert n.bench_ticks(t) == 40u64 && n.bench_ticks(t) * n.bench_draw(t) == 100u64 * MILLI
+    assert n.port_rate(t) == 1024u64 && n.bus_rate(t) == 10u64 && t.bus_rest() == 20u64
+    t.reach = 32000u64
+    t.booster_reach = 2000u64
+    t.booster_energy = 500u64
+    assert t.reach_of(0u64) == 32.0f64 && t.reach_of(4u64) == 48.0f64 && t.booster_draw(1u64) == 500u64
+    t.booster_power = 1000u64
+    assert t.reach_of(4u64) == 40.0f64
+}
+
+test "the words for a block name the numbers as they are set" {
+    let t: Tuning = Tuning.usual()
+    for k in [Kind.Heart, Kind.Capillary, Kind.Vein, Kind.Artery, Kind.Nerve, Kind.Spine, Kind.Acceptor, Kind.Burner, Kind.Pacemaker, Kind.Workcell, Kind.IoPort, Kind.MaskWriter, Kind.Litho, Kind.Drive] {
+        assert t.about(k) == k.about()
+    }
+    let o: Tuning = Tuning { channels: 2u64, fe: 2500u64, usage: 2000u64, passive: 5000u64, burn_most: 80000u64, port: 64000u64, ..t }
+    // Each of these names a number that is different now.
+    for k in [Kind.Heart, Kind.Capillary, Kind.Vein, Kind.Artery, Kind.Nerve, Kind.Spine, Kind.Acceptor, Kind.Burner, Kind.Pacemaker, Kind.Workcell, Kind.IoPort, Kind.MaskWriter] {
+        assert o.about(k) != k.about()
+    }
+}
+
+test "a saved network comes back with the settings of its time" {
+    let g: Grid = Grid.new()
+    for x in 0i32..6i32 {
+        let at: Pos = Pos.at(0i32, x, 64i32, 0i32)
+        let _: bool = g.place(at, Kind.Capillary)
+        let _: bool = g.place(at.on(FACE_NORTH), Kind.Console)
+        let _: bool = g.place(at.on(FACE_SOUTH), Kind.Console)
+    }
+    assert g.graph.nets[0u64].channels == 0u64
+    let more: Tuning = Tuning { channels: 2u64, ..Tuning.usual() }
+    let .Some(back) = Grid.decode_with(g.encode().view_of(), more) else {
+        assert false
+        return
+    }
+    assert back.graph.nets[0u64].channels == 12u64
+}

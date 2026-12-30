@@ -1,0 +1,241 @@
+namespace bloodnet
+
+/// The world saved and loaded, with the recipes and as much energy as before.
+priv fn fab_reload(mut g: Grid) -> Grid {
+    let h: Grid = Grid.decode(g.encode().view_of()) ?? Grid.new()
+    h.free_power = g.free_power
+    h.fabs.book = FabBook.sample()
+    h
+}
+
+/// A line that looks north and is at work on three layers, a Mask Writer that writes, and a cable between.
+priv fn fab_busy() -> Grid {
+    let g: Grid = fab_row([Kind.Etcher, Kind.Litho, Kind.Deposition, Kind.Etcher, Kind.Deposition], false)
+    g.fabs.lines[0u64].optics = 2u8
+    fab_fit(mut g)
+    for (slot, name) in [(0u64, "mask_memory"), (3u64, "mask_routing"), (8u64, "mask_logic")] {
+        assert g.line_mask(0u64, slot, id_of(name)) == .Some(0u64)
+    }
+    fab_feed(mut g, F_ARRAY, 12u64)
+    fab_ticks(mut g, 2700u64)
+    assert g.place(fab_at(3i32), Kind.MaskWriter) && g.set_front(g.graph.find(fab_at(3i32)) ?? NONE, FACE_WEST)
+    let d: u64 = g.fabs.desk_of.lookup(fab_at(3i32)) ?? NONE
+    assert g.desk_put(d, id_of("blank_mask"), 7u64, false) == 7u64
+    g.desk_want(d, id_of("mask_power"))
+    fab_ticks(mut g, 1200u64)
+    g.line_only(0u64, id_of("die_logic"))
+    fab_feed(mut g, F_LOGIC, 2u64)
+    g.desk_want(d, id_of("mask_sensor"))
+    fab_ticks(mut g, 770u64)
+    assert g.fabs.lines[0u64].wafers.len() == 5u64 && !g.fabs.lines[0u64].out.is_empty()
+    g
+}
+
+/// Dies that are done in `l`, and those that the wafers under way and `more` others will be.
+priv fn fab_due(l: FabLine, more: u64) -> u64 {
+    let sum: u64 = l.wafers.len() * 2u64 + more
+    for st in l.out {
+        sum = sum + st.count
+    }
+    for w in l.wafers {
+        sum = sum + (if w.die == id_of("die_logic") { 6u64 } else { 0u64 })
+    }
+    sum
+}
+
+/// True when both hold the same and are as far with it. Positions and places may differ.
+priv fn fab_same(a: FabLine, b: FabLine) -> bool {
+    if a.masks != b.masks || a.optics != b.optics || a.parts != b.parts || a.only != b.only || a.turn != b.turn || a.stock != b.stock || a.out != b.out || a.kinds != b.kinds || a.wafers.len() != b.wafers.len() {
+        return false
+    }
+    for i in 0u64..a.wafers.len() {
+        let (x, y): (Wafer, Wafer) = (a.wafers[i], b.wafers[i])
+        if x.die != y.die || x.wafer != y.wafer || x.layer != y.layer || x.stage != y.stage || x.at != y.at || x.from != y.from || x.work != y.work {
+            return false
+        }
+    }
+    true
+}
+
+test "lines with their wafers under way and Mask Writers survive a save and load" {
+    let g: Grid = fab_busy()
+    let h: Grid = fab_reload(mut g)
+    assert h.fabs.lines.len() == 1u64 && h.fabs.lines[0u64].pos == fab_at(-1i32) && fab_same(g.fabs.lines[0u64], h.fabs.lines[0u64])
+    assert h.fabs.lines[0u64].blocks == g.fabs.lines[0u64].blocks && h.fabs.lines[0u64].front == FACE_NORTH
+    let d: MaskDesk = h.fabs.desks[h.fabs.desk_of.lookup(fab_at(3i32)) ?? NONE].clone()
+    assert d.blank == Stack { item: id_of("blank_mask"), count: 6u64 } && d.want == id_of("mask_sensor") && d.work == 770u64
+    assert d.out == [Stack { item: id_of("mask_power"), count: 1u64 }]
+    // Nothing happens before the recipes are read, and then both go on alike.
+    h.fabs.book = FabBook.new()
+    fab_ticks(mut h, 300u64)
+    assert fab_same(g.fabs.lines[0u64], h.fabs.lines[0u64])
+    h.fabs.book = FabBook.sample()
+    for _ in 0u64..40u64 {
+        fab_ticks(mut g, 250u64)
+        fab_ticks(mut h, 250u64)
+        assert fab_same(g.fabs.lines[0u64], h.fabs.lines[0u64])
+    }
+    assert g.fabs.lines[0u64].wafers.is_empty()
+}
+
+test "a line saved by the first version, with one byte for the work on a wafer, is still read" {
+    let g: Grid = fab_busy()
+    let l: FabLine = g.fabs.lines[0u64].clone()
+    let now: Vec<u8> = Vec.new<u8>()
+    put_line(mut now, l)
+    // The Power Circuits are not in it yet: 4 bytes at the end. Before them are the wafers, 24 bytes each, and the last
+    // four of those are the ticks.
+    assert l.parts == 16u64
+    now.truncate(now.len() - 4u64)
+    let wafers: u64 = l.wafers.len()
+    let old: Vec<u8> = now.clone()
+    old.truncate(now.len() - wafers * 24u64)
+    for i in 0u64..wafers {
+        for k in 0u64..20u64 {
+            old.push(now[now.len() - (wafers - i) * 24u64 + k])
+        }
+        old.push(least(l.wafers[i].work, 60u64).to_u8())
+    }
+    let section: Vec<u8> = [1u8]
+    // Two in a row, as in a piece of the world that is in a spatial cell.
+    put_record(mut section, old)
+    put_record(mut section, old)
+    let f: Fabs = Fabs.new()
+    assert f.get_section(SECTION_LINES, section) == .Some(true) && f.lines.len() == 2u64
+    for x in f.lines {
+        assert x.stock == l.stock && x.masks == l.masks && x.wafers.len() == wafers && x.parts == 0u64
+        for i in 0u64..wafers {
+            assert x.wafers[i].die == l.wafers[i].die && x.wafers[i].work == least(l.wafers[i].work, 60u64)
+        }
+    }
+}
+
+test "circuits in a Mask Writer and optics in a line are saved" {
+    let g: Grid = fab_busy()
+    let d: u64 = g.fabs.desk_of.lookup(fab_at(3i32)) ?? NONE
+    g.fabs.desks[d].parts = [Stack { item: id_of("circuit_power"), count: 9u64 }, Stack { item: id_of("circuit_memory"), count: 64u64 }]
+    let had: Vec<Stack> = g.fabs.desks[d].parts.clone()
+    g.fabs.lines[0u64].optics = 1u8
+    let h: Grid = fab_reload(mut g)
+    assert h.fabs.desks[h.fabs.desk_of.lookup(fab_at(3i32)) ?? NONE].parts == had && h.fabs.lines[0u64].optics == 1u8
+    // The first version had no circuits: there the record ends before them, 8 bytes sooner for an empty list or more.
+    let one: Vec<u8> = Vec.new<u8>()
+    let bare: MaskDesk = g.fabs.desks[d].clone()
+    bare.parts.clear()
+    put_desk(mut one, bare)
+    let empty: Vec<u8> = Vec.new<u8>()
+    put_stacks(mut empty, bare.parts)
+    one.truncate(one.len() - empty.len())
+    let section: Vec<u8> = [1u8]
+    put_record(mut section, one)
+    let f: Fabs = Fabs.new()
+    assert f.get_section(SECTION_DESKS, section) == .Some(true) && f.desks.len() == 1u64 && f.desks[0u64].blank == bare.blank && f.desks[0u64].out == bare.out
+}
+
+test "the Power Circuits of a line are saved, and a line of the second version has none" {
+    let g: Grid = fab_row([Kind.Litho, Kind.Etcher, Kind.Etcher, Kind.Deposition], false)
+    // Nothing else is in it: that is reason enough for a record.
+    assert g.line_fit(0u64, 5u64, false) == 5u64 && fab_reload(mut g).fabs.lines[0u64].parts == 5u64
+    let now: Vec<u8> = Vec.new<u8>()
+    put_line(mut now, g.fabs.lines[0u64])
+    now.truncate(now.len() - 4u64)
+    let section: Vec<u8> = [2u8]
+    put_record(mut section, now)
+    put_record(mut section, now)
+    let f: Fabs = Fabs.new()
+    assert f.get_section(SECTION_LINES, section) == .Some(true) && f.lines.len() == 2u64 && f.lines[1u64].parts == 0u64 && f.lines[1u64].blocks.len() == 4u64
+}
+
+test "a wafer without a machine is saved too" {
+    let g: Grid = fab_busy()
+    for x in [0i32, -3i32] {
+        assert g.remove(fab_at(x)) is .Some(_)
+    }
+    let lost: u64 = 0u64
+    for w in g.fabs.lines[0u64].wafers {
+        lost = lost + (if w.at == NONE { 1u64 } else { 0u64 })
+    }
+    assert lost == 3u64 && g.line_state(0u64) == LineState.Needs(Kind.Etcher)
+    let h: Grid = fab_reload(mut g)
+    assert fab_same(g.fabs.lines[0u64], h.fabs.lines[0u64])
+    assert h.place(fab_at(0i32), Kind.Etcher) && h.set_front(h.graph.find(fab_at(0i32)) ?? NONE, FACE_NORTH)
+    let due: u64 = fab_due(h.fabs.lines[0u64], count_in(h.fabs.lines[0u64].stock, fab_mc("redstone")) * 8u64)
+    fab_ticks(mut h, 30000u64)
+    assert h.fabs.lines[0u64].wafers.is_empty() && h.crafts.spill.is_empty() && fab_due(h.fabs.lines[0u64], 0u64) == due
+}
+
+test "a world without lines has no sections of them, and one it cannot read does not stop the rest" {
+    let g: Grid = Grid.unmetered()
+    assert g.place(fab_at(0i32), Kind.Litho) && g.place(fab_at(9i32), Kind.MaskWriter)
+    let out: Vec<u8> = Vec.new<u8>()
+    g.fabs.put_sections(mut out)
+    assert out.is_empty()
+    let busy: Grid = fab_busy()
+    let one: Vec<u8> = Vec.new<u8>()
+    put_line(mut one, busy.fabs.lines[0u64])
+    let whole: Vec<u8> = [FAB_VERSION]
+    // Something added at the end by a later version, a record cut short, and one that is right.
+    let longer: Vec<u8> = one.clone()
+    longer.push_u64_le(12345u64)
+    put_record(mut whole, longer)
+    let cut: Vec<u8> = one.clone()
+    cut.truncate(one.len() - 9u64)
+    put_record(mut whole, cut)
+    put_record(mut whole, one)
+    let f: Fabs = Fabs.new()
+    assert f.get_section(SECTION_LINES, whole) == .Some(true) && f.lines.len() == 2u64
+    for l in f.lines {
+        assert l.wafers.len() == 5u64 && l.stock == busy.fabs.lines[0u64].stock
+    }
+    // Every way to cut the section short, and a newer version of it.
+    for n in 0u64..whole.len() {
+        let part: Vec<u8> = whole.clone()
+        part.truncate(n)
+        let some: Fabs = Fabs.new()
+        assert some.get_section(SECTION_LINES, part) == .Some(true) && some.get_section(SECTION_DESKS, part) == .Some(true)
+    }
+    whole[0u64] = FAB_VERSION + 1u8
+    let newer: Fabs = Fabs.new()
+    assert newer.get_section(SECTION_LINES, whole) == .Some(true) && newer.lines.is_empty()
+}
+
+test "what players ordered and lines are saved side by side" {
+    let g: Grid = fab_busy()
+    g.wanted.push(Wanted { who: (1u64, 2u64), item: 77u64, seen: true })
+    let h: Grid = fab_reload(mut g)
+    assert h.wanted.len() == 1u64 && h.wanted[0u64].item == 77u64 && h.fabs.lines.len() == 1u64 && h.fabs.desks.len() == 1u64
+}
+
+test "a line and a Mask Writer keep everything when they are lifted and set down, turned any way" {
+    let from: Bounds = Bounds { dim: 0i32, x: -4i32, y: 64i32, z: 0i32, w: 8i32, h: 2i32, d: 3i32 }
+    for turn in 0u8..4u8 {
+        let g: Grid = fab_busy()
+        assert g.cut_line(from) is .None
+        // Another line, which stays.
+        assert g.place(Pos.at(0i32, 0i32, 90i32, 0i32), Kind.Litho)
+        g.fabs.lines[1u64].masks[0u64] = id_of("mask_logic")
+        let old: FabLine = g.fabs.lines[0u64].clone()
+        let (h, to): (Grid, Bounds) = carried_over(mut g, from, turn)
+        assert g.crafts.spill.is_empty() && h.crafts.spill.is_empty()
+        assert g.fabs.lines.len() == 1u64 && g.fabs.desks.is_empty() && g.fabs.lines[0u64].masks[0u64] == id_of("mask_logic")
+        h.fabs.book = FabBook.sample()
+        let there: Pos = turn_pos(Pos.at(0i32, 3i32, 0i32, 0i32), from.bare(), to, turn)
+        let l: u64 = h.fabs.line_of.lookup(there) ?? NONE
+        assert h.fabs.lines.len() == 2u64 && h.fabs.lines[l].pos == there && fab_same(old, h.fabs.lines[l])
+        assert h.fabs.lines[l].front == turn_face(FACE_NORTH, turn) && h.fabs.lines[l].blocks.len() == 5u64
+        let d: MaskDesk = h.fabs.desks[h.fabs.desk_of.lookup(turn_pos(Pos.at(0i32, 7i32, 0i32, 0i32), from.bare(), to, turn)) ?? NONE].clone()
+        assert d.blank.count == 6u64 && d.want == id_of("mask_sensor") && d.work == 770u64 && d.out.len() == 1u64
+        let due: u64 = fab_due(old, count_in(old.stock, fab_mc("redstone")) * 8u64)
+        fab_ticks(mut h, 15000u64)
+        assert h.fabs.lines[l].wafers.is_empty() && fab_due(h.fabs.lines[l], 0u64) == due
+    }
+}
+
+test "a box may not cut a line in two" {
+    let g: Grid = fab_busy()
+    let from: Bounds = Bounds { dim: 0i32, x: -2i32, y: 64i32, z: 0i32, w: 9i32, h: 1i32, d: 1i32 }
+    assert g.cut_line(from) is .Some(at) && from.has(at) && g.fabs.line_of.contains(at)
+    assert g.cut_line(Bounds { x: -4i32, ..from }) is .None && g.cut_line(Bounds { x: 1i32, ..from }) is .None
+    // Machines that make no line are no matter.
+    assert g.remove(fab_at(-1i32)) is .Some(_) && g.cut_line(from) is .None
+}

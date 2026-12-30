@@ -1,0 +1,217 @@
+namespace bloodnet
+
+// How the machines of a line turn, join and light up.
+
+priv fn fs(x: i32, z: i32) -> Pos {
+    Pos.at(0i32, x, 64i32, z)
+}
+
+priv fn fs_node(g: Grid, pos: Pos) -> u64 {
+    g.graph.find(pos) ?? NONE
+}
+
+/// A machine that looks towards `front`.
+priv fn fs_put(mut g: Grid, pos: Pos, kind: Kind, front: u8) {
+    assert g.place(pos, kind)
+    let _: bool = g.set_front(fs_node(g, pos), front)
+}
+
+/// What the game shows at `pos` once `changes` are carried out.
+priv fn fs_shown(changes: Vec<Reshape>, pos: Pos) -> u32 {
+    let out: u32 = 0u32
+    for r in changes {
+        if r.pos == pos {
+            out = r.state
+        }
+    }
+    out
+}
+
+test "all 32 states of the three machines say which way they look and what they join" {
+    let s: Shapes = Shapes.new()
+    let seen: Vec<u32> = Vec.new<u32>()
+    for kind in [Kind.Litho, Kind.Etcher, Kind.Deposition] {
+        let .Some((first, last)) = s.reach_of(kind) else { assert false; return }
+        assert last - first + 1u32 == LINE_STATES && s.has_front(kind)
+        for index in 0u32..LINE_STATES {
+            let (lit, front, left, right): (bool, u8, bool, bool) = line_state_parts(index)
+            assert line_state_index(lit, front, left, right) == index
+            assert s.front(kind, first + index) == .Some(front)
+            assert !seen.contains(first + index)
+            seen.push(first + index)
+        }
+        // Marrow lists them as active, front, left, right, `true` before `false`.
+        assert line_state_parts(0u32) == (true, FACE_NORTH, true, true)
+        assert line_state_parts(1u32) == (true, FACE_NORTH, true, false)
+        assert line_state_parts(2u32) == (true, FACE_NORTH, false, true)
+        assert line_state_parts(4u32) == (true, FACE_SOUTH, true, true)
+        assert line_state_parts(8u32) == (true, FACE_WEST, true, true)
+        assert line_state_parts(31u32) == (false, FACE_EAST, false, false)
+        assert s.front(kind, first - 1u32) is .None && s.front(kind, last + 1u32) is .None
+        for front in turn_faces() {
+            let .Some(state) = s.turned(kind, front) else { assert false; return }
+            assert s.front(kind, state) == .Some(front) && line_state_parts(state - first) == (false, front, false, false)
+        }
+        assert s.turned(kind, FACE_UP) is .None
+    }
+    assert seen.len() == 96u64
+}
+
+test "a Mask Writer turns like a Drive" {
+    let s: Shapes = Shapes.new()
+    assert s.has_front(Kind.MaskWriter) && !s.rows.contains(Kind.MaskWriter.code())
+    for front in turn_faces() {
+        let .Some(state) = s.turned(Kind.MaskWriter, front) else { assert false; return }
+        assert s.front(Kind.MaskWriter, state) == .Some(front)
+    }
+    let live: Live = live_fresh()
+    live.shapes = Shapes.new()
+    assert live.grid.place(fs(0i32, 0i32), Kind.MaskWriter)
+    live.turn_placed(fs(0i32, 0i32), FACE_WEST, FACE_UP)
+    assert live.grid.graph.nodes[fs_node(live.grid, fs(0i32, 0i32))].front == FACE_WEST
+    assert live.hung.len() == 1u64 && s.turned(Kind.MaskWriter, FACE_WEST) == .Some(live.hung[0u64].state)
+}
+
+test "a machine joins the ones on its left and right that look the same way, whichever way that is" {
+    let s: Shapes = Shapes.new()
+    for front in turn_faces() {
+        let g: Grid = Grid.unmetered()
+        let at: Pos = fs(0i32, 0i32)
+        let (left, right): (Pos, Pos) = (at.step(left_of(front)), at.step(face_opposite(left_of(front))))
+        for (pos, kind) in [(left, Kind.Etcher), (at, Kind.Litho), (right, Kind.Deposition)] {
+            fs_put(mut g, pos, kind, front)
+        }
+        let changes: Vec<Reshape> = g.reshape(s, at, false)
+        for (pos, kind, l, r) in [(left, Kind.Etcher, false, true), (at, Kind.Litho, true, true), (right, Kind.Deposition, true, false)] {
+            let .Some((first, _)) = s.reach_of(kind) else { assert false; return }
+            let (_, turned, with_left, with_right): (bool, u8, bool, bool) = line_state_parts(fs_shown(changes, pos) - first)
+            assert turned == front && with_left == l && with_right == r
+            assert s.front(kind, fs_shown(changes, pos)) == .Some(front)
+        }
+        // Once drawn they stay as they are.
+        assert g.reshape(s, at, false).is_empty()
+        // One that turns away lets go of both, and they of it.
+        let _: bool = g.set_front(fs_node(g, at), left_of(front))
+        let apart: Vec<Reshape> = g.reshape(s, at, false)
+        assert apart.len() == 3u64
+        let .Some((etcher, _)) = s.reach_of(Kind.Etcher) else { assert false; return }
+        assert !line_state_parts(fs_shown(apart, left) - etcher).3
+        // And one that is taken away too.
+        let _: bool = g.set_front(fs_node(g, at), front)
+        let _: Vec<Reshape> = g.reshape(s, at, false)
+        assert g.remove(at) is .Some(_)
+        let gone: Vec<Reshape> = g.reshape(s, at, false)
+        assert gone.len() == 2u64 && !line_state_parts(fs_shown(gone, left) - etcher).3
+    }
+}
+
+test "machines behind, in front of, above and turned away from each other do not join" {
+    let s: Shapes = Shapes.new()
+    let g: Grid = Grid.unmetered()
+    let at: Pos = fs(0i32, 0i32)
+    fs_put(mut g, at, Kind.Litho, FACE_NORTH)
+    fs_put(mut g, at.step(FACE_NORTH), Kind.Etcher, FACE_NORTH)
+    fs_put(mut g, at.step(FACE_SOUTH), Kind.Etcher, FACE_NORTH)
+    fs_put(mut g, at.step(FACE_UP), Kind.Etcher, FACE_NORTH)
+    fs_put(mut g, at.step(FACE_EAST), Kind.Deposition, FACE_SOUTH)
+    let .Some((first, _)) = s.reach_of(Kind.Litho) else { assert false; return }
+    assert line_state_parts(fs_shown(g.reshape(s, at, true), at) - first) == (false, FACE_NORTH, false, false)
+}
+
+test "a machine placed beside a line looks the way the line does" {
+    let g: Grid = Grid.unmetered()
+    let at: Pos = fs(0i32, 0i32)
+    fs_put(mut g, at, Kind.Litho, FACE_NORTH)
+    // On its left and its right, wherever the player stands.
+    assert g.graph.row_front(fs(1i32, 0i32), FACE_WEST, FACE_WEST) == FACE_NORTH
+    assert g.graph.row_front(fs(-1i32, 0i32), FACE_SOUTH, FACE_DOWN) == FACE_NORTH
+    // Behind it, in front of it, above it and further away it looks at the player.
+    for pos in [fs(0i32, 1i32), fs(0i32, -1i32), at.step(FACE_UP), fs(2i32, 0i32)] {
+        assert g.graph.row_front(pos, FACE_WEST, FACE_DOWN) == FACE_WEST
+    }
+    // In the corner between two lines the one that looks at the player wins, then the one that was clicked.
+    fs_put(mut g, fs(1i32, 1i32), Kind.Etcher, FACE_EAST)
+    assert g.graph.row_front(fs(1i32, 0i32), FACE_EAST, FACE_WEST) == FACE_EAST
+    assert g.graph.row_front(fs(1i32, 0i32), FACE_NORTH, FACE_SOUTH) == FACE_NORTH
+    assert g.graph.row_front(fs(1i32, 0i32), FACE_WEST, FACE_SOUTH) == FACE_EAST
+    assert g.graph.row_front(fs(1i32, 0i32), FACE_WEST, FACE_WEST) == FACE_NORTH
+    // A Drive in a row says nothing.
+    fs_put(mut g, fs(5i32, 5i32), Kind.Drive, FACE_NORTH)
+    assert g.graph.row_front(fs(6i32, 5i32), FACE_WEST, FACE_WEST) == FACE_WEST
+}
+
+test "a block that a command put there keeps the front it was given" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let live: Live = live_fresh()
+    live.shapes = Shapes.new()
+    live.grid = Grid.unmetered()
+    live.grid.begin_tick()
+    for (x, kind, front) in [(0i32, Kind.Etcher, FACE_EAST), (0i32, Kind.MaskWriter, FACE_WEST), (0i32, Kind.Drive, FACE_SOUTH), (0i32, Kind.Litho, FACE_WEST)] {
+        let pos: Pos = fs(x, live.grid.tick.to_i32() * 3i32)
+        let state: u32 = live.shapes.turned(kind, front) ?? 0u32
+        assert state != 0u32 && live.grid.place(pos, kind)
+        live.fronts.push(Reshape { pos, state: 0u32 })
+        // The world may get the block a tick after the mod hears of it.
+        let _: bool = provide { marrow.SimHost(s) } { live.run_fronts(); true }
+        assert live.fronts.len() == 1u64 && live.grid.graph.nodes[fs_node(live.grid, pos)].front == SIDE_WHOLE
+        assert live.grid.line_look(fs_node(live.grid, pos)) is .None
+        let _: bool = provide { marrow.SimHost(s) } {
+            marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, state)
+            live.run_fronts()
+            true
+        }
+        assert live.fronts.is_empty() && live.grid.graph.nodes[fs_node(live.grid, pos)].front == front
+        live.grid.begin_tick()
+    }
+}
+
+test "a machine whose front is not known yet is left as the game shows it" {
+    let s: Shapes = Shapes.new()
+    let g: Grid = Grid.unmetered()
+    assert g.place(fs(0i32, 0i32), Kind.Etcher)
+    assert g.reshape(s, fs(0i32, 0i32), true).is_empty() && g.stale_moods(s).is_empty()
+}
+
+/// One tick of drawing, and what the game then has at `pos`, counted from the first state of `kind`.
+priv fn fs_drawn(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut live: Live, pos: Pos, kind: Kind) -> (bool, u8, bool, bool) {
+    live.grid.begin_tick()
+    let state: u32 = provide { marrow.SimHost(s) } {
+        live.run_fronts()
+        live.run_shapes()
+        marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)
+    }
+    let .Some((first, last)) = live.shapes.reach_of(kind) else { assert false; return (false, SIDE_WHOLE, false, false) }
+    assert state >= first && state <= last
+    line_state_parts(state - first)
+}
+
+test "the world shows a line as it grows, runs, and loses a machine" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let live: Live = live_fresh()
+    live.shapes = Shapes.new()
+    live.grid = Grid.unmetered()
+    live.painted = true
+    // The player looks south at the first, and from the side at the others.
+    for (x, kind, front, clicked) in [(0i32, Kind.Litho, FACE_NORTH, FACE_UP), (1i32, Kind.Etcher, FACE_EAST, FACE_EAST), (-1i32, Kind.Deposition, FACE_WEST, FACE_WEST)] {
+        assert live.grid.place(fs(x, 0i32), kind)
+        live.touched.push(fs(x, 0i32))
+        live.turn_placed(fs(x, 0i32), front, clicked)
+        assert fs_drawn(s, mut live, fs(x, 0i32), kind).1 == FACE_NORTH
+    }
+    assert fs_drawn(s, mut live, fs(0i32, 0i32), Kind.Litho) == (true, FACE_NORTH, true, true)
+    assert fs_drawn(s, mut live, fs(1i32, 0i32), Kind.Etcher) == (true, FACE_NORTH, false, true)
+    assert fs_drawn(s, mut live, fs(-1i32, 0i32), Kind.Deposition) == (true, FACE_NORTH, true, false)
+    // Something else drew over one of them: that is put right within a second.
+    let .Some((first, _)) = live.shapes.reach_of(Kind.Litho) else { assert false; return }
+    let _: bool = provide { marrow.SimHost(s) } { marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, first + 31u32); true }
+    for _ in 0u64..TICKS_PER_SECOND {
+        let _: (bool, u8, bool, bool) = fs_drawn(s, mut live, fs(0i32, 0i32), Kind.Litho)
+    }
+    assert fs_drawn(s, mut live, fs(0i32, 0i32), Kind.Litho) == (true, FACE_NORTH, true, true)
+    // Without its Etcher the rest is dark.
+    let _: bool = provide { marrow.SimHost(s) } { live.hear_gone(fs(1i32, 0i32), .Some(Ware { kind: Kind.Etcher, tint: TINT_PLAIN }), false); true }
+    assert fs_drawn(s, mut live, fs(0i32, 0i32), Kind.Litho) == (false, FACE_NORTH, false, true)
+    assert fs_drawn(s, mut live, fs(-1i32, 0i32), Kind.Deposition) == (false, FACE_NORTH, true, false)
+}

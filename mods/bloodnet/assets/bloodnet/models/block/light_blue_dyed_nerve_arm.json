@@ -1,0 +1,7 @@
+{
+  "parent": "bloodnet:block/nerve_arm",
+  "textures": {
+    "skin": "bloodnet:block/light_blue_dyed_nerve",
+    "particle": "bloodnet:block/light_blue_dyed_nerve"
+  }
+}

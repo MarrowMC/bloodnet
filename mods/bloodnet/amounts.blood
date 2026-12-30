@@ -1,0 +1,60 @@
+namespace bloodnet
+
+// How amounts are written: short where they stand on an icon, exact where there is room.
+
+/// What a bucket holds. Fluids are counted in thousandths of one.
+pub const BUCKET: u64 = 1000u64
+
+/// Letters for a thousand, a million and so on.
+priv const UNITS: str = "kMGTPE"
+
+/// `n` in at most five characters: 999, 1.2k, 12.3k, 123k, 4.2M. Never more than there is.
+pub fn brief(n: u64) -> str {
+    if n < 1000u64 {
+        return "${n}"
+    }
+    let unit: u64 = 1000u64
+    let at: u64 = 0u64
+    while n / unit >= 1000u64 {
+        unit = unit * 1000u64
+        at = at + 1u64
+    }
+    let whole: u64 = n / unit
+    let tenth: u64 = n % unit / (unit / 10u64)
+    let letter: str = UNITS[at..at + 1u64].clone()
+    if whole >= 100u64 || tenth == 0u64 { "${whole}${letter}" } else { "${whole}.${tenth}${letter}" }
+}
+
+/// Thousandths of a bucket after the point, without zeros at the end: 250 becomes ".25".
+pub fn point_text(milli: u64) -> str {
+    if milli == 0u64 {
+        return ""
+    }
+    let digits: str = "${1000u64 + milli}"
+    let end: u64 = 4u64
+    while digits.byte(end - 1u64) == 48u8 {
+        end = end - 1u64
+    }
+    ".${digits[1u64..end]}"
+}
+
+/// `n` of an item, or thousandths of a bucket of a fluid, short enough to stand on its icon.
+pub fn amount_brief(stuff: Stuff, n: u64) -> str {
+    if stuff == Stuff.Items {
+        return brief(n)
+    }
+    let buckets: u64 = n / BUCKET
+    if buckets == 0u64 {
+        return if n == 0u64 { "0" } else { "0${point_text(n)}" }
+    }
+    let tenth: u64 = n % BUCKET / 100u64
+    if buckets >= 100u64 || tenth == 0u64 { brief(buckets) } else { "${buckets}.${tenth}" }
+}
+
+/// The exact amount in words: "12,345", "2.345 buckets", "1 bucket".
+pub fn amount_exact(stuff: Stuff, n: u64) -> str {
+    if stuff == Stuff.Items {
+        return group(n)
+    }
+    "${group(n / BUCKET)}${point_text(n % BUCKET)} ${if n == BUCKET { "bucket" } else { "buckets" }}"
+}

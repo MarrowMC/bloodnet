@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "RLR",
+    "SGS",
+    "RSR"
+  ],
+  "key": {
+    "R": "minecraft:glowstone_dust",
+    "L": "bloodnet:circuit_dense_memory",
+    "G": "minecraft:glass",
+    "S": "bloodnet:craft_storage_16k"
+  },
+  "result": {
+    "id": "bloodnet:craft_storage_64k",
+    "count": 1
+  }
+}

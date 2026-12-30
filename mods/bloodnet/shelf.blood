@@ -1,0 +1,359 @@
+namespace bloodnet
+
+// The Interface: nine slots that others can reach, which the network keeps stocked. What a slot is
+// set to is in `Bus.list`, as for a bus, and how many in `Shelf.much`. A slot that is not set hands
+// on to the network whatever is put into it.
+
+/// Slots of an Interface.
+pub const SHELF_SLOTS: u64 = 9u64
+/// The most of an item in a slot, whatever its stacks, and the most of a fluid.
+pub const SHELF_ITEMS: u64 = 64u64
+pub const SHELF_FLUID: u64 = 4000u64
+/// Ticks until an Interface tries again what it could not do, at first and at most.
+priv const SHELF_EVERY: u64 = 5u64
+priv const SHELF_REST: u64 = 120u64
+
+/// What an Interface holds and is set to hold. Both lists are empty on every other block.
+pub struct Shelf {
+    /// How many each slot is set to.
+    pub much: Vec<u64>
+    /// What is in each slot; the item is 0 when it is empty.
+    pub have: Vec<Stack>
+}
+
+/// The slots of a new block of kind `kind`.
+pub fn Shelf.new(kind: Kind) -> Shelf {
+    let slots: u64 = if kind.is_interface() { SHELF_SLOTS } else { 0u64 }
+    Shelf { much: Vec.filled<u64>(slots, 0u64), have: Vec.filled<Stack>(slots, Stack { item: 0u64, count: 0u64 }) }
+}
+
+/// True for the Interface, as a block and as a part.
+pub fn Kind.is_interface(k: Kind) -> bool {
+    k is .Interface | .FlatInterface
+}
+
+/// How many of `item` a slot holds.
+pub fn Grid.shelf_most(g: Grid, item: u64) -> u64 {
+    if g.stuff_of(item) == Stuff.Fluids { SHELF_FLUID } else { least(stack_max(g.crafts.sizes, item), SHELF_ITEMS) }
+}
+
+/// Sets slot `slot` of the Interface at `node` to `count` of `item`. None at all clears it.
+pub fn Grid.shelf_set(mut g: Grid, node: u64, slot: u64, item: u64, count: u64) {
+    let much: u64 = least(count, g.shelf_most(item))
+    g.graph.nodes[node].bus.list[slot] = if much == 0u64 { 0u64 } else { item }
+    g.graph.nodes[node].shelf.much[slot] = if item == 0u64 { 0u64 } else { much }
+    g.graph.nodes[node].bus.stir()
+}
+
+/// True when slot `slot` of the Interface at `node` may hold `item`: it is set to it or to nothing.
+/// With a Fuzzy Card, what the item it is set to stands for goes as well.
+priv fn Grid.shelf_allows(g: Grid, node: u64, slot: u64, item: u64) -> bool {
+    let want: u64 = g.graph.nodes[node].bus.list[slot]
+    if want == 0u64 || want == item {
+        return true
+    }
+    slot < g.graph.nodes[node].bus.near.len() && g.specials.covers(g.graph.nodes[node].bus.near[slot], item)
+}
+
+/// Puts up to `amount` of `item` into slot `slot` of the Interface at `node`. Returns how many went in,
+/// or with `dry` how many would.
+priv fn Grid.shelf_fill(mut g: Grid, node: u64, slot: u64, item: u64, amount: u64, dry: bool) -> u64 {
+    let have: Stack = g.graph.nodes[node].shelf.have[slot]
+    if (have.count > 0u64 && have.item != item) || !g.shelf_allows(node, slot, item) {
+        return 0u64
+    }
+    let add: u64 = least(amount, minus(g.shelf_most(item), have.count))
+    if add > 0u64 && !dry {
+        g.graph.nodes[node].shelf.have[slot] = Stack { item, count: have.count + add }
+        g.graph.nodes[node].bus.wake = 0u64
+    }
+    add
+}
+
+/// Puts up to `amount` of `item` into the Interface at `node`, first where some of it is already.
+/// Returns how many went in, or with `dry` how many would.
+pub fn Grid.shelf_put(mut g: Grid, node: u64, item: u64, amount: u64, dry: bool) -> u64 {
+    if item == 0u64 {
+        return 0u64
+    }
+    let left: u64 = amount
+    for used in [true, false] {
+        for slot in 0u64..SHELF_SLOTS {
+            if left > 0u64 && (g.graph.nodes[node].shelf.have[slot].count > 0u64) == used {
+                left = left - g.shelf_fill(node, slot, item, left, dry)
+            }
+        }
+    }
+    amount - left
+}
+
+/// Takes up to `amount` of `item` out of slot `slot` of the Interface at `node`, or out of any for
+/// `NONE`. Returns how many came out, or with `dry` how many would.
+pub fn Grid.shelf_pull(mut g: Grid, node: u64, slot: u64, item: u64, amount: u64, dry: bool) -> u64 {
+    let left: u64 = amount
+    for i in 0u64..SHELF_SLOTS {
+        let have: Stack = g.graph.nodes[node].shelf.have[i]
+        if left == 0u64 || (slot != NONE && slot != i) || have.item != item || have.count == 0u64 {
+            continue
+        }
+        let sub: u64 = least(left, have.count)
+        left = left - sub
+        if !dry {
+            g.graph.nodes[node].shelf.have[i] = Stack { item: if sub == have.count { 0u64 } else { item }, count: have.count - sub }
+            g.graph.nodes[node].bus.wake = 0u64
+        }
+    }
+    amount - left
+}
+
+/// What is in the Interface at `node`, of one stuff.
+pub fn Grid.shelf_stacks(g: Grid, node: u64, stuff: Stuff) -> Vec<Stack> {
+    let out: Vec<Stack> = Vec.new<Stack>()
+    for st in g.graph.nodes[node].shelf.have {
+        if st.count > 0u64 && g.stuff_of(st.item) == stuff {
+            add_to(mut out, st.item, st.count)
+        }
+    }
+    out
+}
+
+/// Drops the items in an Interface at `node` where it was.
+pub fn Grid.spill_shelf(mut g: Grid, node: u64) {
+    let pos: Pos = g.graph.nodes[node].pos
+    for st in g.shelf_stacks(node, Stuff.Items) {
+        g.crafts.spill.push(Spill { pos: pos.block(), item: st.item, count: st.count })
+    }
+    g.graph.nodes[node].shelf = Shelf.new(g.graph.nodes[node].kind)
+}
+
+// ---------------------------------------------------------------- stocking
+
+/// Runs every Interface for one tick, those with the highest priority first. Returns whether anything
+/// moved.
+pub fn Grid.run_shelves(mut g: Grid, c: Catalog) -> bool needs { marrow.WorldWrite } {
+    let any: bool = false
+    for node in g.shelves.clone() {
+        if g.graph.nodes[node].bus.vague && !g.graph.nodes[node].refine(c, g.specials) {
+            continue
+        }
+        let state: u64 = g.state_of(node)
+        if state == NONE {
+            // It goes on at once when the network does.
+            g.graph.nodes[node].bus.wake = 0u64
+            continue
+        }
+        any = g.collect_shelf(node) || any
+        if g.tick < g.graph.nodes[node].bus.wake {
+            continue
+        }
+        g.asker = node
+        let moved: bool = false
+        let short: bool = false
+        for slot in 0u64..SHELF_SLOTS {
+            moved = g.clear_slot(node, state, slot) || moved
+            moved = g.stock_slot(node, state, slot) || moved
+            short = short || g.shelf_works(node, slot)
+        }
+        g.asker = NONE
+        any = any || moved
+        let nap: u64 = if moved { 1u64 } else if !short { SHELF_REST } else { least(most(g.graph.nodes[node].bus.nap * 2u64, SHELF_EVERY), SHELF_REST) }
+        g.graph.nodes[node].bus.nap = nap
+        g.graph.nodes[node].bus.wake = g.tick + nap
+        if !moved {
+            let (note, item): (BusNote, u64) = g.shelf_note(node)
+            g.graph.nodes[node].bus.note = note
+            g.graph.nodes[node].bus.item = item
+        }
+    }
+    any
+}
+
+/// True when there is something left to do about slot `slot` of the Interface at `node`.
+priv fn Grid.shelf_works(g: Grid, node: u64, slot: u64) -> bool {
+    let have: Stack = g.graph.nodes[node].shelf.have[slot]
+    have.count != g.graph.nodes[node].shelf.much[slot] || !g.shelf_allows(node, slot, have.item)
+}
+
+/// Sends what slot `slot` of the Interface at `node` has too much of, or should not have, into network
+/// `state`.
+priv fn Grid.clear_slot(mut g: Grid, node: u64, state: u64, slot: u64) -> bool needs { marrow.WorldWrite } {
+    let have: Stack = g.graph.nodes[node].shelf.have[slot]
+    let keep: u64 = if have.count > 0u64 && g.shelf_allows(node, slot, have.item) { g.graph.nodes[node].shelf.much[slot] } else { 0u64 }
+    let over: u64 = minus(have.count, keep)
+    if over == 0u64 {
+        return false
+    }
+    g.ready_in(state, have.item, over)
+    let r: Receipt = g.deposit(node, have.item, over)
+    g.put_away(state)
+    let went: u64 = over - r.refused
+    if went > 0u64 {
+        g.graph.nodes[node].shelf.have[slot] = Stack { item: if went == have.count { 0u64 } else { have.item }, count: have.count - went }
+    }
+    went > 0u64
+}
+
+/// Fetches what slot `slot` of the Interface at `node` lacks out of network `state`, and orders the
+/// rest if it has a Crafting Card.
+priv fn Grid.stock_slot(mut g: Grid, node: u64, state: u64, slot: u64) -> bool needs { marrow.WorldWrite } {
+    let want: u64 = g.graph.nodes[node].bus.list[slot]
+    let have: Stack = g.graph.nodes[node].shelf.have[slot]
+    let lack: u64 = minus(g.graph.nodes[node].shelf.much[slot], have.count)
+    if want == 0u64 || lack == 0u64 || (have.count > 0u64 && !g.shelf_allows(node, slot, have.item)) {
+        return false
+    }
+    let got: u64 = g.fetch_for(node, state, slot, if have.count > 0u64 { have.item } else { want }, lack)
+    if got == 0u64 && have.count == 0u64 && slot < g.graph.nodes[node].bus.near.len() {
+        for other in g.specials.covered(g.graph.nodes[node].bus.near[slot]) {
+            if got == 0u64 && other != want && g.states[state].ledger.count(other) > 0u64 {
+                got = g.fetch_for(node, state, slot, other, least(lack, g.shelf_most(other)))
+            }
+        }
+    }
+    if got < lack && g.graph.nodes[node].upgrades.has(Upgrade.Crafting) {
+        let here: Pos = g.graph.nodes[node].pos
+        let _: bool = g.order(here, slot, want, lack - got)
+    }
+    got > 0u64
+}
+
+/// Moves up to `amount` of `item` from network `state` into slot `slot` of the Interface at `node`.
+priv fn Grid.fetch_for(mut g: Grid, node: u64, state: u64, slot: u64, item: u64, amount: u64) -> u64 needs { marrow.WorldWrite } {
+    g.ready_out(state, item, amount)
+    let got: u64 = g.pull(node, item, amount, true)
+    g.put_away(state)
+    if got > 0u64 {
+        let have: u64 = g.graph.nodes[node].shelf.have[slot].count
+        g.graph.nodes[node].shelf.have[slot] = Stack { item, count: have + got }
+    }
+    got
+}
+
+/// Takes in what was made for the Interface at `node`. What does not fit goes into storage.
+priv fn Grid.collect_shelf(mut g: Grid, node: u64) -> bool needs { marrow.WorldWrite } {
+    if g.crafts.wishes.is_empty() {
+        return false
+    }
+    let here: Pos = g.graph.nodes[node].pos
+    let any: bool = false
+    for st in g.crafts.collect(here) {
+        any = true
+        let left: u64 = st.count
+        for slot in 0u64..SHELF_SLOTS {
+            if g.graph.nodes[node].bus.list[slot] == st.item {
+                left = left - g.shelf_fill(node, slot, st.item, left, false)
+            }
+        }
+        let state: u64 = g.state_of(node)
+        g.ready_in(state, st.item, left)
+        let lost: u64 = g.receive(node, st.item, left)
+        g.put_away(state)
+        if lost > 0u64 {
+            g.crafts.spill.push(Spill { pos: here, item: st.item, count: lost })
+        }
+        // It can ask for more at once.
+        g.graph.nodes[node].bus.wake = 0u64
+    }
+    any
+}
+
+/// The Interfaces in the order they get what they need in.
+pub fn Grid.fit_shelves(mut g: Grid) {
+    g.shelves.clear()
+    for i in 0u64..g.graph.nodes.len() {
+        if g.graph.nodes[i].kind.is_interface() {
+            g.shelves.push(i)
+        }
+    }
+    let ranks: Vec<i32> = [n.rank for n in g.graph.nodes]
+    g.shelves.sort_by { (a: u64, b: u64) -> std.Ordering => if ranks[a] != ranks[b] { ranks[b].cmp(ranks[a]) } else { a.cmp(b) } }
+}
+
+// ---------------------------------------------------------------- in words
+
+/// What keeps the Interface at `node` from having what it is set to, and which item that is about.
+/// `Moving` when it lacks nothing.
+priv fn Grid.shelf_note(g: Grid, node: u64) -> (BusNote, u64) {
+    let out: (BusNote, u64) = (BusNote.Fresh, 0u64)
+    let state: u64 = g.state_of(node)
+    for slot in 0u64..SHELF_SLOTS {
+        let (want, have): (u64, Stack) = (g.graph.nodes[node].bus.list[slot], g.graph.nodes[node].shelf.have[slot])
+        if !g.shelf_works(node, slot) {
+            continue
+        }
+        let short: bool = want != 0u64 && have.count < g.graph.nodes[node].shelf.much[slot]
+        let item: u64 = if short { want } else { have.item }
+        let note: BusNote = if g.afford(state, item, 1000u64) == 0u64 {
+            BusNote.Tired
+        } else if !short {
+            BusNote.NetworkFull
+        } else if g.crafts.wish_for(g.graph.nodes[node].pos, slot) is .Some(w) {
+            w.note()
+        } else {
+            BusNote.NoneInStock
+        }
+        if note.weight() > out.0.weight() {
+            out = (note, item)
+        }
+    }
+    if out.1 == 0u64 { (BusNote.Moving, 0u64) } else { out }
+}
+
+/// What the Interface at `node` does, or what keeps it from it.
+pub fn Grid.shelf_text(g: Grid, node: u64, names: Names) -> str {
+    if g.graph.nodes[node].bus.is_open() && !(g.graph.nodes[node].bus.note is .NetworkFull | .Tired) {
+        return "Nothing set: what is put in goes into the network, and a Storage Bus on it reaches the whole network."
+    }
+    match g.graph.nodes[node].bus.note {
+        .Fresh | .Moving => {
+            let kinds: u64 = 0u64
+            for item in g.graph.nodes[node].bus.list {
+                kinds = kinds + (if item == 0u64 { 0u64 } else { 1u64 })
+            }
+            "Keeps ${kinds} of its ${SHELF_SLOTS} slots in stock."
+        }
+        .NoneInStock => "The network has too little ${names.label(g.graph.nodes[node].bus.item)}.",
+        _ => g.bus_text(node, names),
+    }
+}
+
+/// The slots as they go into the save: whether it is a fluid, the item, how many, and how many it is
+/// set to.
+pub fn Shelf.encode(s: Shelf, fluids: Map<u64, bool>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in 0u64..s.have.len() {
+        out.push(if fluids.contains(s.have[i].item) { 1u8 } else { 0u8 })
+        out.push_u64_le(s.have[i].item)
+        out.push_u64_le(s.have[i].count)
+        out.push_u64_le(s.much[i])
+    }
+    out
+}
+
+/// Reads back what `Shelf.encode` wrote.
+pub fn Shelf.decode(mut s: Shelf, data: [u8], mut fluids: Map<u64, bool>) -> Option<bool> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    for i in 0u64..s.have.len() {
+        if r.remaining() == 0u64 {
+            break
+        }
+        let fluid: bool = r.u8()? == 1u8
+        let (item, count, much): (u64, u64, u64) = (r.u64_le()?, r.u64_le()?, r.u64_le()?)
+        if fluid && item != 0u64 {
+            fluids.insert(item, true)
+        }
+        s.have[i] = Stack { item: if count == 0u64 { 0u64 } else { item }, count }
+        s.much[i] = much
+    }
+    .Some(true)
+}
+
+/// True when nothing is in it and nothing is set.
+pub fn Shelf.is_plain(s: Shelf) -> bool {
+    for i in 0u64..s.have.len() {
+        if s.have[i].count > 0u64 || s.much[i] > 0u64 {
+            return false
+        }
+    }
+    true
+}

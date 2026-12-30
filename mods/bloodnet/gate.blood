@@ -1,0 +1,126 @@
+namespace bloodnet
+
+// What a Redstone Card adds to a device: when it works, by the redstone signal its block gets.
+
+/// When a device with a Redstone Card works.
+@derive(Copy, Eq)
+pub enum When {
+    Always,
+    /// While its block has a redstone signal.
+    WithSignal,
+    /// While its block has none.
+    WithoutSignal,
+    /// Once each time the signal comes on.
+    OncePerPulse,
+}
+
+/// In the order a player goes through them. Their place here is their number in the save.
+pub fn all_whens() -> Vec<When> {
+    [When.Always, When.WithSignal, When.WithoutSignal, When.OncePerPulse]
+}
+
+/// The ones to choose from for a device of the kind `k`. An IO Port works all the time, so a single
+/// pulse means nothing to it.
+pub fn Kind.whens(k: Kind) -> Vec<When> {
+    if k == Kind.IoPort { [When.Always, When.WithSignal, When.WithoutSignal] } else { all_whens() }
+}
+
+/// Number of it in the save.
+pub fn When.code(w: When) -> u8 {
+    match w {
+        .Always => 0u8,
+        .WithSignal => 1u8,
+        .WithoutSignal => 2u8,
+        .OncePerPulse => 3u8,
+    }
+}
+
+/// The one saved as `code`; `Always` for a number that is none.
+pub fn When.from_code(code: u8) -> When {
+    for w in all_whens() {
+        if w.code() == code {
+            return w
+        }
+    }
+    When.Always
+}
+
+/// The word on its button.
+pub fn When.word(w: When) -> str {
+    match w {
+        .Always => "Always",
+        .WithSignal => "Signal",
+        .WithoutSignal => "No signal",
+        .OncePerPulse => "Pulse",
+    }
+}
+
+/// The same in a sentence, for the button's tip.
+pub fn When.text(w: When) -> str {
+    match w {
+        .Always => "Works whatever redstone does",
+        .WithSignal => "Works while redstone is on",
+        .WithoutSignal => "Works while redstone is off",
+        .OncePerPulse => "Works once each time redstone comes on",
+    }
+}
+
+/// When a device works, and the signal it knows of. Only counts with a Redstone Card in it.
+@derive(Copy)
+pub struct Gate {
+    pub when: When
+    /// The signal when it last looked. Not saved: a signal that is on already is no pulse.
+    pub signal: Option<bool>
+    /// A pulse came that it has not worked for yet.
+    pub pulsed: bool
+}
+
+/// A device that always works.
+pub fn Gate.new() -> Gate {
+    Gate { when: When.Always, signal: .None, pulsed: false }
+}
+
+/// Sets when the device works. What it heard before counts no more.
+pub fn Gate.set(mut g: Gate, when: When) {
+    g.when = when
+    g.signal = .None
+    g.pulsed = false
+}
+
+/// Tells the device whether its block has a redstone signal. Returns true when that lets it work
+/// from now on.
+pub fn Gate.hear(mut g: Gate, on: bool) -> bool {
+    let was: bool = g.is_open()
+    if g.when == When.OncePerPulse && on && g.signal == .Some(false) {
+        g.pulsed = true
+    }
+    g.signal = .Some(on)
+    g.is_open() && !was
+}
+
+/// True while the device may work.
+pub fn Gate.is_open(g: Gate) -> bool {
+    match g.when {
+        .Always => true,
+        .WithSignal => g.signal == .Some(true),
+        .WithoutSignal => g.signal == .Some(false),
+        .OncePerPulse => g.pulsed,
+    }
+}
+
+/// True while redstone keeps this device from working.
+pub fn Node.is_shut(n: Node) -> bool {
+    n.upgrades.has(Upgrade.Redstone) && !n.gate.is_open()
+}
+
+/// Looks at the redstone around every device with a Redstone Card.
+pub fn Live.run_gates(mut live: Live) needs { marrow.WorldRead } {
+    for at in 0u64..live.grid.graph.nodes.len() {
+        if !live.grid.graph.nodes[at].upgrades.has(Upgrade.Redstone) || live.grid.graph.nodes[at].gate.when == When.Always {
+            continue
+        }
+        if signal_at(live.grid.graph.nodes[at].pos.block()) is .Some(on) {
+            live.dirty = live.grid.graph.nodes[at].gate.hear(on) || live.dirty
+        }
+    }
+}

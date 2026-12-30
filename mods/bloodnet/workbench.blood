@@ -1,0 +1,361 @@
+namespace bloodnet
+
+// The Cell Workbench: laying a cell on it, fitting cards, raising its size, and finding what a
+// program can go by.
+
+/// `UiAction.kind`: put the card in slot `slot` of the list of cards in, or take it out.
+pub const ACT_CARD: u8 = 12u8
+/// `UiAction.kind`: build the next size of component into the cell on the table.
+pub const ACT_RAISE: u8 = 13u8
+
+/// Most things offered for one search.
+priv const OFFERS_MAX: u64 = 48u64
+/// Icons shown for what a View Cell lets through.
+pub const SHOWN_MAX: u64 = 44u64
+
+/// What the Workbench's screen keeps while it is open, and the program copied last.
+pub struct Bench {
+    /// The cell on the table when this was worked out, or 0.
+    pub cell: u64
+    /// When the cell was laid there; its shell opens from then on. In nanoseconds.
+    pub since: u64
+    /// What was typed to find something for the program.
+    pub query: str
+    /// The item to find a line for, or 0.
+    pub picked: u64
+    /// The lines that go with the text or the item.
+    pub offers: Vec<Entry>
+    /// Some of what a View Cell lets through.
+    pub shown: Vec<u64>
+    pub clip: Vec<Entry>
+    /// True once a program was copied. It may be an empty one.
+    pub copied: bool
+}
+
+/// Nothing on the table.
+pub fn Bench.new() -> Bench {
+    Bench {
+        cell: 0u64
+        since: 0u64
+        query: ""
+        picked: 0u64
+        offers: Vec.new<Entry>()
+        shown: Vec.new<u64>()
+        clip: Vec.new<Entry>()
+        copied: false
+    }
+}
+
+/// Drops what was worked out from the game's lists, because they changed.
+pub fn Bench.forget(mut b: Bench) {
+    b.cell = 0u64
+}
+
+/// The lines a program could have for `thing`, which is the plain `item` or one with data: itself,
+/// the tags it is in with the narrowest first, and its mod.
+pub fn Catalog.lines_for(c: Catalog, thing: u64, item: u64) -> Vec<Entry> {
+    let out: Vec<Entry> = [Entry.item(thing)]
+    let tags: Vec<u64> = c.tags_of(item)
+    tags.sort_by { (a: u64, b: u64) -> std.Ordering => c.tags[a].members.len().cmp(c.tags[b].members.len()) }
+    for t in tags {
+        if c.tags[t].name.len() > 0u64 {
+            out.push(Entry.named(By.Tag, c.tags[t].name))
+        }
+    }
+    if c.thing_at.lookup(item) is .Some(at) {
+        out.push(Entry.named(By.Mod, mod_of(c.things[at].path)))
+    }
+    out
+}
+
+/// The lines that go with a typed text: tags, mods, then items by name. `#` in front looks for
+/// tags only, `@` for mods only. `items` and `fluids` say what the cell can hold.
+pub fn Catalog.search(c: Catalog, text: str, items: bool, fluids: bool) -> Vec<Entry> {
+    let out: Vec<Entry> = Vec.new<Entry>()
+    let q: str = text.lower().trim().clone()
+    let mark: u8 = if q.len() > 0u64 { q.byte(0u64) } else { 0u8 }
+    if mark == 35u8 || mark == 64u8 {
+        q = q[1u64..q.len()].clone()
+    }
+    if q.len() == 0u64 {
+        return out
+    }
+    if mark != 64u8 && items {
+        // A tag that goes by exactly this name comes first, even if the list does not name it.
+        if c.tag_at.contains(marrow.channel_hash(q)) {
+            out.push(Entry.named(By.Tag, q))
+        }
+        for t in c.tags {
+            if t.name != q && t.name.contains(q) && out.len() < OFFERS_MAX / 2u64 {
+                out.push(Entry.named(By.Tag, t.name))
+            }
+        }
+    }
+    if mark != 35u8 {
+        for m in c.mods {
+            if m.contains(q) && out.len() < OFFERS_MAX {
+                out.push(Entry.named(By.Mod, m))
+            }
+        }
+    }
+    if mark != 35u8 && mark != 64u8 {
+        for t in c.things {
+            if out.len() >= OFFERS_MAX {
+                break
+            }
+            if (if t.fluid { fluids } else { items }) && (t.name.lower().contains(q) || t.path.contains(q)) {
+                out.push(Entry.item(t.id))
+            }
+        }
+    }
+    out
+}
+
+/// The fluid in a bucket, or 0 when `item` is no bucket of anything.
+pub fn Catalog.fluid_of_bucket(c: Catalog, item: u64) -> u64 {
+    let .Some(at) = c.thing_at.lookup(item) else { return 0u64 }
+    let path: str = c.things[at].path.clone()
+    if !path.ends_with("_bucket") {
+        return 0u64
+    }
+    let fluid: u64 = marrow.channel_hash(path[0u64..path.len() - 7u64])
+    if c.is_fluid(fluid) { fluid } else { 0u64 }
+}
+
+/// The item to show for `thing`: itself, or for a fluid its bucket when it has one.
+pub fn Catalog.icon_of(c: Catalog, thing: u64) -> u64 {
+    let .Some(at) = c.thing_at.lookup(thing) else { return thing }
+    if !c.things[at].fluid {
+        return thing
+    }
+    let bucket: u64 = marrow.channel_hash("${c.things[at].path}_bucket")
+    if c.thing_at.contains(bucket) { bucket } else { thing }
+}
+
+/// Works out what the screen shows, if the cell on the table is not the one it was worked out for.
+pub fn Live.set_bench(mut live: Live, cell: u64, now: u64) {
+    if live.bench.cell == cell {
+        return
+    }
+    live.bench.since = now
+    live.bench.cell = cell
+    live.bench.query = ""
+    live.bench.picked = 0u64
+    live.bench.offers.clear()
+    live.list_shown()
+}
+
+/// Lists some of what the View Cell on the table lets through.
+priv fn Live.list_shown(mut live: Live) {
+    live.bench.shown.clear()
+    let .Some(at) = live.grid.cell_of.lookup(live.bench.cell) else { return }
+    if !live.grid.cells[at].view {
+        return
+    }
+    for t in live.catalog.things {
+        if live.bench.shown.len() >= SHOWN_MAX {
+            break
+        }
+        if live.grid.view_shows([live.bench.cell], t.id) {
+            live.bench.shown.push(t.id)
+        }
+    }
+}
+
+/// Looks for lines that go with what was typed.
+pub fn Live.bench_search(mut live: Live, text: str) {
+    live.bench.query = text.clone()
+    live.bench.picked = 0u64
+    let .Some(at) = live.grid.cell_of.lookup(live.bench.cell) else { return }
+    let both: bool = live.grid.cells[at].view
+    let fluids: bool = live.grid.cells[at].stuff == Stuff.Fluids
+    live.bench.offers = live.catalog.search(text, both || !fluids, both || fluids)
+}
+
+/// Offers the lines that go with `item`, or stops offering for 0.
+pub fn Live.bench_pick(mut live: Live, item: u64) {
+    live.bench.query = ""
+    live.bench.picked = item
+    live.bench.offers.clear()
+    if item != 0u64 {
+        live.bench.offers = live.catalog.lines_for(item, live.grid.base(item))
+    }
+}
+
+/// Has the cell at `at` follow a change to its program or cards.
+pub fn Live.bench_changed(mut live: Live, at: u64) {
+    live.grid.resolve_cell(at, live.catalog)
+    live.list_shown()
+    live.dirty = true
+}
+
+/// Adds a line to the program of the cell at `at`, or takes it out if it is there.
+pub fn Live.bench_line(mut live: Live, at: u64, e: Entry) {
+    if live.grid.cells[at].program.find(e.by, e.key) is .Some(i) {
+        let last: u64 = live.grid.cells[at].program.entries.len() - 1u64
+        for k in i..last {
+            live.grid.cells[at].program.entries.swap(k, k + 1u64)
+        }
+        live.grid.cells[at].program.entries.truncate(last)
+    } else if live.grid.cells[at].program.entries.len() >= PROGRAM_MAX {
+        live.say("A program has room for ${PROGRAM_MAX} lines.")
+        return
+    } else {
+        live.grid.cells[at].program.entries.push(e.clone())
+    }
+    live.bench_changed(at)
+}
+
+/// A program that lists everything in the cell and nothing else, one line for each.
+pub fn Cell.program_of_contents(c: Cell) -> Vec<Entry> {
+    let out: Vec<Entry> = Vec.new<Entry>()
+    for s in c.stacks {
+        if s.count > 0u64 && out.len() < PROGRAM_MAX {
+            out.push(Entry.item(s.item))
+        }
+    }
+    out
+}
+
+/// Size of the storage component that `item` is, if it is one.
+pub fn component_tier(item: u64) -> Option<u8> {
+    for tier in 0u8..CELL_TIERS {
+        if item == id_of(component_path(tier)) {
+            return .Some(tier)
+        }
+    }
+    .None
+}
+
+/// True for what a click in the inventory puts to use on the Workbench: cells, cards, components.
+pub fn bench_takes(item: u64) -> bool {
+    is_cell_item(item) || card_of(item) is .Some(_) || component_tier(item) is .Some(_)
+}
+
+/// Takes one plain `item` from the player. Returns false when they have none.
+priv fn take_one(player: u32, item: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0u64..INV_SLOTS {
+        let slot: u16 = inv_slot(hand_order(i))
+        let h: Held = held_of(marrow.WorldRead.player_slot_get(player, slot))
+        if h.count > 0u64 && h.item == item && h.aux == 0u64 {
+            return marrow.WorldWrite.set_player_slot(player, slot, stack_of(item, h.count - 1u64))
+        }
+    }
+    false
+}
+
+/// Lays the cell in the player's slot `slot` on the Workbench at `node`. One that lies there
+/// already changes places with it. Returns false when there is no cell in the slot.
+pub fn Live.lay_cell(mut live: Live, node: u64, player: u32, slot: u16) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let h: Held = held_of(marrow.WorldRead.player_slot_get(player, slot))
+    if h.count == 0u64 || !is_cell_item(h.item) {
+        return false
+    }
+    if h.count > 1u64 {
+        live.say("One cell at a time: split these up first.")
+        return true
+    }
+    let .Cell { id } = live.grid.cell_in(h) else {
+        live.say(CELL_UNKNOWN)
+        return true
+    }
+    let old: u64 = live.grid.slot_take(node, 0u64)
+    let swapped: bool = if old != 0u64 {
+        live.cell_to_slot(player, slot, old)
+    } else {
+        marrow.WorldWrite.set_player_slot(player, slot, marrow.stack_handle_empty())
+    }
+    if !swapped {
+        let _: u64 = live.grid.slot_put(node, 0u64, old)
+        let _: bool = live.grid.retire_blank(id)
+        return true
+    }
+    let _: u64 = live.grid.slot_put(node, 0u64, id)
+    live.dirty = true
+    true
+}
+
+/// Puts a card into the cell on the Workbench at `node`, or with `take` out of it if it is in.
+priv fn Live.swap_card(mut live: Live, node: u64, player: u32, card: Card, take: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(at) = live.grid.cell_at(node, 0u64) else {
+        live.say("Lay a cell on the table first.")
+        return
+    }
+    let item: u64 = id_of(card.path())
+    if live.grid.cells[at].has(card) {
+        if !take {
+            live.say("The cell has this card already.")
+            return
+        }
+        if hand_over(mut live, item, 1u64) == 0u64 {
+            live.say("Your inventory has no room for the card.")
+            return
+        }
+        live.grid.cells[at].set_card(card, false)
+    } else {
+        if !card.fits(live.grid.cells[at]) {
+            live.say("The ${card.label()} does nothing in a ${cell_label(live.grid.cells[at])}.")
+            return
+        }
+        if !take_one(player, item) {
+            live.say("You have no ${card.label()}.")
+            return
+        }
+        live.grid.cells[at].set_card(card, true)
+    }
+    live.bench_changed(at)
+}
+
+/// Builds the next size of component into the cell on the Workbench at `node`, and hands the
+/// old one back.
+priv fn Live.raise_on_bench(mut live: Live, node: u64, player: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(at) = live.grid.cell_at(node, 0u64) else {
+        live.say("Lay a cell on the table first.")
+        return
+    }
+    let tier: u8 = live.grid.cells[at].tier
+    if live.grid.cells[at].view || tier + 1u8 >= CELL_TIERS {
+        live.say("This cell comes in no larger size.")
+        return
+    }
+    let new: u64 = id_of(component_path(tier + 1u8))
+    if !take_one(player, new) {
+        live.say("That takes a ${cell_size(tier + 1u8)} Cell Component.")
+        return
+    }
+    if hand_over(mut live, id_of(component_path(tier)), 1u64) == 0u64 {
+        let _: u64 = hand_over(mut live, new, 1u64)
+        live.say("Your inventory has no room for the old component.")
+        return
+    }
+    let _: bool = live.grid.raise_cell(at)
+    live.dirty = true
+}
+
+/// Carries out what the player asked for on the Workbench's screen.
+pub fn Live.run_bench_action(mut live: Live, node: u64, a: UiAction) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let player: u32 = live.screen_player
+    if a.kind == ACT_CELL_OUT {
+        live.cell_from_bay(node, player, 0u64)
+    } else if a.kind == ACT_RAISE {
+        live.raise_on_bench(node, player)
+    } else if a.kind == ACT_CARD {
+        live.swap_card(node, player, all_cards()[a.slot], true)
+    } else {
+        let slot: u16 = inv_slot(a.slot)
+        if live.lay_cell(node, player, slot) {
+            return
+        }
+        let h: Held = held_of(marrow.WorldRead.player_slot_get(player, slot))
+        if card_of(h.item) is .Some(card) {
+            live.swap_card(node, player, card, false)
+        } else if component_tier(h.item) is .Some(tier) {
+            let next: bool = if live.grid.cell_at(node, 0u64) is .Some(at) { tier == live.grid.cells[at].tier + 1u8 } else { true }
+            if next {
+                live.raise_on_bench(node, player)
+            } else {
+                live.say("A cell grows one size at a time.")
+            }
+        }
+    }
+}

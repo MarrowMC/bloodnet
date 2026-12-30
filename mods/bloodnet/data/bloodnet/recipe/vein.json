@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "FIF",
+    "FIF",
+    "FIF"
+  ],
+  "key": {
+    "F": "bloodnet:filament",
+    "I": "minecraft:iron_ingot"
+  },
+  "result": {
+    "id": "bloodnet:vein",
+    "count": 4
+  }
+}

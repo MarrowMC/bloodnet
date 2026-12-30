@@ -1,0 +1,20 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "IGI",
+    "HLD",
+    "IGI"
+  ],
+  "key": {
+    "I": "minecraft:iron_ingot",
+    "G": "minecraft:glass",
+    "H": "minecraft:hopper",
+    "L": "bloodnet:circuit_interface",
+    "D": "minecraft:dropper"
+  },
+  "result": {
+    "id": "bloodnet:interface",
+    "count": 1
+  }
+}

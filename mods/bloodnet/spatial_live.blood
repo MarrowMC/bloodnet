@@ -1,0 +1,643 @@
+namespace bloodnet
+
+// The side of spatial storage that touches the world: it looks at the blocks, passes the orders
+// of a move (haul.blood) on to the game, and hears the answers.
+
+/// `UiAction.kind`: put the spatial cell in an inventory slot into a Spatial IO Port.
+pub const ACT_JAR_IN: u8 = 63u8
+/// `UiAction.kind`: hand the cell in a Spatial IO Port back to the player.
+pub const ACT_JAR_OUT: u8 = 64u8
+/// `UiAction.kind`: turn the piece in the cell a quarter.
+pub const ACT_JAR_TURN: u8 = 65u8
+/// `UiAction.kind`: move the place where the piece will land. `slot` is the side, and `one` says
+/// one block instead of eight.
+pub const ACT_JAR_NUDGE: u8 = 66u8
+/// `UiAction.kind`: lift, set down or swap; `slot` is 0, 1 or 2.
+pub const ACT_JAR_GO: u8 = 67u8
+
+/// Blocks looked at in one tick.
+priv const LOOK_BLOCKS: u64 = 32768u64
+/// What Marrow gives for a block in a chunk that is not loaded.
+priv const UNLOADED: u32 = 0xFFFF_FFFFu32
+/// Blocks in the way that are shown.
+pub const SPOT_SHOWN: u64 = 48u64
+/// Ticks between two looks at the place where a piece will land.
+priv const SPOT_EVERY: u64 = 20u64
+/// Ticks the place is still shown after the screen was closed.
+priv const SPOT_TICKS: u64 = 400u64
+
+/// A look at the box in the pylons, before it is lifted.
+pub struct Gaze {
+    pub port: Pos
+    pub what: Errand
+    pub survey: Survey
+    state: u32
+    ours: bool
+}
+
+/// A look at the place where a piece will land.
+pub struct Landing {
+    pub at: Bounds
+    /// The next layer to look at.
+    y: i32
+    pub done: bool
+    pub tick: u64
+    /// How many blocks are in the way, and the first of them.
+    pub count: u64
+    pub bad: Vec<Pos>
+    pub first: u32
+    pub unloaded: bool
+}
+
+/// Nothing looked at yet.
+pub fn Landing.new(at: Bounds) -> Landing {
+    Landing { at, y: 0i32, done: false, tick: 0u64, count: 0u64, bad: Vec.new<Pos>(), first: 0u32, unloaded: false }
+}
+
+/// What spatial storage keeps in mind between ticks. Not saved.
+pub struct JarLive {
+    /// The game's blocks, once they were needed.
+    atlas: Option<Atlas>
+    /// The counters that the questions need exist.
+    counters: bool
+    pub look: Option<Gaze>
+    /// The last whole look at the landing place, and the one that is going on.
+    pub spot: Landing
+    next: Landing
+    /// The port whose landing place is shown, and until when.
+    pub show: Pos
+    pub until: u64
+    /// What the last errand of a port came to, for its screen, and whether that was bad.
+    pub note: str
+    pub note_at: Pos
+    pub note_bad: bool
+    /// Pictures that were worked out, see ui_port.blood and jar_draw.blood.
+    pub views: Vec<JarView>
+}
+
+/// Nothing going on.
+pub fn JarLive.new() -> JarLive {
+    let nowhere: Pos = Pos.at(0i32, 0i32, 0i32, 0i32)
+    JarLive {
+        atlas: .None, counters: false, look: .None, spot: Landing.new(Bounds.none()), next: Landing.new(Bounds.none())
+        show: nowhere, until: 0u64, note: "", note_at: nowhere, note_bad: false, views: Vec.new<JarView>()
+    }
+}
+
+/// What a port's screen and the message line say.
+priv fn Live.note(mut live: Live, port: Pos, text: str, bad: bool) {
+    live.reach.jar.note = text.clone()
+    live.reach.jar.note_at = port
+    live.reach.jar.note_bad = bad
+    if live.screen != Screen.SpatialPort || live.screen_pos != port {
+        live.say(text)
+    }
+}
+
+priv fn Live.know_blocks(mut live: Live) {
+    if live.reach.jar.atlas is .None {
+        live.reach.jar.atlas = .Some(Atlas.new())
+    }
+}
+
+/// The game's own name for the block with this state, as in `minecraft:oak_door`.
+priv fn state_name(state: u32) -> str needs { marrow.WorldRead } {
+    let buf: [u8; 256] = [0u8; 256]
+    let got: i64 = marrow.WorldRead.block_state_name(state, mut buf)
+    let end: u64 = if got > 0i64 { least(got.to_u64(), 256u64) } else { 0u64 }
+    for i in 0u64..end {
+        if buf[i] == '[' {
+            end = i
+            break
+        }
+    }
+    std.text.from_utf8_lossy(buf[0u64..end])
+}
+
+priv fn Live.block_label(live: Live, state: u32) -> str needs { marrow.WorldRead } {
+    if state < GAME_STATES {
+        if live.reach.jar.atlas is .Some(a) {
+            return a.label(state)
+        }
+    }
+    let name: str = state_name(state)
+    if ware_of_hash(marrow.channel_hash(name)) is .Some(w) {
+        return w.kind.label_in(w.tint)
+    }
+    // The blocks that stand in for a cable with parts have no name of their own.
+    if name.starts_with("${MOD_ID}:") { "A cable" } else if name == "" { "A block of another mod" } else { name }
+}
+
+// ---------------------------------------------------------------- looking
+
+/// Goes on with the look at the box that is to be lifted, and starts the move when it is done.
+priv fn Live.run_look(mut live: Live) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let look: Option<Gaze> = std.mem.replace<Option<Gaze>>(mut live.reach.jar.look, .None)
+    let .Some(l) = look else { return }
+    live.know_blocks()
+    let box: Bounds = l.survey.span
+    let size: u64 = box.w.to_u64() * box.d.to_u64()
+    let buf: Vec<u32> = Vec.filled<u32>(size, UNLOADED)
+    let atlas: Option<Atlas> = std.mem.replace<Option<Atlas>>(mut live.reach.jar.atlas, .None)
+    let .Some(a) = atlas else { return }
+    let gone: bool = false
+    let seen: u64 = 0u64
+    while !gone && !l.survey.done() && l.survey.unfit is .None && seen < LOOK_BLOCKS {
+        let got: u32 = marrow.WorldRead.get_blocks(box.dim, box.x, box.y + l.survey.layer(), box.z, box.w.to_u32(), 1u32, box.d.to_u32(), mut buf.view_of_mut())
+        if got.to_u64() != size {
+            gone = true
+        }
+        for state in buf {
+            if state == UNLOADED {
+                gone = true
+                break
+            }
+            if state != l.state {
+                l.state = state
+                l.ours = state >= GAME_STATES && state_name(state).starts_with("${MOD_ID}:")
+            }
+            l.survey.push(a, state, l.ours)
+        }
+        seen = seen + size
+    }
+    live.reach.jar.atlas = .Some(move a)
+    if gone {
+        live.note(l.port, "Part of the box is not loaded. Go closer to it.", true)
+        return
+    }
+    if l.survey.unfit is .Some(u) {
+        let state: u32 = match u {
+            .Never { at } => at.state,
+            .Halved { at } => at.state,
+        }
+        live.note(l.port, u.text(box, live.block_label(state)), true)
+        return
+    }
+    if !l.survey.done() {
+        live.reach.jar.look = .Some(move l)
+        return
+    }
+    live.start_lift(l)
+}
+
+/// Goes on with the look at the place where a piece will land.
+priv fn Live.run_spot(mut live: Live) needs { marrow.WorldRead } {
+    if live.grid.tick >= live.reach.jar.until || live.grid.reach.spatial.haul is .Some {
+        return
+    }
+    let berth: u64 = live.grid.reach.spatial.berth_at(live.reach.jar.show)
+    if berth == NONE {
+        return
+    }
+    let b: Berth = live.grid.reach.spatial.berths[berth]
+    if b.piece == 0u64 || !b.aimed {
+        return
+    }
+    let at: Bounds = live.grid.reach.spatial.landing(b)
+    if live.reach.jar.next.at != at || (live.reach.jar.next.done && live.grid.tick >= live.reach.jar.next.tick + SPOT_EVERY) {
+        live.reach.jar.next = Landing.new(at)
+    }
+    if live.reach.jar.next.done {
+        return
+    }
+    let size: u64 = at.w.to_u64() * at.d.to_u64()
+    let buf: Vec<u32> = Vec.filled<u32>(size, UNLOADED)
+    let seen: u64 = 0u64
+    live.know_blocks()
+    let .Some(a) = live.reach.jar.atlas else { return }
+    let s: Landing = std.mem.replace<Landing>(mut live.reach.jar.next, Landing.new(at))
+    while s.y < at.h && seen < LOOK_BLOCKS {
+        let got: u32 = marrow.WorldRead.get_blocks(at.dim, at.x, at.y + s.y, at.z, at.w.to_u32(), 1u32, at.d.to_u32(), mut buf.view_of_mut())
+        s.unloaded = s.unloaded || got.to_u64() != size
+        for i in 0u64..size {
+            let state: u32 = buf[i]
+            if state == UNLOADED {
+                s.unloaded = true
+            } else if state != 0u32 && (state >= GAME_STATES || a.bulk(state) != Bulk.Air) {
+                if s.count == 0u64 {
+                    s.first = state
+                }
+                s.count = s.count + 1u64
+                if s.bad.len() < SPOT_SHOWN {
+                    s.bad.push(Pos.at(at.dim, at.x + (i % at.w.to_u64()).to_i32(), at.y + s.y, at.z + (i / at.w.to_u64()).to_i32()))
+                }
+            }
+        }
+        s.y = s.y + 1i32
+        seen = seen + size
+    }
+    if s.y >= at.h {
+        s.done = true
+        s.tick = live.grid.tick
+        live.reach.jar.spot = s.clone()
+    }
+    live.reach.jar.next = move s
+}
+
+/// What is in the way where the piece in the cell of `berth` would land: nothing, or the reason
+/// as text. Also nothing while that was not looked at yet.
+pub fn Live.spot_fault(live: Live, berth: u64) -> Option<str> needs { marrow.WorldRead } {
+    let s: Landing = live.reach.jar.spot.clone()
+    if s.at != live.grid.reach.spatial.landing(live.grid.reach.spatial.berths[berth]) || !s.done {
+        return .None
+    }
+    if s.count > 0u64 {
+        let p: Pos = s.bad[0u64]
+        let more: str = if s.count > 1u64 { " and ${group(s.count - 1u64)} more" } else { "" }
+        return .Some("In the way: ${live.block_label(s.first)} at ${p.x} ${p.y} ${p.z}${more}.")
+    }
+    if s.unloaded { .Some("The place where it would land is not loaded. Go closer to it.") } else { .None }
+}
+
+/// Shows where the piece in the port at `port` would land, for a while.
+pub fn Live.show_landing(mut live: Live, port: Pos) {
+    live.reach.jar.show = port
+    live.reach.jar.until = live.grid.tick + SPOT_TICKS
+}
+
+// ---------------------------------------------------------------- errands
+
+/// Does what the player asked for on the screen of the port at `node`, or says why not.
+priv fn Live.go(mut live: Live, node: u64, what: Errand) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let port: Pos = live.grid.graph.nodes[node].pos
+    let berth: u64 = live.grid.reach.spatial.berth(port)
+    let frame: PylonFrame = live.grid.graph.frame(live.grid.graph.nodes[node].net)
+    if live.reach.jar.look is .Some {
+        return
+    }
+    if live.save_broken {
+        live.note(port, "This world's bloodnet save could not be read, so nothing is moved.", true)
+        return
+    }
+    if live.grid.errand_fault(node, berth, frame, what) is .Some(why) {
+        live.note(port, why, true)
+        return
+    }
+    live.reach.jar.note = ""
+    if what == Errand.Lay {
+        if live.spot_fault(berth) is .Some(why) {
+            live.note(port, why, true)
+            return
+        }
+        let b: Berth = live.grid.reach.spatial.berths[berth]
+        let j: Haul = Haul.new(port, live.grid.reach.spatial.landing(b), live.grid.errand_cost(b, frame, what))
+        j.laid = b.piece
+        j.turn = live.grid.reach.spatial.turn_left(b)
+        live.begin(move j)
+        return
+    }
+    live.reach.jar.look = .Some(Gaze { port, what, survey: Survey.new(frame.inner), state: 0u32, ours: false })
+}
+
+/// Starts to lift the box that was looked at.
+priv fn Live.start_lift(mut live: Live, move l: Gaze) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(node) = live.grid.graph.find(l.port) else { return }
+    let berth: u64 = live.grid.reach.spatial.berth(l.port)
+    let frame: PylonFrame = live.grid.graph.frame(live.grid.graph.nodes[node].net)
+    if live.grid.errand_fault(node, berth, frame, l.what) is .Some(why) {
+        live.note(l.port, why, true)
+        return
+    }
+    if frame.inner != l.survey.span {
+        live.note(l.port, "The pylons changed. Try again.", true)
+        return
+    }
+    if live.grid.cut_cpu(frame.inner) is .Some(at) {
+        live.note(l.port, "The Crafting CPU at ${at.x} ${at.y} ${at.z} is only half inside the box.", true)
+        return
+    }
+    if live.grid.cut_line(frame.inner) is .Some(at) {
+        live.note(l.port, "The fabrication line at ${at.x} ${at.y} ${at.z} is only half inside the box.", true)
+        return
+    }
+    if l.survey.solid == 0u64 && l.what == Errand.Lift {
+        live.note(l.port, "There is nothing inside the pylons.", true)
+        return
+    }
+    let mini: Mini = Mini.none()
+    if live.reach.jar.atlas is .Some(a) {
+        mini = l.survey.mini(a)
+    }
+    let id: u64 = live.grid.reach.spatial.next_piece
+    if id > CARRY_ID_MAX || !(Carried { what: CARRY_JAR, id }).teach() {
+        live.note(l.port, "The game does not take the data for the cell. Load the world again and retry.", true)
+        return
+    }
+    live.grid.reach.spatial.next_piece = id + 1u64
+    live.grid.reach.spatial.pieces.push(Piece {
+        id
+        size: frame.inner.bare()
+        dim: frame.inner.dim
+        plot: PLOT_NONE
+        turned: 0u8
+        solid: l.survey.solid
+        beasts: false
+        hung: Vec.new<(Pos, u8)>()
+        mini: move mini
+        crew: Crew.none()
+    })
+    let b: Berth = live.grid.reach.spatial.berths[berth]
+    let j: Haul = Haul.new(l.port, frame.inner, live.grid.errand_cost(b, frame, l.what))
+    j.lifted = id
+    j.after = id
+    if l.what == Errand.Swap {
+        j.laid = b.piece
+        j.turn = live.grid.reach.spatial.turn_left(b)
+    }
+    live.begin(move j)
+}
+
+priv fn Live.begin(mut live: Live, move j: Haul) needs { marrow.Core } {
+    j.start(live.grid.reach.spatial)
+    marrow.Core.log(marrow.LogLevel.Info, "bloodnet: moving ${j.place.w} x ${j.place.h} x ${j.place.d} at ${j.place.x} ${j.place.y} ${j.place.z}: piece ${j.lifted} up, piece ${j.laid} down")
+    live.grid.reach.spatial.haul = .Some(move j)
+    live.dirty = true
+}
+
+/// Carries out what the player did on the screen of the port at `node`.
+pub fn jar_action(mut live: Live, node: u64, a: UiAction) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let port: Pos = live.grid.graph.nodes[node].pos
+    let berth: u64 = live.grid.reach.spatial.berth(port)
+    if a.kind == ACT_JAR_GO {
+        live.go(node, match a.slot {
+            0u64 => Errand.Lift,
+            1u64 => Errand.Lay,
+            _ => Errand.Swap,
+        })
+        return
+    }
+    if live.grid.reach.spatial.haul is .Some(j) {
+        if j.port == port {
+            live.note(port, "Wait until the move is over.", true)
+            return
+        }
+    }
+    if live.reach.jar.look is .Some {
+        return
+    }
+    live.reach.jar.note = ""
+    if a.kind == ACT_JAR_IN {
+        jar_in(mut live, node, berth, a.slot)
+    } else if a.kind == ACT_JAR_OUT {
+        jar_out(mut live, berth)
+    } else if a.kind == ACT_JAR_TURN {
+        live.grid.reach.spatial.turn_berth(berth)
+        live.dirty = true
+    } else if a.kind == ACT_JAR_NUDGE {
+        let step: i32 = if a.one { 1i32 } else { 8i32 }
+        let c: Pos = live.grid.reach.spatial.berths[berth].corner
+        let to: Pos = c
+        for _ in 0i32..step {
+            to = to.step(a.slot.to_u8())
+        }
+        if (to.x - port.x).abs() > LAY_REACH || (to.z - port.z).abs() > LAY_REACH {
+            live.note(port, "A piece lands within ${LAY_REACH} blocks of its port.", true)
+            return
+        }
+        live.grid.reach.spatial.berths[berth].corner = to
+        live.dirty = true
+    }
+}
+
+/// Puts one spatial cell from inventory slot `ui` into the port at `node`.
+priv fn jar_in(mut live: Live, node: u64, berth: u64, ui: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let port: Pos = live.grid.graph.nodes[node].pos
+    let slot: u16 = inv_slot(ui)
+    let h: Held = held_of(marrow.WorldRead.player_slot_get(live.screen_player, slot))
+    let tier: u8 = if h.count == 0u64 { 0u8 } else { jar_tier(h.item) }
+    if tier == 0u8 || live.grid.reach.spatial.berths[berth].tier != 0u8 {
+        return
+    }
+    let piece: u64 = 0u64
+    if h.carried() is .Some(c) {
+        if c.what == CARRY_JAR {
+            piece = c.id
+        }
+    }
+    for b in live.grid.reach.spatial.berths {
+        if piece != 0u64 && b.piece == piece {
+            live.note(port, "Another Spatial IO Port holds the same cell.", true)
+            return
+        }
+    }
+    if piece != 0u64 && live.grid.reach.spatial.piece_at(piece) == NONE {
+        // A copy of a cell from a creative inventory whose piece was set down since.
+        live.note(port, "What was in this cell was set down before. It is empty now.", false)
+        piece = 0u64
+    }
+    let left: marrow.StackHandle = if h.count > 1u64 { marrow.StackHandle { key: resource.key_from_bits(h.item), amount: to_delta(h.count - 1u64), aux_val: h.aux } } else { marrow.stack_handle_empty() }
+    if !marrow.WorldWrite.set_player_slot(live.screen_player, slot, left) {
+        return
+    }
+    live.grid.reach.spatial.berths[berth].tier = tier
+    live.grid.reach.spatial.berths[berth].piece = piece
+    live.grid.reach.spatial.berths[berth].turn = 0u8
+    live.grid.reach.spatial.berths[berth].aimed = false
+    live.grid.graph.nodes[node].spent = false
+    live.dirty = true
+    live.aim(node, berth)
+}
+
+/// Gives the cell in a port back to the player.
+priv fn jar_out(mut live: Live, berth: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let b: Berth = live.grid.reach.spatial.berths[berth]
+    if b.tier == 0u8 {
+        return
+    }
+    let item: u64 = id_of(jar_path(b.tier))
+    if b.piece == 0u64 {
+        if hand_over(mut live, item, 1u64) == 0u64 {
+            live.note(b.pos, "Your inventory has no room for the cell.", true)
+            return
+        }
+    } else {
+        let to: Option<u16> = .None
+        for i in 0u64..INV_SLOTS {
+            let slot: u16 = inv_slot(hand_order(i))
+            if to is .None && held_of(marrow.WorldRead.player_slot_get(live.screen_player, slot)).count == 0u64 {
+                to = .Some(slot)
+            }
+        }
+        let .Some(slot) = to else {
+            live.note(b.pos, "Your inventory has no room for the cell.", true)
+            return
+        }
+        if !put_carried(live.screen_player, slot, item, Carried { what: CARRY_JAR, id: b.piece }) {
+            return
+        }
+    }
+    live.grid.reach.spatial.berths[berth].tier = 0u8
+    live.grid.reach.spatial.berths[berth].piece = 0u64
+    live.dirty = true
+}
+
+/// Picks a landing place for the piece in the port at `node` if it has none yet.
+pub fn Live.aim(mut live: Live, node: u64, berth: u64) needs { marrow.WorldRead } {
+    let b: Berth = live.grid.reach.spatial.berths[berth]
+    if b.piece == 0u64 || b.aimed || live.grid.reach.spatial.haul is .Some {
+        return
+    }
+    let eye: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+    live.grid.aim_landing(berth, live.grid.graph.frame(live.grid.graph.nodes[node].net), eye.x, eye.z)
+    live.dirty = true
+}
+
+/// The port at `pos` was broken: its cell is left lying there, with what is in it.
+pub fn Live.spill_jar(mut live: Live, pos: Pos) {
+    let at: u64 = live.grid.reach.spatial.berth_at(pos)
+    if at == NONE {
+        return
+    }
+    let b: Berth = live.grid.reach.spatial.berths[at]
+    if b.tier != 0u8 {
+        live.reach.spills.push(Shed { pos, item: id_of(jar_path(b.tier)), count: 1u64, piece: b.piece })
+    }
+    let last: u64 = live.grid.reach.spatial.berths.len() - 1u64
+    if at != last {
+        live.grid.reach.spatial.berths.swap(at, last)
+    }
+    live.grid.reach.spatial.berths.truncate(last)
+}
+
+// ---------------------------------------------------------------- moving
+
+/// One tick of spatial storage.
+pub fn Live.run_spatial(mut live: Live) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Admin } {
+    if live.save_broken || live.shapes.off {
+        return
+    }
+    if live.screen == Screen.SpatialPort {
+        live.show_landing(live.screen_pos)
+        if live.grid.graph.find(live.screen_pos) is .Some(node) {
+            live.aim(node, live.grid.reach.spatial.berth(live.screen_pos))
+        }
+    }
+    live.run_look()
+    live.run_spot()
+    for o in live.grid.reach.spatial.wake(live.grid.tick) {
+        for c in o.commands() {
+            marrow.Admin.exec_cmd(c)
+        }
+    }
+    let haul: Option<Haul> = std.mem.replace<Option<Haul>>(mut live.grid.reach.spatial.haul, .None)
+    let .Some(j) = haul else { return }
+    if !live.reach.jar.counters {
+        live.reach.jar.counters = true
+        marrow.Admin.exec_cmd(scores_command())
+    }
+    // What has just arrived in a tunnel goes along with it.
+    let _: bool = live.grid.collect_tunnels()
+    let acts: Vec<Act> = Vec.new<Act>()
+    let over: bool = live.grid.run_haul(mut j, live.grid.tick, mut acts)
+    live.dirty = true
+    for a in acts {
+        match a {
+            .Do { order } => {
+                for c in order.commands() {
+                    marrow.Admin.exec_cmd(c)
+                }
+            }
+            .Ask { mark, q } => {
+                marrow.Admin.exec_cmd(mark_command(mark))
+                for c in q.commands(mark) {
+                    marrow.Admin.exec_cmd(c)
+                }
+            }
+            .Unwire { pos } => live.unwire.push(pos),
+            .Note { piece } => live.note_hung(piece),
+            .Paint { pos, face } => {
+                live.repaint.push(pos)
+                if face != SIDE_WHOLE {
+                    let node: u64 = live.grid.graph.find(pos) ?? NONE
+                    if node != NONE {
+                        let kind: Kind = live.grid.graph.nodes[node].kind
+                        let shown: Option<u32> = if live.shapes.mounts.contains(Ware { kind, tint: TINT_PLAIN }) { live.shapes.mounted(kind, face) } else { live.shapes.turned(kind, face) }
+                        if shown is .Some(state) {
+                            live.hung.push(Reshape { pos, state })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !over {
+        live.grid.reach.spatial.haul = .Some(move j)
+        return
+    }
+    live.reach.jar.spot = Landing.new(Bounds.none())
+    live.reach.jar.next = Landing.new(Bounds.none())
+    if j.halt is .Some(h) {
+        marrow.Core.log(marrow.LogLevel.Info, "bloodnet: the move was called off: ${h.text()}")
+        live.note(j.port, h.text(), true)
+        return
+    }
+    if j.stage == HaulStage.Work {
+        marrow.Core.log(marrow.LogLevel.Info, "bloodnet: the move was undone")
+        live.note(j.port, "The game stopped on the way. Nothing was moved.", true)
+        return
+    }
+    marrow.Core.log(marrow.LogLevel.Info, "bloodnet: the move is over")
+    live.note(j.port, if j.laid == 0u64 { "Lifted. It is all in the cell." } else if j.after == 0u64 { "Set down. The cell is empty." } else { "Swapped." }, false)
+}
+
+/// Notes which way the blocks of ours in a lifted piece look that hang on a face or have a front.
+priv fn Live.note_hung(mut live: Live, piece: u64) needs { marrow.WorldRead } {
+    let at: u64 = live.grid.reach.spatial.piece_at(piece)
+    if at == NONE {
+        return
+    }
+    let home: Bounds = live.grid.reach.spatial.pieces[at].home()
+    let hung: Vec<(Pos, u8)> = Vec.new<(Pos, u8)>()
+    for n in live.grid.reach.spatial.pieces[at].crew.nodes {
+        if live.shapes.mounts.lookup(Ware { kind: n.kind, tint: TINT_PLAIN }) is .Some(first) {
+            let state: u32 = marrow.WorldRead.get_block(home.dim, home.x + n.pos.x, home.y + n.pos.y, home.z + n.pos.z)
+            for face in 0u8..6u8 {
+                if state == first + facing_index(face) {
+                    hung.push((n.pos, face))
+                }
+            }
+        } else if live.shapes.has_front(n.kind) {
+            let state: u32 = marrow.WorldRead.get_block(home.dim, home.x + n.pos.x, home.y + n.pos.y, home.z + n.pos.z)
+            if live.shapes.front(n.kind, state) is .Some(face) {
+                hung.push((n.pos, face))
+            }
+        }
+    }
+    live.grid.reach.spatial.pieces[at].hung = move hung
+}
+
+/// True while the game stands still for a move. Our own machines stand still with it.
+pub fn Live.stands_still(live: Live) -> bool {
+    if live.grid.reach.spatial.haul is .Some(j) { j.frozen } else { false }
+}
+
+/// True for a block that nobody may touch now, because it is being moved.
+pub fn Live.being_moved(live: Live, p: Pos) -> bool {
+    if live.grid.reach.spatial.haul is .Some(j) {
+        p.block() == j.port || (j.place.has(p) && (j.frozen || j.stage is .Walled | .Cleared))
+    } else {
+        false
+    }
+}
+
+/// Hears that a block of ours in the strip went away. True if that is all there is to say about it.
+pub fn Live.hear_break(mut live: Live, p: Pos) -> bool {
+    if !in_strip(p) {
+        return false
+    }
+    let haul: Option<Haul> = std.mem.replace<Option<Haul>>(mut live.grid.reach.spatial.haul, .None)
+    if haul is .Some(j) {
+        j.hear_mark(p)
+        live.grid.reach.spatial.haul = .Some(move j)
+    }
+    true
+}
+
+/// Hears that the chunk `(cx, cz)` of `dim` was written to disk and let go of.
+pub fn Live.hear_unload(mut live: Live, dim: i32, cx: i32, cz: i32) {
+    let haul: Option<Haul> = std.mem.replace<Option<Haul>>(mut live.grid.reach.spatial.haul, .None)
+    if haul is .Some(j) {
+        j.hear_unload(Pos.at(dim, cx * 16i32, 0i32, cz * 16i32))
+        live.grid.reach.spatial.haul = .Some(move j)
+    }
+}

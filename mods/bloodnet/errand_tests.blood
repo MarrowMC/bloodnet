@@ -1,0 +1,124 @@
+namespace bloodnet
+
+priv const DESK: Pos = Pos { dim: 0i32, x: 10i32, y: 64i32, z: 10i32, side: 6u8 }
+
+/// A port with energy, pylons that frame `n` blocks a side at some distance, and a cell.
+priv fn spatial_grid(n: i32, tier: u8) -> Grid {
+    let g: Grid = Grid.new()
+    assert g.place(DESK, Kind.SpatialPort) && g.place(DESK.step(FACE_UP), Kind.CreativeCell)
+    for i in 0i32..n + 2i32 {
+        assert g.place(Pos.at(0i32, 11i32 + i, 64i32, 10i32), Kind.SpatialPylon)
+        if i > 0i32 {
+            assert g.place(Pos.at(0i32, 11i32, 64i32 + i, 10i32), Kind.SpatialPylon)
+            assert g.place(Pos.at(0i32, 11i32, 64i32, 10i32 + i), Kind.SpatialPylon)
+        }
+    }
+    g.settle_power()
+    let b: u64 = g.reach.spatial.berth(DESK)
+    g.reach.spatial.berths[b].tier = tier
+    move g
+}
+
+priv fn frame_of(g: Grid) -> PylonFrame {
+    g.graph.frame(g.graph.nodes[g.graph.find(DESK) ?? NONE].net)
+}
+
+priv fn fault_of(g: Grid, what: Errand) -> str {
+    g.errand_fault(g.graph.find(DESK) ?? NONE, 0u64, frame_of(g), what) ?? "fine"
+}
+
+/// Puts a piece of this size into the cell of the port.
+priv fn fill_jar(mut g: Grid, w: i32, h: i32, d: i32) {
+    let size: Bounds = Bounds { w, h, d, ..Bounds.none() }
+    let id: u64 = g.reach.spatial.next_piece
+    g.reach.spatial.next_piece = id + 1u64
+    g.reach.spatial.pieces.push(Piece { id, size, dim: 0i32, plot: 1u64, turned: 0u8, solid: 1u64, beasts: false, hung: Vec.new<(Pos, u8)>(), mini: Mini.none(), crew: Crew.none() })
+    g.reach.spatial.berths[0u64].piece = id
+}
+
+test "a port says why it cannot lift" {
+    let g: Grid = spatial_grid(3i32, 2u8)
+    assert fault_of(g, Errand.Lift) == "fine"
+    assert fault_of(g, Errand.Lay) == "The cell is empty."
+    g.reach.spatial.berths[0u64].tier = 1u8
+    assert fault_of(g, Errand.Lift) == "The pylons frame 3 x 3 x 3 blocks. This cell takes 2 on each side at most."
+    g.reach.spatial.berths[0u64].tier = 2u8
+    let inside: Pos = Pos.at(0i32, 13i32, 65i32, 12i32)
+    assert g.place(inside, Kind.SpatialPort)
+    assert fault_of(g, Errand.Lift) == "There is a Spatial IO Port in the box, at 13 65 12. It cannot be moved."
+}
+
+test "a port says why it cannot set down" {
+    let g: Grid = spatial_grid(3i32, 2u8)
+    fill_jar(mut g, 3i32, 3i32, 3i32)
+    assert fault_of(g, Errand.Lift) == "The cell is not empty. Set down what is in it first."
+    // The same size as the box: it goes back in there.
+    g.aim_landing(0u64, frame_of(g), 0.0f64, 0.0f64)
+    assert g.reach.spatial.landing(g.reach.spatial.berths[0u64]) == frame_of(g).inner
+    assert fault_of(g, Errand.Lay) == "fine" && fault_of(g, Errand.Swap) == "fine"
+    g.reach.spatial.berths[0u64].corner = Pos.at(0i32, 9i32, 63i32, 9i32)
+    assert fault_of(g, Errand.Lay) == "The Spatial IO Port itself is in the way."
+    g.reach.spatial.berths[0u64].corner = Pos.at(0i32, 30i32, 318i32, 9i32)
+    assert fault_of(g, Errand.Lay) == "That is outside the world: blocks can be from -64 to 319 high."
+}
+
+test "a piece lands behind the port, seen from the player" {
+    let g: Grid = spatial_grid(3i32, 3u8)
+    fill_jar(mut g, 5i32, 4i32, 2i32)
+    let f: PylonFrame = frame_of(g)
+    let places: Vec<(f64, f64, i32, i32)> = [(0.0f64, 10.0f64, 12i32, 9i32), (20.0f64, 10.0f64, 4i32, 9i32), (10.0f64, 0.0f64, 8i32, 12i32), (10.0f64, 20.0f64, 8i32, 7i32)]
+    for (x, z, cx, cz) in places {
+        g.aim_landing(0u64, f, x, z)
+        let to: Bounds = g.reach.spatial.landing(g.reach.spatial.berths[0u64])
+        assert to.x == cx && to.y == 64i32 && to.z == cz
+        // A free block between the port and the piece.
+        assert !to.has(DESK)
+        for face in 2u8..6u8 {
+            assert !to.has(DESK.step(face))
+        }
+    }
+    assert fault_of(g, Errand.Swap) == "What is in the cell is 5 x 4 x 2, and the pylons frame 3 x 3 x 3. They must be the same."
+}
+
+test "four turns bring the landing place back" {
+    let g: Grid = spatial_grid(3i32, 3u8)
+    fill_jar(mut g, 7i32, 4i32, 2i32)
+    g.aim_landing(0u64, frame_of(g), 0.0f64, 10.0f64)
+    let first: Bounds = g.reach.spatial.landing(g.reach.spatial.berths[0u64])
+    g.reach.spatial.turn_berth(0u64)
+    let once: Bounds = g.reach.spatial.landing(g.reach.spatial.berths[0u64])
+    assert once.w == 2i32 && once.d == 7i32 && once.meets(first)
+    for _ in 0u64..3u64 {
+        g.reach.spatial.turn_berth(0u64)
+    }
+    assert g.reach.spatial.landing(g.reach.spatial.berths[0u64]) == first
+    // The game takes no picture of a larger piece than this.
+    g.reach.spatial.pieces[0u64].size.w = 60i32
+    assert fault_of(g, Errand.Lay) == "fine"
+    g.reach.spatial.berths[0u64].turn = 1u8
+    assert fault_of(g, Errand.Lay) == "A piece of more than 48 blocks on a side cannot be turned."
+}
+
+test "the picture on the screen shows the front of a piece" {
+    // Two cubes, one before the other as seen from the corner the picture is drawn from.
+    let cubes: Runs = Runs.new()
+    for c in [0x0110_0000u32, 0x0100_1000u32] {
+        cubes.push(c)
+    }
+    let m: Mini = Mini { size: Bounds { w: 2i32, h: 1i32, d: 1i32, ..Bounds.none() }, scale: 1i32, cubes: move cubes }
+    let s: Sketch = m.sketch(0u8)
+    assert s.w == 8u16 && s.h == 7u16
+    let red: u64 = 0u64
+    let green: u64 = 0u64
+    for d in s.dabs {
+        assert d.x + d.w <= s.w && d.y + d.h <= s.h
+        let area: u64 = d.w.to_u64() * d.h.to_u64()
+        if d.rgba >> 24u32 > 0u32 {
+            red = red + area
+        } else {
+            green = green + area
+        }
+    }
+    // The one in front is whole, the one behind it is not.
+    assert green == 12u64 && red > 0u64 && red < 12u64
+}

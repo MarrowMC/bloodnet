@@ -1,0 +1,70 @@
+namespace bloodnet
+
+priv fn wp(x: i32, z: i32) -> Pos {
+    Pos.at(0i32, x, 64i32, z)
+}
+
+priv fn logged_lines(g: Grid, kind: EventKind) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..g.log.filled {
+        if g.log.at(i) is .Some(e) {
+            if e.kind == kind {
+                n = n + 1u64
+            }
+        }
+    }
+    n
+}
+
+priv fn ticks(mut g: Grid, n: u64) {
+    for _ in 0u64..n {
+        g.begin_tick()
+    }
+}
+
+test "a fault is logged once when it appears and once when it is gone" {
+    let g: Grid = Grid.unmetered()
+    assert g.place(wp(0i32, 0i32), Kind.Heart)
+    assert g.place(wp(1i32, 0i32), Kind.Vein)
+    ticks(mut g, 60u64)
+    assert logged_lines(g, EventKind.Fault) == 0u64
+    assert g.place(wp(3i32, 0i32), Kind.Heart)
+    assert g.place(wp(2i32, 0i32), Kind.Vein)
+    ticks(mut g, 200u64)
+    assert logged_lines(g, EventKind.Fault) == 1u64
+    let since: u64 = g.watch.since(FaultKind.HeartSplit, wp(0i32, 0i32)) ?? NONE
+    assert since < 90u64
+    assert g.remove(wp(2i32, 0i32)) is .Some(_)
+    ticks(mut g, 40u64)
+    assert logged_lines(g, EventKind.Cleared) == 0u64
+    ticks(mut g, FAULT_LINGER + 40u64)
+    assert logged_lines(g, EventKind.Cleared) == 1u64
+    assert g.watch.since(FaultKind.HeartSplit, wp(0i32, 0i32)) is .None
+    let last: u64 = g.watch.last.lookup(wp(0i32, 0i32)) ?? 0u64
+    assert last > 0u64
+}
+
+test "a Drive that fills up is logged once" {
+    let g: Grid = Grid.unmetered()
+    assert g.place(wp(0i32, 0i32), Kind.Vein)
+    assert g.place(wp(1i32, 0i32), Kind.Drive)
+    let drive: u64 = g.graph.find(wp(1i32, 0i32)) ?? NONE
+    assert g.drive_fill(drive) == (0u64, 0u64)
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    assert g.slot_put(drive, 0u64, id) == id
+    ticks(mut g, 30u64)
+    assert logged_lines(g, EventKind.DriveFull) == 0u64
+    let state: u64 = g.states[g.graph.nets[0u64].state].ledger.cells
+    assert state == 1u64
+    let r: Receipt = g.store(g.graph.nets[0u64].state, 7u64, 1000000u64)
+    assert r.stored > 0u64 && r.refused > 0u64
+    let (used, bytes): (u64, u64) = g.drive_fill(drive)
+    assert used == bytes && bytes == 1024u64
+    assert g.drive_cells(drive) == (1u64, 1u64)
+    let other: u64 = g.new_cell(0u8, Stuff.Fluids)
+    assert g.slot_put(drive, 1u64, other) == other
+    assert g.drive_cells(drive) == (2u64, 1u64)
+    let _: u64 = g.slot_take(drive, 1u64)
+    ticks(mut g, 100u64)
+    assert logged_lines(g, EventKind.DriveFull) == 1u64
+}

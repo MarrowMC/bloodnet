@@ -1,0 +1,390 @@
+namespace bloodnet
+
+// Running jobs: what a network can craft, starting a plan on a CPU, and carrying it out.
+
+/// Energy a CPU uses for each ingredient it hands out.
+pub const PUSH_COST: u64 = MILLI
+
+/// Everything network `state` has patterns for.
+pub fn Grid.offers(g: Grid, state: u64) -> Vec<Offer> {
+    let out: Vec<Offer> = Vec.new<Offer>()
+    for s in g.crafts.supplies {
+        if g.state_at(s.pos) != .Some(state) {
+            continue
+        }
+        let .Some(node) = g.graph.find(s.pos) else { continue }
+        for id in s.cards {
+            if g.crafts.book.find(id) is .Some(at) {
+                out.push(Offer { pattern: g.crafts.book.all[at].clone(), priority: g.graph.nodes[node].rank })
+                if g.crafts.book.all[at].pours() {
+                    if g.crafts.book.find(g.crafts.book.twin.lookup(id) ?? 0u64) is .Some(plain) {
+                        out.push(Offer { pattern: g.crafts.book.all[plain].clone(), priority: g.graph.nodes[node].rank })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The items that Level Emitters of network `state` can call for: something outside, such as a farm
+/// that starts with a redstone signal, brings them.
+pub fn Grid.on_call(g: Grid, state: u64) -> Map<u64, bool> {
+    let out: Map<u64, bool> = Map.new<u64, bool>()
+    for node in 0u64..g.graph.nodes.len() {
+        if g.graph.nodes[node].calls() && g.graph.online(node) && g.graph.nets[g.graph.nodes[node].net].state == state {
+            out.insert(g.graph.nodes[node].level.item, true)
+        }
+    }
+    out
+}
+
+/// The items network `state` can craft, or call for with a Level Emitter.
+pub fn Grid.craftables(g: Grid, state: u64) -> Map<u64, bool> {
+    let out: Map<u64, bool> = g.on_call(state)
+    for s in g.crafts.supplies {
+        if g.state_at(s.pos) != .Some(state) {
+            continue
+        }
+        for id in s.cards {
+            if g.crafts.book.find(id) is .Some(at) {
+                for o in g.crafts.book.all[at].outputs {
+                    out.insert(o.item, true)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Starts working out how network `state` can make `amount` of `item`.
+pub fn Grid.plan_for(g: Grid, state: u64, item: u64, amount: u64) -> Planner {
+    let stock: Vec<Stack> = Vec.new<Stack>()
+    for st in g.states[state].ledger.stacks {
+        let free: u64 = g.states[state].ledger.available(st.item, true)
+        if free > 0u64 {
+            stock.push(Stack { item: st.item, count: free })
+        }
+    }
+    let p: Planner = Planner.new(item, amount, stock, g.offers(state))
+    p.on_call = g.on_call(state)
+    p
+}
+
+/// The CPU that would take a job of `bytes` from a player or, with `machine`, from a machine:
+/// the smallest one that is free and large enough.
+pub fn Grid.pick_cpu(g: Grid, state: u64, bytes: u64, machine: bool) -> Option<u64> {
+    let best: u64 = NONE
+    for c in 0u64..g.crafts.cpus.len() {
+        let no: Audience = if machine { Audience.Players } else { Audience.Machines }
+        if g.crafts.cpus[c].home != state || !g.crafts.cpus[c].idle() || g.crafts.cpus[c].audience == no {
+            continue
+        }
+        if g.crafts.cpus[c].memory < bytes || g.state_at(g.crafts.cpus[c].low) is .None {
+            continue
+        }
+        if best == NONE || g.crafts.cpus[c].memory < g.crafts.cpus[best].memory
+            || (g.crafts.cpus[c].memory == g.crafts.cpus[best].memory && g.crafts.cpus[c].helpers > g.crafts.cpus[best].helpers)
+        {
+            best = c
+        }
+    }
+    if best == NONE { .None } else { .Some(best) }
+}
+
+/// Why a job did not start.
+@derive(Copy, Eq)
+pub enum Refusal {
+    /// The plan has items missing, or nothing to craft.
+    NotReady,
+    /// No CPU that is free and takes such requests.
+    NoCpu,
+    /// The CPU has too little crafting storage.
+    TooSmall,
+    /// The CPU's network is not running.
+    Offline,
+    /// Something the plan uses is no longer in storage.
+    StockChanged,
+}
+
+/// The reason in plain words.
+pub fn Refusal.text(r: Refusal) -> str {
+    match r {
+        .NotReady => "Some ingredients are missing.",
+        .NoCpu => "Every crafting CPU is busy or too small. Wait, or build a larger one.",
+        .TooSmall => "This CPU has too little crafting storage for the job.",
+        .Offline => "The network is not running.",
+        .StockChanged => "The items in storage changed. Ask again.",
+    }
+}
+
+/// Starts `plan` on CPU `c`. Everything it uses from storage moves into the CPU now, all of it
+/// or nothing. Returns why it did not start, if so.
+pub fn Grid.start_job(mut g: Grid, c: u64, plan: Plan) -> Option<Refusal> {
+    if !plan.ready() {
+        return .Some(Refusal.NotReady)
+    }
+    if c >= g.crafts.cpus.len() || !g.crafts.cpus[c].idle() {
+        return .Some(Refusal.NoCpu)
+    }
+    if g.crafts.cpus[c].memory < plan.bytes {
+        return .Some(Refusal.TooSmall)
+    }
+    let low: Pos = g.crafts.cpus[c].low
+    let .Some(state) = g.state_at(low) else { return .Some(Refusal.Offline) }
+    let got: Vec<Stack> = Vec.new<Stack>()
+    let short: bool = false
+    for u in plan.used {
+        let taken: u64 = g.take(state, u.item, u.count, true)
+        got.push(Stack { item: u.item, count: taken })
+        if taken < u.count {
+            short = true
+            break
+        }
+    }
+    if short {
+        for st in got {
+            let rest: u64 = g.restore(state, st.item, st.count)
+            if rest > 0u64 {
+                g.crafts.spill.push(Spill { pos: low, item: st.item, count: rest })
+            }
+        }
+        return .Some(Refusal.StockChanged)
+    }
+    let id: u64 = g.crafts.next_job
+    g.crafts.next_job = id + 1u64
+    let job: CraftJob = CraftJob {
+        id
+        item: plan.item
+        amount: plan.amount
+        done: 0u64
+        tasks: plan.tasks.clone()
+        crafts: 0u64
+        bytes: plan.bytes
+        age: 0u64
+        owner: NOBODY
+    }
+    job.crafts = job.left()
+    g.crafts.cpus[c].job = move job
+    g.crafts.cpus[c].held = Bag.of(got)
+    g.crafts.cpus[c].due = Bag.of(plan.called)
+    g.crafts.cpus[c].busy = true
+    if !g.crafts.is_wish(id) {
+        g.note(EventKind.JobStarted, low, plan.item, plan.amount)
+    }
+    .None
+}
+
+/// Keeps out of `amount` of `item` that just came in what the CPUs of network `state` wait for to
+/// go on with, and what they make for a device. Returns how many they kept.
+pub fn Grid.keep_parts(mut g: Grid, state: u64, item: u64, amount: u64) -> u64 {
+    let left: u64 = amount
+    for c in 0u64..g.crafts.cpus.len() {
+        if left == 0u64 {
+            break
+        }
+        if g.crafts.cpus[c].home != state || !g.crafts.cpus[c].busy {
+            continue
+        }
+        let done: bool = g.crafts.cpus[c].job.item == item
+        let wish: u64 = if done { g.wish_of_cpu(c) } else { NONE }
+        if done && wish == NONE {
+            continue
+        }
+        let kept: u64 = g.crafts.cpus[c].due.sub(item, left)
+        if done {
+            g.crafts.cpus[c].job.done = g.crafts.cpus[c].job.done + kept
+            g.crafts.wishes[wish].ready = g.crafts.wishes[wish].ready + kept
+        } else {
+            g.crafts.cpus[c].held.add(item, kept)
+        }
+        left = left - kept
+    }
+    amount - left
+}
+
+/// Tells the CPUs of network `state` that `amount` of `item` arrived in storage, for those that
+/// were asked to make it.
+pub fn Grid.count_done(mut g: Grid, state: u64, item: u64, amount: u64) {
+    let left: u64 = amount
+    for c in 0u64..g.crafts.cpus.len() {
+        if left == 0u64 {
+            break
+        }
+        if g.crafts.cpus[c].home != state || !g.crafts.cpus[c].busy || g.crafts.cpus[c].job.item != item {
+            continue
+        }
+        let came: u64 = g.crafts.cpus[c].due.sub(item, left)
+        g.crafts.cpus[c].job.done = g.crafts.cpus[c].job.done + came
+        left = left - came
+    }
+}
+
+/// How many of `item` the CPUs of network `state` wait for to go on with or make for a device.
+/// There is always room for those.
+pub fn Grid.parts_due(g: Grid, state: u64, item: u64) -> u64 {
+    let sum: u64 = 0u64
+    for c in 0u64..g.crafts.cpus.len() {
+        if g.crafts.cpus[c].home == state && g.crafts.cpus[c].busy && (g.crafts.cpus[c].job.item != item || g.wish_of_cpu(c) != NONE) {
+            sum = sum + g.crafts.cpus[c].due.count(item)
+        }
+    }
+    sum
+}
+
+/// True while a CPU of network `state` waits for `item`, or for anything at all for 0.
+pub fn Grid.awaits(g: Grid, state: u64, item: u64) -> bool {
+    for c in g.crafts.cpus {
+        if c.home == state && c.busy && (if item == 0u64 { !c.due.is_empty() } else { c.due.count(item) > 0u64 }) {
+            return true
+        }
+    }
+    false
+}
+
+/// Everything the CPUs of network `state` wait for.
+pub fn Grid.all_due(g: Grid, state: u64) -> Bag {
+    let out: Bag = Bag.new()
+    for c in g.crafts.cpus {
+        if c.home == state && c.busy {
+            for st in c.due.stacks {
+                out.add(st.item, st.count)
+            }
+        }
+    }
+    out
+}
+
+/// The Providers of network `home` that have the pattern `id`, the highest priority first, and
+/// taking turns within a priority.
+pub fn Grid.makers_of(g: Grid, home: u64, id: u64) -> Vec<u64> {
+    let found: Vec<u64> = Vec.new<u64>()
+    let rank: Map<u64, i32> = Map.new<u64, i32>()
+    let count: u64 = g.crafts.supplies.len()
+    // What has the pattern with the fluid can also do it with buckets.
+    let twin: u64 = g.crafts.book.twin.lookup(id) ?? 0u64
+    if g.crafts.book.find(twin) is .Some(at) {
+        twin = if g.crafts.book.all[at].pours() { twin } else { 0u64 }
+    }
+    for i in 0u64..count {
+        let s: u64 = (i + g.crafts.turn) % count
+        let has: bool = g.crafts.supplies[s].cards.contains(id) || (twin != 0u64 && g.crafts.supplies[s].cards.contains(twin))
+        if has && g.state_at(g.crafts.supplies[s].pos) == .Some(home) {
+            let .Some(node) = g.graph.find(g.crafts.supplies[s].pos) else { continue }
+            rank.insert(s, g.graph.nodes[node].rank)
+            found.push(s)
+        }
+    }
+    let out: Vec<u64> = Vec.new<u64>()
+    while out.len() < found.len() {
+        let best: u64 = NONE
+        for s in found {
+            if !out.contains(s) && (best == NONE || (rank.lookup(s) ?? 0i32) > (rank.lookup(best) ?? 0i32)) {
+                best = s
+            }
+        }
+        out.push(best)
+    }
+    out
+}
+
+/// One tick of every CPU: starts as many crafts as its helpers allow, and ends a job that has
+/// delivered everything. `docks` are the machines and chests the Providers can reach now.
+pub fn Grid.run_cpus(mut g: Grid, mut docks: Vec<Dock>) {
+    for c in 0u64..g.crafts.cpus.len() {
+        if !g.crafts.cpus[c].busy {
+            if !g.crafts.cpus[c].held.is_empty() && g.tick % TICKS_PER_SECOND == 0u64 {
+                g.empty_cpu(c, false)
+            }
+            continue
+        }
+        if g.crafts.cpus[c].job.done >= g.crafts.cpus[c].job.amount {
+            g.finish_job(c)
+            continue
+        }
+        let home: u64 = g.crafts.cpus[c].home
+        if !g.crafts.cpus[c].whole || g.state_at(g.crafts.cpus[c].low) != .Some(home) {
+            continue
+        }
+        g.crafts.cpus[c].job.age = g.crafts.cpus[c].job.age + 1u64
+        let lately: u64 = g.crafts.cpus[c].recent[0u64] + g.crafts.cpus[c].recent[1u64] + g.crafts.cpus[c].recent[2u64]
+        let budget: u64 = minus(g.crafts.cpus[c].helpers + 1u64, lately)
+        let started: u64 = 0u64
+        for t in 0u64..g.crafts.cpus[c].job.tasks.len() {
+            if started >= budget {
+                break
+            }
+            started = started + g.run_task(c, t, budget - started, mut docks)
+        }
+        g.crafts.cpus[c].recent = [started, g.crafts.cpus[c].recent[0u64], g.crafts.cpus[c].recent[1u64]]
+    }
+}
+
+/// Starts up to `most_now` crafts of task `t` of CPU `c`. Returns how many it started.
+priv fn Grid.run_task(mut g: Grid, c: u64, t: u64, most_now: u64, mut docks: Vec<Dock>) -> u64 {
+    if g.crafts.cpus[c].job.tasks[t].left == 0u64 {
+        return 0u64
+    }
+    let id: u64 = g.crafts.cpus[c].job.tasks[t].pattern
+    let .Some(at) = g.crafts.book.find(id) else { return 0u64 }
+    let home: u64 = g.crafts.cpus[c].home
+    let makers: Vec<u64> = Vec.new<u64>()
+    let started: u64 = 0u64
+    while started < most_now {
+        let .Some(batch) = g.crafts.cpus[c].job.tasks[t].next_batch(g.crafts.book.all[at], g.crafts.cpus[c].held) else { break }
+        let cost: u64 = 0u64
+        for b in batch {
+            cost = cost + least(b.count, 1000000u64) * PUSH_COST
+        }
+        if g.energy_of(home) < cost && !g.endless(home) {
+            break
+        }
+        if makers.is_empty() {
+            makers = g.makers_of(home, id)
+        }
+        let sent: bool = false
+        for s in makers {
+            if g.hand_out(s, at, batch, mut docks) {
+                sent = true
+                break
+            }
+        }
+        if !sent {
+            break
+        }
+        g.crafts.turn = g.crafts.turn + 1u64
+        let _: u64 = g.drain(home, cost)
+        for b in batch {
+            let _: u64 = g.crafts.cpus[c].held.sub(b.item, b.count)
+        }
+        let made: Vec<Stack> = g.crafts.book.all[at].outputs.clone()
+        for o in made {
+            g.crafts.cpus[c].due.add(o.item, o.count)
+        }
+        g.crafts.cpus[c].job.tasks[t].spend(g.crafts.book.all[at])
+        started = started + 1u64
+    }
+    started
+}
+
+/// Ends the job of CPU `c` well. What is left over goes into storage.
+priv fn Grid.finish_job(mut g: Grid, c: u64) {
+    let low: Pos = g.crafts.cpus[c].low
+    let item: u64 = g.crafts.cpus[c].job.item
+    let done: u64 = g.crafts.cpus[c].job.done
+    if !g.crafts.is_wish(g.crafts.cpus[c].job.id) {
+        g.note(EventKind.JobDone, low, item, done)
+    }
+    g.tell_end(c)
+    g.crafts.cpus[c].busy = false
+    g.crafts.cpus[c].job = CraftJob.none()
+    g.empty_cpu(c, false)
+}
+
+/// Calls off the job of CPU `c`. What it holds goes back into storage; what machines are still
+/// working on goes there as well once it is done.
+pub fn Grid.cancel_job(mut g: Grid, c: u64) {
+    if c < g.crafts.cpus.len() && g.crafts.cpus[c].busy {
+        g.empty_cpu(c, false)
+    }
+}

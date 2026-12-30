@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "IPI",
+    "GLG",
+    "IPI"
+  ],
+  "key": {
+    "I": "minecraft:iron_ingot",
+    "P": "bloodnet:spatial_pylon",
+    "G": "minecraft:glass",
+    "L": "bloodnet:lattice"
+  },
+  "result": {
+    "id": "bloodnet:spatial_port",
+    "count": 1
+  }
+}

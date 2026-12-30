@@ -1,0 +1,1045 @@
+namespace bloodnet
+
+// Draws all that moves in fabrication lines and on Mask Writers: the joints of the machines, wafers, masks, acid,
+// steam and light. How the machines are built and move is in tools/art/blockbench, and rig.blood plays it; what they do
+// while they work is in work_draw.blood, where wafers are in wafer_draw.blood, and the pictures come from
+// tools/art/wafers.py. All of them are on one sheet, so
+// everything in view takes one draw for each shape and way of drawing.
+
+/// How far away the machines' joints are drawn, in blocks, and how near one must be for small things: the single
+/// dies, designs on masks, bubbles, drops and steam.
+priv const FAB_REACH: f64 = 96.0f64
+priv const FAB_NEAR: f64 = 20.0f64
+/// How far behind the camera's plane a machine still counts as in view, in blocks.
+priv const FAB_BEHIND: f64 = 1.0f64
+/// How many ticks a light is remembered.
+priv const LIGHT_TICKS: u64 = 10u64
+/// Largest file of pictures and shapes, in bytes, and its first four: "BNFB".
+priv const FAB_FILE_MAX: u64 = 262144u64
+priv const FAB_MAGIC: u32 = 0x42464E42u32
+
+/// How many ticks a machine takes to get up when its line gets energy, and to lie down.
+pub const WAKE_TICKS: f32 = 26.0f32
+/// How many of them its lamp, its bath or its target takes.
+priv const POWER_TICKS: f32 = 10.0f32
+
+/// How a piece is drawn: in the light of the room, in its own light, or see-through in its own light. The last
+/// one is as the first, but soft, for pictures that are too fine from far away.
+@derive(Copy, Eq)
+priv enum Way {
+    Lit,
+    Own,
+    Clear,
+    Soft,
+}
+
+/// The shapes on the graphics card, once with sharp pictures and once with soft ones, and what is to be drawn.
+pub struct LineArt {
+    /// True once loading was tried. It is not tried again, so a broken file costs one message.
+    pub ready: bool
+    pub sharp: Vec<u32>
+    pub soft: Vec<u32>
+    /// This frame's pieces by shape: solid ones, solid ones with soft pictures, and see-through ones.
+    pub solid: Vec<Vec<marrow.MeshInstance>>
+    pub distant: Vec<Vec<marrow.MeshInstance>>
+    pub clear: Vec<Vec<marrow.MeshInstance>>
+    /// The hashes of `FAB_DESIGNS`.
+    pub designs: Vec<u64>
+    /// The item that is a wafer of quartz.
+    pub quartz: u64
+    /// The light at a machine, and when it was looked up.
+    lights: Map<Pos, (u64, [u8; 4])>
+    /// How far a machine is awake, in ticks up to `WAKE_TICKS`, and when that was, in nanoseconds.
+    awake: Map<Pos, (u64, f32)>
+    beat: Beat
+    puppet: Puppet
+}
+
+/// Tells how far it is from the last tick to the next. The game knows that too, but only for its picture; the
+/// networks work in the server, whose ticks come at other moments. So this goes by when they were seen to come.
+@derive(Copy)
+pub struct Beat {
+    tick: u64
+    /// When that tick came, evened out, in nanoseconds.
+    at: u64
+}
+
+/// How long a tick takes, in nanoseconds.
+pub const TICK_NS: u64 = 50000000u64
+
+pub fn Beat.new() -> Beat {
+    Beat { tick: 0u64, at: 0u64 }
+}
+
+/// How far it is from `tick`, the last one there was, to the next, 0 to 1, at the time `now`.
+pub fn Beat.part(mut b: Beat, tick: u64, now: u64) -> f32 {
+    if tick != b.tick {
+        // It is seen with the first frame after it, a little late every time and never equally late. Only a part
+        // of that counts, unless it is so much that the game itself was late.
+        let due: u64 = b.at + TICK_NS
+        let off: u64 = if now > due { now - due } else { due - now }
+        b.at = if tick != b.tick + 1u64 || off > TICK_NS / 2u64 {
+            now
+        } else if now > due {
+            due + off / 8u64
+        } else {
+            due - off / 8u64
+        }
+        b.tick = tick
+    }
+    if now <= b.at { 0.0f32 } else { (least(now - b.at, TICK_NS).to_f64() / TICK_NS.to_f64()).to_f32() }
+}
+
+/// Nothing loaded yet; that happens with the first frame that needs it.
+pub fn LineArt.new() -> LineArt {
+    let a: LineArt = LineArt {
+        ready: false
+        sharp: Vec.new<u32>()
+        soft: Vec.new<u32>()
+        solid: Vec.new<Vec<marrow.MeshInstance>>()
+        distant: Vec.new<Vec<marrow.MeshInstance>>()
+        clear: Vec.new<Vec<marrow.MeshInstance>>()
+        designs: Vec.new<u64>()
+        quartz: id_of("quartz_wafer")
+        lights: Map.new<Pos, (u64, [u8; 4])>()
+        awake: Map.new<Pos, (u64, f32)>()
+        beat: Beat.new()
+        puppet: Puppet.new()
+    }
+    for _ in 0u64..FAB_SHAPES {
+        a.solid.push(Vec.new<marrow.MeshInstance>())
+        a.distant.push(Vec.new<marrow.MeshInstance>())
+        a.clear.push(Vec.new<marrow.MeshInstance>())
+    }
+    for name in FAB_DESIGNS {
+        a.designs.push(id_of(name))
+    }
+    a
+}
+
+/// A file of wafers.py: the picture, four bytes a pixel, and the shapes.
+pub struct ArtFile {
+    pub wide: u32
+    pub high: u32
+    pub pixels: Vec<u8>
+    pub shapes: Vec<mesh.Vertex32Builder>
+}
+
+/// Reads the file. `.None` when the bytes are not one.
+pub fn ArtFile.decode(bytes: [u8]) -> Option<ArtFile> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    if r.u32_le()? != FAB_MAGIC {
+        return .None
+    }
+    let (wide, high, colours, count): (u32, u32, u32, u32) = (r.u32_le()?, r.u32_le()?, r.u32_le()?, r.u32_le()?)
+    let sides: Vec<u32> = Vec.new<u32>()
+    let all: u64 = 0u64
+    for _ in 0u32..count {
+        let n: u32 = r.u32_le()?
+        sides.push(n)
+        all = all + n.to_u64()
+    }
+    let area: u64 = wide.to_u64() * high.to_u64()
+    let table: u64 = 20u64 + count.to_u64() * 4u64
+    let numbers: u64 = table + colours.to_u64() * 4u64
+    if area == 0u64 || bytes.len() != numbers + area + all * 76u64 {
+        return .None
+    }
+    let pixels: Vec<u8> = Vec.filled<u8>(area * 4u64, 0u8)
+    for i in 0u64..area {
+        let number: u64 = bytes[numbers + i].to_u64()
+        if number >= colours.to_u64() {
+            return .None
+        }
+        for k in 0u64..4u64 {
+            pixels[i * 4u64 + k] = bytes[table + number * 4u64 + k]
+        }
+    }
+    let rest: std.bytes.Reader = std.bytes.Reader.new(bytes[numbers + area..bytes.len()])
+    let shapes: Vec<mesh.Vertex32Builder> = Vec.new<mesh.Vertex32Builder>()
+    for n in sides {
+        let b: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+        for _ in 0u32..n {
+            // Four corners, the way it looks, and the corners of its picture. Corners are in blocks.
+            let v: [f32; 19] = [0.0f32; 19]
+            for i in 0u64..19u64 {
+                v[i] = rest.i32_le()?.to_f32() / 65536.0f32
+            }
+            let _: u32 = b.emit_quad([v[0], v[1], v[2]], [v[3], v[4], v[5]], [v[6], v[7], v[8]], [v[9], v[10], v[11]], [v[12], v[13], v[14]],
+                mesh.SpriteUv.new(v[15], v[16], v[17], v[18]), 0u8, 0u8)
+        }
+        shapes.push(move b)
+    }
+    .Some(ArtFile { wide, high, pixels: move pixels, shapes: move shapes })
+}
+
+priv fn LineArt.load(mut a: LineArt) needs { marrow.Core, marrow.Gpu, marrow.Assets } {
+    a.ready = true
+    let buf: Vec<u8> = Vec.filled<u8>(FAB_FILE_MAX, 0u8)
+    let got: i64 = marrow.Assets.read_asset(marrow.channel_hash("assets/bloodnet/live/fab.pix"), mut buf.view_of_mut())
+    if got < 0i64 || got.to_u64() > FAB_FILE_MAX {
+        marrow.Core.log(marrow.LogLevel.Error, "bloodnet: cannot read the pictures of the fabrication lines (${got})")
+        return
+    }
+    let .Some(file) = ArtFile.decode(buf.view_of()[0u64..got.to_u64()]) else {
+        marrow.Core.log(marrow.LogLevel.Error, "bloodnet: the pictures of the fabrication lines are damaged")
+        return
+    }
+    for soft in [false, true] {
+        let tex: u32 = marrow.Gpu.texture_upload_rgba8(file.wide, file.high, file.pixels, if soft { marrow.TEX_FLAG_LINEAR } else { marrow.TEX_FLAG_NEAREST })
+        if tex == 0u32 {
+            return
+        }
+        for i in 0u64..file.shapes.len() {
+            let made: u32 = load_mesh("fab_${i}_${soft}", tex, file.shapes[i])
+            if soft {
+                a.soft.push(made)
+            } else {
+                a.sharp.push(made)
+            }
+        }
+    }
+}
+
+/// A machine while it is drawn.
+@derive(Copy)
+pub struct Bay {
+    /// The middle of its block as the camera sees it, and the side its front looks to.
+    pub mid: [f32; 3]
+    pub face: u8
+    pub light: [u8; 4]
+    /// One is near enough to see small things.
+    pub near: bool
+    /// Its lights are on.
+    pub lit: bool
+    /// How far it is awake, see `LineArt.awake`, and the time in ticks for what goes on by itself.
+    pub wake: f32
+    pub time: f32
+}
+
+/// How much of the power for a machine's work is there, 0 to 1. It comes and goes softly, also in the middle of it.
+pub fn Bay.power(s: Bay) -> f32 {
+    ease(s.wake / POWER_TICKS)
+}
+
+/// Where a place of a block that looks north, in pixels, is when it looks along `s.face`.
+pub fn Bay.place(s: Bay, x: f32, y: f32, z: f32) -> [f32; 3] {
+    let (dx, dy, dz): (f32, f32, f32) = ((x - 8.0f32) * 0.0625f32, (y - 8.0f32) * 0.0625f32, (z - 8.0f32) * 0.0625f32)
+    let (wx, wz): (f32, f32) = if s.face == FACE_SOUTH {
+        (-dx, -dz)
+    } else if s.face == FACE_WEST {
+        (dz, -dx)
+    } else if s.face == FACE_EAST {
+        (-dz, dx)
+    } else {
+        (dx, dz)
+    }
+    [s.mid[0] + wx, s.mid[1] + dy, s.mid[2] + wz]
+}
+
+/// A colour, red in the lowest byte, `gain` times as bright and `solid` from 0 to 1.
+pub fn shade_of(c: u32, gain: f32, solid: f32) -> u32 {
+    let out: u32 = (solid.max(0.0f32).min(1.0f32) * 255.0f32).to_u32() << 24u32
+    for i in 0u32..3u32 {
+        let v: f32 = ((c >> (i * 8u32)) & 255u32).to_f32() * gain
+        out = out | v.max(0.0f32).min(255.0f32).to_u32() << (i * 8u32)
+    }
+    out
+}
+
+/// A part of a picture, from `u0`, `v0` to `u1`, `v1` as shares of it.
+pub fn cut(tile: [u16; 4], u0: f32, v0: f32, u1: f32, v1: f32) -> [u16; 4] {
+    let (x, y): (f32, f32) = (tile[0].to_f32(), tile[1].to_f32())
+    let (w, h): (f32, f32) = (tile[2].to_f32() - x, tile[3].to_f32() - y)
+    [(x + w * u0).to_u16(), (y + h * v0).to_u16(), (x + w * u1).to_u16(), (y + h * v1).to_u16()]
+}
+
+/// Adds one piece: `shape` with its middle at `at`, `size` large (both in pixels), turned by `turn` within the block.
+priv fn LineArt.put(mut a: LineArt, s: Bay, way: Way, shape: u64, at: [f32; 3], size: [f32; 3], turn: [f32; 4], tile: [u16; 4], rgba: u32) {
+    if way == Way.Clear && rgba < 0x02000000u32 {
+        // Nobody would see it.
+        return
+    }
+    let flags: u16 = match way {
+        .Lit | .Soft => marrow.MESH_FLAG_CUTOUT | marrow.MESH_FLAG_WORLD_LIT,
+        .Own => marrow.MESH_FLAG_CUTOUT | marrow.MESH_FLAG_UNSHADED,
+        .Clear => marrow.MESH_FLAG_TRANSLUCENT | marrow.MESH_FLAG_UNSHADED,
+    }
+    let place: [f32; 3] = s.place(at[0], at[1], at[2])
+    let piece: marrow.MeshInstance = marrow.MeshInstance {
+        rel_pos_sx: [place[0], place[1], place[2], size[0] * 0.0625f32]
+        quat: turned_by(front_turn(s.face), turn)
+        scale_yz: [size[1] * 0.0625f32, size[2] * 0.0625f32]
+        uv_rect: tile
+        rgba_le: rgba
+        light_mat: s.light
+        meta: [0u16, 0u16, flags, 0u16]
+    }
+    match way {
+        .Lit | .Own => a.solid[shape].push(piece),
+        .Soft => a.distant[shape].push(piece),
+        .Clear => a.clear[shape].push(piece),
+    }
+}
+
+/// Adds a shape that has its own pictures and size, such as a bone.
+priv fn LineArt.body(mut a: LineArt, s: Bay, way: Way, shape: u64, j: Joint, rgba: u32) {
+    a.put(s, way, shape, j.at, [j.size[0] * 16.0f32, j.size[1] * 16.0f32, j.size[2] * 16.0f32], j.quat, ALL_OF_IT, rgba)
+}
+
+/// Adds the bones of machine `rig` as the puppet stands. What shines is `glow` times as bright.
+priv fn LineArt.bones(mut a: LineArt, s: Bay, rig: u64, glow: f32) {
+    a.puppet.join(rig)
+    for b in RIG_FIRST[rig]..RIG_FIRST[rig + 1u64] {
+        let j: Joint = a.puppet.joints[b]
+        if BONES[b][1] < FAB_SHAPES {
+            a.body(s, Way.Lit, BONES[b][1], j, if s.lit { WHITE } else { UNLIT })
+        }
+        if BONES[b][2] < FAB_SHAPES {
+            a.body(s, if s.lit { Way.Own } else { Way.Lit }, BONES[b][2], j, shade_of(WHITE, if s.lit { glow } else { 0.2f32 }, 1.0f32))
+        }
+    }
+}
+
+/// Adds something that stands straight in the block, from corner to corner.
+priv fn LineArt.block(mut a: LineArt, s: Bay, way: Way, lo: [f32; 3], hi: [f32; 3], tile: u64, rgba: u32) {
+    let mid: [f32; 3] = [(lo[0] + hi[0]) * 0.5f32, (lo[1] + hi[1]) * 0.5f32, (lo[2] + hi[2]) * 0.5f32]
+    a.put(s, way, SHAPE_BOX, mid, [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]], FLAT, FAB_TILES[tile], rgba)
+}
+
+/// Adds a picture that stands upright round the place `at` and looks to the front. All of these machines are closed
+/// behind, so nobody can see its back.
+priv fn LineArt.card(mut a: LineArt, s: Bay, at: [f32; 3], wide: f32, high: f32, tile: u64, rgba: u32) {
+    a.put(s, Way.Clear, SHAPE_SQUARE, at, [wide, 1.0f32, high], UPRIGHT, FAB_TILES[tile], rgba)
+}
+
+/// Metal of a machine that is off, where no lamp shines on it.
+priv const UNLIT: u32 = 0xFFB4B4B4u32
+priv const FLAT: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+/// What lay flat stands up and looks to the front.
+priv const UPRIGHT: [f32; 4] = [-0.70710677f32, 0.0f32, 0.0f32, 0.70710677f32]
+priv const ALL_OF_IT: [u16; 4] = [0u16, 0u16, 65535u16, 65535u16]
+/// The edge of a wafer, the ring for layers to come, and a pattern that is etched.
+priv const WAFER_EDGE: u32 = 0xFFCEB6AAu32
+priv const QUARTZ_EDGE: u32 = 0xFFECE4EAu32
+priv const ARC_DIM: u32 = 0xFF5C4A40u32
+priv const ETCHED: u32 = 0xFF3A2822u32
+/// Metal that was just laid, and steam.
+priv const FRESH: u32 = 0xFFB4DCFFu32
+priv const STEAM: u32 = 0xFFF4EEEAu32
+/// The light of the lamp with each set of optics.
+priv const TIER_LIGHTS: [u32; 4] = [LIGHT_LITHO, 0xFFF0C850u32, 0xFFFFA078u32, 0xFFFF84B4u32]
+
+/// The place of a design among the pictures and colours; those that nobody painted share the last one.
+pub fn LineArt.design(a: LineArt, hash: u64) -> u64 {
+    for i in 0u64..a.designs.len() {
+        if a.designs[i] == hash {
+            return i
+        }
+    }
+    a.designs.len()
+}
+
+/// The place of the design on the mask with the item `mask`.
+pub fn LineArt.of_mask(a: LineArt, book: FabBook, mask: u64) -> u64 {
+    if book.mask_item(mask) is .Some(m) { a.design(m.design) } else { a.designs.len() }
+}
+
+/// How a wafer looks: the design of the layer it is at and of the one before, the light it is exposed with, and
+/// whether it is made of quartz.
+@derive(Copy)
+pub struct Print {
+    pub now: u64
+    pub before: u64
+    pub tier: u32
+    pub quartz: bool
+}
+
+/// The colour of a pattern that was exposed and not etched yet.
+pub fn Print.latent(p: Print) -> u32 {
+    blend(SILICON, p.tier, 0.55f32)
+}
+
+/// The colour of dies of the layer `w` is at, when `done` of the work of its stage is done on them.
+pub fn Print.colour(p: Print, w: WaferShow, done: f32) -> u32 {
+    match w.stage {
+        .Expose => p.latent(),
+        .Etch => blend(p.latent(), ETCHED, done),
+        .Deposit => blend(ETCHED, FAB_ACCENTS[p.now], done),
+    }
+}
+
+/// How bright a layer is that lies below another one.
+priv const LAYER_BELOW: f32 = 0.68f32
+
+/// The colour of the layer before, or `.None` when there is no such layer. It stays to be seen between the lines of
+/// the next one, but goes back while the wafer comes under the lamp for that.
+pub fn Print.older(p: Print, w: WaferShow) -> Option<u32> {
+    if w.layer == 0u64 {
+        return .None
+    }
+    let below: f32 = if w.stage == FabStage.Expose { between(w.time(), 3.0f32, LOOP_LITHO[0]) } else { 1.0f32 }
+    .Some(shade_of(FAB_ACCENTS[p.before], lerp(1.0f32, LAYER_BELOW, below), 1.0f32))
+}
+
+/// How fresh the metal on `w` is, 0 to 1: it still shines while the wafer goes to the lamp for its next layer.
+pub fn WaferShow.fresh(w: WaferShow) -> f32 {
+    match w.stage {
+        .Expose => if w.layer > 0u64 { 1.0f32 - between(w.time(), 3.0f32, LOOP_LITHO[0]) } else { 0.0f32 },
+        .Etch => 0.0f32,
+        .Deposit => w.pass().done(),
+    }
+}
+
+/// Adds the part `area` of picture `tile` on a wafer whose face is at `j`, `over` it. The area is in shares of the
+/// picture: left, top, right, bottom.
+priv fn LineArt.on_wafer(mut a: LineArt, s: Bay, way: Way, j: Joint, over: f32, tile: u64, area: [f32; 4], rgba: u32) {
+    let (wide, high): (f32, f32) = (area[2] - area[0], area[3] - area[1])
+    if wide <= 0.0f32 || high <= 0.0f32 {
+        return
+    }
+    let side: f32 = 2.0f32 * WAFER_R
+    let mid: [f32; 3] = [(0.5f32 - area[0] - wide * 0.5f32) * side, over, (0.5f32 - area[1] - high * 0.5f32) * side]
+    a.put(s, way, SHAPE_SQUARE, j.along(mid), [wide * side, 1.0f32, high * side], j.quat, cut(FAB_TILES[tile], area[0], area[1], area[2], area[3]), rgba)
+}
+
+/// Adds the dies on `w`, whose face is at `j`, in a line with `optics`.
+priv fn LineArt.dies(mut a: LineArt, s: Bay, w: WaferShow, j: Joint, light: f32, p: Print, optics: u8) {
+    let way: Way = if s.near { Way.Lit } else { Way.Soft }
+    // Between the lines of a layer that is not the first one sees the one below.
+    let now: u64 = if !s.near { TILE_DIES_FAR } else if w.layer == 0u64 { TILE_DIES + p.now } else { TILE_OVER + p.now }
+    let whole: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+    let (pass, over): (Pass, f32) = (w.pass(), 0.025f32)
+    let done: f32 = pass.done()
+    if p.older(w) is .Some(c) && (s.near || done < 1.0f32 && w.stage == FabStage.Expose) {
+        a.on_wafer(s, way, j, 0.012f32, if s.near { TILE_DIES + p.before } else { TILE_DIES_FAR }, whole, shade_of(c, light, 1.0f32))
+    }
+    match w.stage {
+        .Expose => {
+            let c: u32 = shade_of(p.latent(), light, 1.0f32)
+            if done == 1.0f32 {
+                a.on_wafer(s, way, j, over, now, whole, c)
+                return
+            }
+            if pass.gone <= 0.0f32 {
+                return
+            }
+            if optics != 0u8 {
+                // Whole rows, those of this row, and the die under the lenses.
+                let x: Field = field(pass)
+                let top: f32 = if x.row < 4u64 { DIE_FIRST + DIE_STEP * x.row.to_f32() - 0.5f32 * (DIE_STEP - DIE_WIDE) } else { 1.0f32 }
+                a.on_wafer(s, way, j, over, now, [0.0f32, 0.0f32, 1.0f32, top], c)
+                if x.row < 4u64 {
+                    a.on_wafer(s, way, j, over, now, [x.done.0, top, x.done.1, top + DIE_STEP], c)
+                }
+                if x.ripe > 0.0f32 {
+                    let bare: u32 = if w.layer == 0u64 { if p.quartz { QUARTZ } else { SILICON } } else { shade_of(FAB_ACCENTS[p.before], LAYER_BELOW, 1.0f32) }
+                    a.on_wafer(s, way, j, over, now, x.now, shade_of(blend(bare, p.latent(), x.ripe), light, 1.0f32))
+                }
+                a.on_wafer(s, Way.Clear, j, 0.035f32, now, x.hot, shade_of(WHITE, 1.0f32, s.power() * x.warm * 0.85f32))
+                return
+            }
+            let x: Shot = shot(pass)
+            // What is done lies to the left of `left`, and in the column right of that on one side of the edge.
+            let left: f32 = DIE_FIRST + DIE_STEP * x.column.to_f32() - 0.5f32 * (DIE_STEP - DIE_WIDE)
+            let right: f32 = (left + DIE_STEP).min(1.0f32)
+            a.on_wafer(s, way, j, over, now, [0.0f32, 0.0f32, left, 1.0f32], c)
+            a.on_wafer(s, way, j, over, now, if x.down { [left, 0.0f32, right, x.edge] } else { [left, x.edge, right, 1.0f32] }, c)
+            // White hot where the light was just now.
+            a.on_wafer(s, Way.Clear, j, 0.035f32, now, x.hot, shade_of(WHITE, 1.0f32, s.power() * x.warm * 0.8f32))
+        }
+        .Etch => {
+            if !s.near || done == 0.0f32 || done == 1.0f32 {
+                a.on_wafer(s, way, j, over, now, whole, shade_of(p.colour(w, done), light, 1.0f32))
+                return
+            }
+            for row in 0u64..4u64 {
+                let top: f32 = DIE_FIRST + DIE_STEP * row.to_f32()
+                a.on_wafer(s, way, j, over, now, [0.0f32, top, 1.0f32, top + DIE_WIDE], shade_of(p.colour(w, etched(done, row)), light, 1.0f32))
+            }
+        }
+        .Deposit => {
+            let (inner, outer): (f32, f32) = baked(done)
+            a.on_wafer(s, way, j, over, now, whole, shade_of(p.colour(w, outer), light, 1.0f32))
+            if s.near && inner > outer {
+                let (from, to): (f32, f32) = (DIE_FIRST + DIE_STEP, DIE_FIRST + 2.0f32 * DIE_STEP + DIE_WIDE)
+                a.on_wafer(s, way, j, over + 0.005f32, now, [from, from, to, to], shade_of(p.colour(w, inner), light, 1.0f32))
+            }
+        }
+    }
+}
+
+/// Adds a wafer whose face is at `j`, `light` bright.
+priv fn LineArt.wafer(mut a: LineArt, book: FabBook, s: Bay, w: WaferShow, j: Joint, light: f32, p: Print, optics: u8) {
+    if light <= 0.0f32 {
+        return
+    }
+    let side: f32 = 2.0f32 * WAFER_R
+    let way: Way = if s.near { Way.Lit } else { Way.Soft }
+    let flat: [f32; 3] = [side, 1.0f32, side]
+    let disc: [u16; 4] = FAB_TILES[if p.quartz { TILE_QUARTZ } else { TILE_DISC }]
+    a.put(s, way, SHAPE_SQUARE, j.at, flat, j.quat, disc, shade_of(WHITE, light, 1.0f32))
+    // Its back, for a wafer that hangs in the crane.
+    a.put(s, way, SHAPE_SQUARE, j.along([0.0f32, -0.25f32, 0.0f32]), flat, turned_by(j.quat, euler([180.0f32, 0.0f32, 0.0f32])), disc, shade_of(WHITE, light * 0.8f32, 1.0f32))
+    a.put(s, Way.Lit, SHAPE_DRUM, j.along([0.0f32, -0.25f32, 0.0f32]), [side - 0.15f32, 0.25f32, side - 0.15f32], j.quat, FAB_TILES[TILE_WHITE], shade_of(if p.quartz { QUARTZ_EDGE } else { WAFER_EDGE }, light, 1.0f32))
+    a.dies(s, w, j, light, p, optics)
+    if !s.near {
+        return
+    }
+    // A ring of as many pieces as it gets layers; those it has are lit.
+    let layers: u64 = if w.layers == 0u64 { 1u64 } else { w.layers }
+    let n: u64 = least(layers, FAB_ARCS)
+    let recipe: Option<u64> = book.recipe_of(w.die)
+    let had: f32 = (w.layer.to_f32() + (if w.stage == FabStage.Deposit { w.pass().done() } else { 0.0f32 })) * n.to_f32() / layers.to_f32()
+    for k in 0u64..n {
+        let on: f32 = (had - k.to_f32()).max(0.0f32).min(1.0f32)
+        // Each has the colour of its own layer.
+        let of: u64 = p.now
+        if on > 0.0f32 && recipe is .Some(r) {
+            of = a.design(book.recipes[r].layers[least(k * layers / n, book.recipes[r].layers.len() - 1u64)])
+        }
+        let c: u32 = blend(ARC_DIM, FAB_ACCENTS[of], on)
+        let round: [f32; 4] = turned_by(j.quat, euler([0.0f32, k.to_f32() * -360.0f32 / n.to_f32(), 0.0f32]))
+        a.put(s, way, SHAPE_SQUARE, j.along([0.0f32, 0.03f32, 0.0f32]), flat, round, FAB_TILES[TILE_ARC + n - 1u64], shade_of(c, light, 1.0f32))
+    }
+    let fresh: f32 = w.fresh() * light
+    if fresh > 0.0f32 {
+        a.put(s, Way.Clear, SHAPE_SQUARE, j.along([0.0f32, 0.04f32, 0.0f32]), flat, j.quat, FAB_TILES[TILE_DISC], shade_of(FRESH, 1.0f32, fresh * 0.25f32))
+    }
+}
+
+/// Adds the cards of the masks in the sill of a Lithography Machine, and the mask that the fork carries: the one with
+/// the item `used`, or none. `light` shines through that one, 0 to 1.
+priv fn LineArt.masks(mut a: LineArt, book: FabBook, s: Bay, masks: Vec<u64>, used: u64, o: Optics, light: f32) {
+    let out: f32 = a.puppet.number(o.slide)
+    let way: Way = if s.lit { Way.Own } else { Way.Lit }
+    for n in 0u64..least(masks.len(), FAB_MASKS) {
+        if masks[n] == 0u64 {
+            continue
+        }
+        // The card of the one at work comes forward a little, and its lamp is brighter.
+        let busy: f32 = if masks[n] == used { out.max(0.0f32).min(1.0f32) } else { 0.0f32 }
+        let at: [f32; 3] = [CARD_X - n.to_f32() * CARD_STEP, CARD_Y, CARD_Z - 0.3f32 * busy]
+        a.body(s, Way.Lit, SHAPE_CARD, Joint { quat: FLAT, at, size: [1.0f32, 1.0f32, 1.0f32] }, if s.lit { WHITE } else { UNLIT })
+        let lamp: u32 = shade_of(FAB_ACCENTS[a.of_mask(book, masks[n])], if s.lit { 0.7f32 + 0.6f32 * busy } else { 0.35f32 }, 1.0f32)
+        a.block(s, way, [at[0] - 0.2f32, at[1] - 0.25f32, at[2] - 0.26f32], [at[0] + 0.2f32, at[1] + 0.75f32, at[2] - 0.2f32], TILE_WHITE, lamp)
+    }
+    if used == 0u64 || out == 0.0f32 {
+        return
+    }
+    let j: Joint = a.puppet.joints[o.tray]
+    a.body(s, Way.Lit, SHAPE_MASK, j, WHITE)
+    let d: u64 = a.of_mask(book, used)
+    let c: u32 = blend(FAB_ACCENTS[d], WHITE, 0.5f32 * light)
+    a.put(s, way, SHAPE_SQUARE, j.along([0.0f32, 0.13f32, 0.0f32]), [3.4f32, 1.0f32, 3.2f32], j.quat, FAB_TILES[TILE_SIGN + d], c)
+    a.put(s, way, SHAPE_SQUARE, j.along([0.0f32, -0.13f32, 0.0f32]), [3.4f32, 1.0f32, 3.2f32], turned_by(j.quat, euler([180.0f32, 0.0f32, 0.0f32])), FAB_TILES[TILE_SIGN + d], c)
+}
+
+/// Adds the light of the lamp: a round beam, and in it a bar that runs over the mask.
+priv fn LineArt.lamp(mut a: LineArt, s: Bay, x: Shot, tier: u32) {
+    let light: f32 = x.light * s.power()
+    if light <= 0.0f32 {
+        return
+    }
+    let deep: f32 = LENS_Y + a.puppet.shift[BONE_LITHO_HEAD][1] - WAFER_Y
+    let hot: u32 = blend(tier, WHITE, 0.5f32)
+    a.put(s, Way.Clear, SHAPE_DRUM, [8.0f32, WAFER_Y, WAFER_Z], [4.6f32, deep, 4.6f32], FLAT, FAB_TILES[TILE_FADE], shade_of(tier, 1.0f32, light * 0.5f32))
+    a.put(s, Way.Clear, SHAPE_SHAFT, [8.0f32, WAFER_Y + deep * 0.5f32, WAFER_Z + x.beam], [3.8f32, deep, 0.45f32], FLAT, FAB_TILES[TILE_WHITE], shade_of(hot, 1.0f32, light * 0.5f32))
+    a.put(s, Way.Clear, SHAPE_SQUARE, [8.0f32, a.puppet.joints[BONE_LITHO_TRAY].at[1] + 0.3f32, WAFER_Z + x.beam], [8.0f32, 1.0f32, 3.0f32], FLAT, FAB_TILES[TILE_GLOW], shade_of(hot, 1.0f32, light))
+    a.put(s, Way.Clear, SHAPE_SQUARE, [8.0f32, WAFER_Y + 0.12f32, WAFER_Z], [11.0f32, 1.0f32, 7.0f32], FLAT, FAB_TILES[TILE_GLOW], shade_of(tier, 1.0f32, light * 0.6f32))
+    a.card(s, [8.0f32, 8.5f32, WAFER_Z - 3.2f32], 12.0f32, 9.0f32, TILE_GLOW, shade_of(tier, 1.0f32, light * 0.35f32))
+}
+
+/// Where the light comes out of the lamp of Projection optics and goes into the lenses, and the bottom of these when
+/// they are in focus, over the wafer.
+pub const COLUMN_LAMP: f32 = 12.55f32
+pub const COLUMN_TOP: f32 = 11.15f32
+pub const COLUMN_TIP: f32 = 8.0f32
+
+/// Adds the light of Projection optics: wide through the mask into the lenses, and small and sharp out of them.
+priv fn LineArt.lenses(mut a: LineArt, s: Bay, x: Field, tier: u32) {
+    let light: f32 = x.light * s.power()
+    if light <= 0.0f32 {
+        return
+    }
+    let hot: u32 = blend(tier, WHITE, 0.6f32)
+    a.put(s, Way.Clear, SHAPE_DRUM, [8.0f32, COLUMN_TOP, WAFER_Z], [3.8f32, COLUMN_LAMP - COLUMN_TOP, 3.8f32], FLAT, FAB_TILES[TILE_WHITE], shade_of(hot, 1.0f32, light * 0.4f32))
+    a.put(s, Way.Clear, SHAPE_SQUARE, [8.0f32, COLUMN_TOP + 0.06f32, WAFER_Z], [6.5f32, 1.0f32, 6.5f32], FLAT, FAB_TILES[TILE_GLOW], shade_of(hot, 1.0f32, light * 0.9f32))
+    // The beam slants towards the front or the back when the die is not right below.
+    let (deep, slant): (f32, f32) = (COLUMN_TIP - WAFER_Y, x.from - x.to)
+    let long: f32 = (deep * deep + slant * slant).sqrt()
+    let lean: [f32; 4] = euler([std.f32.atan2(slant, deep) * 57.29578f32, 0.0f32, 0.0f32])
+    let mid: [f32; 3] = [8.0f32, WAFER_Y + deep * 0.5f32, WAFER_Z + (x.from + x.to) * 0.5f32]
+    let wide: f32 = DIE_WIDE * 2.0f32 * WAFER_R
+    a.put(s, Way.Clear, SHAPE_SHAFT, mid, [wide, long, wide], lean, FAB_TILES[TILE_WHITE], shade_of(tier, 1.0f32, light * 0.45f32))
+    a.put(s, Way.Clear, SHAPE_SHAFT, mid, [wide * 0.4f32, long, wide * 0.4f32], lean, FAB_TILES[TILE_WHITE], shade_of(WHITE, 1.0f32, light * 0.75f32))
+    a.put(s, Way.Clear, SHAPE_SQUARE, [8.0f32, WAFER_Y + 0.12f32, WAFER_Z + x.to], [4.6f32, 1.0f32, 4.6f32], FLAT, FAB_TILES[TILE_GLOW], shade_of(hot, 1.0f32, light * 0.8f32))
+    a.card(s, [8.0f32, 7.0f32, WAFER_Z - 3.2f32], 6.0f32, 5.0f32, TILE_GLOW, shade_of(tier, 1.0f32, light * 0.4f32))
+}
+
+/// The part of `v` behind its whole number.
+priv fn rest_of(v: f32) -> f32 {
+    v - std.f32.floor(v)
+}
+
+/// How fast the acid turns round a wafer, in radians a tick, and how far from the middle of the bath.
+priv const STREAM: f32 = 0.085f32
+priv const STREAM_X: f32 = 4.4f32
+priv const STREAM_Z: f32 = 1.35f32
+
+/// Adds the acid of an Etcher and its bubbles; `boil` is how strongly it works, 0 to 1.
+priv fn LineArt.bath(mut a: LineArt, s: Bay, boil: f32) {
+    let (x, z): (f32, f32) = ((BATH_X0 + BATH_X1) * 0.5f32, (BATH_Z0 + BATH_Z1) * 0.5f32)
+    let (wide, deep): (f32, f32) = (BATH_X1 - BATH_X0 - 0.1f32, BATH_Z1 - BATH_Z0 - 0.1f32)
+    let gain: f32 = if s.lit { 0.95f32 + 0.05f32 * sin_of(s.time * 0.12f32) + 0.2f32 * boil } else { 0.2f32 }
+    let acid: u32 = shade_of(LIGHT_ETCHER, gain, 0.95f32)
+    a.put(s, Way.Clear, SHAPE_SHAFT, [x, (BATH_LOW + BATH_TOP) * 0.5f32, z], [wide, BATH_TOP - BATH_LOW, deep], FLAT, FAB_TILES[TILE_LIQUID], acid)
+    a.put(s, Way.Clear, SHAPE_SQUARE, [x, BATH_TOP + 0.06f32 * sin_of(s.time * 0.9f32) * boil, z], [wide, 1.0f32, deep], FLAT, FAB_TILES[TILE_SURFACE], acid)
+    if !s.near || !s.lit {
+        return
+    }
+    for i in 0u64..17u64 {
+        // The first three are always there. The more it boils, the more others come.
+        let there: f32 = if i < 3u64 { 1.0f32 } else { (boil * 14.0f32 - (i - 3u64).to_f32()).max(0.0f32).min(1.0f32) }
+        if there == 0.0f32 {
+            break
+        }
+        // Each rises again and again, every time a little beside where it did before.
+        let turn: f32 = s.time / (26.0f32 - 14.0f32 * strewn(i)) + strewn(i + 60u64)
+        let up: f32 = rest_of(turn)
+        let k: u64 = i * 31u64 + (turn - up).to_u64() * 7u64
+        let size: f32 = 0.45f32 + 0.45f32 * strewn(k + 5u64)
+        let at: [f32; 3] = [0.0f32, lerp(BATH_LOW + 1.0f32, BATH_TOP - 0.2f32, up), lerp(BATH_Z0 + 0.6f32, BATH_Z1 - 0.6f32, strewn(k + 9u64))]
+        if i < 3u64 {
+            // From one of the nozzles.
+            at[0] = 5.0f32 + 3.0f32 * i.to_f32() + (strewn(k) - 0.5f32) * 2.6f32 * up.sqrt() + sin_of(turn * 9.0f32) * 0.15f32
+        } else {
+            // The acid turns round the wafer, and takes them with it.
+            let round: f32 = strewn(k) * 6.2831855f32 + s.time * STREAM
+            at[0] = x + STREAM_X * cos_of(round)
+            at[2] = z + STREAM_Z * sin_of(round)
+        }
+        let seen: f32 = (up * 8.0f32).min(1.0f32) * ((1.0f32 - up) * 8.0f32).min(1.0f32) * there
+        a.card(s, at, size, size, TILE_BUBBLE, shade_of(blend(LIGHT_ETCHER, WHITE, 0.65f32), 1.0f32, seen))
+    }
+    if boil > 0.0f32 {
+        // Streaks on top show how it turns.
+        for i in 0u64..3u64 {
+            let round: f32 = i.to_f32() * 2.0943951f32 + s.time * STREAM
+            let at: [f32; 3] = [x + STREAM_X * cos_of(round), BATH_TOP + 0.1f32, z + STREAM_Z * sin_of(round)]
+            let way: f32 = std.f32.atan2(-STREAM_Z * cos_of(round), -STREAM_X * sin_of(round)) * 57.29578f32
+            a.put(s, Way.Clear, SHAPE_SQUARE, at, [3.4f32, 1.0f32, 0.35f32], euler([0.0f32, way, 0.0f32]), FAB_TILES[TILE_BAND], shade_of(blend(LIGHT_ETCHER, WHITE, 0.7f32), 1.0f32, 0.6f32 * boil))
+        }
+    }
+    if boil > 0.0f32 {
+        a.put(s, Way.Clear, SHAPE_SQUARE, [x, BATH_TOP + 0.4f32, z], [wide, 1.0f32, deep], FLAT, FAB_TILES[TILE_GLOW], shade_of(LIGHT_ETCHER, 1.0f32, boil * 0.5f32))
+    }
+}
+
+/// Adds drops that fall into the bath from the lower edge of a wafer that hangs at `j`.
+priv fn LineArt.drops(mut a: LineArt, s: Bay, j: Joint, drip: f32) {
+    let edge: [f32; 3] = j.along([0.0f32, -0.1f32, -WAFER_R])
+    for n in 0u64..5u64 {
+        let part: f32 = rest_of(s.time / 5.0f32 + strewn(n + 40u64))
+        let y: f32 = lerp(edge[1], BATH_TOP, part * part)
+        let x: f32 = edge[0] + (n.to_f32() - 2.0f32) * 0.7f32
+        a.block(s, Way.Own, [x - 0.15f32, y - 0.7f32 * drip, edge[2] - 0.15f32], [x + 0.15f32, y, edge[2] + 0.15f32], TILE_WHITE, shade_of(LIGHT_ETCHER, 1.2f32, 1.0f32))
+    }
+}
+
+/// Adds the glow of a Deposition Chamber, `heat` from 0 to 1, and the metal that rains from the target onto the wafer.
+priv fn LineArt.heat(mut a: LineArt, s: Bay, heat: f32) {
+    if heat <= 0.0f32 {
+        return
+    }
+    let bright: f32 = heat * (0.85f32 + 0.15f32 * sin_of(s.time * 1.7f32))
+    if s.near {
+        // Two curtains of drops behind each other. The picture is there twice, so that half of it can slide.
+        for n in 0u64..2u64 {
+            let down: f32 = rest_of(s.time / (18.0f32 - 5.0f32 * n.to_f32()))
+            let at: [f32; 3] = [8.0f32, 7.6f32, WAFER_Z - 1.2f32 + 2.4f32 * n.to_f32()]
+            a.put(s, Way.Clear, SHAPE_SQUARE, at, [5.2f32, 1.0f32, 2.6f32], UPRIGHT, cut(FAB_TILES[TILE_VAPOUR], 0.0f32, 0.5f32 - 0.5f32 * down, 1.0f32, 1.0f32 - 0.5f32 * down), shade_of(blend(LIGHT_CHAMBER, WHITE, 0.45f32), 1.0f32, bright))
+        }
+    }
+    a.put(s, Way.Clear, SHAPE_SQUARE, [8.0f32, WAFER_Y + 0.1f32, WAFER_Z], [8.0f32, 1.0f32, 8.0f32], FLAT, FAB_TILES[TILE_GLOW], shade_of(LIGHT_CHAMBER, 1.0f32, bright * 0.6f32))
+    a.card(s, [8.0f32, 7.6f32, 0.6f32], 12.0f32, 7.0f32, TILE_GLOW, shade_of(LIGHT_CHAMBER, 1.0f32, bright * 0.5f32))
+}
+
+/// Adds the steam that a Deposition Chamber lets off from under its bell.
+priv fn LineArt.steam(mut a: LineArt, s: Bay, strong: f32) {
+    if strong <= 0.0f32 {
+        return
+    }
+    for n in 0u64..12u64 {
+        // A little steam is fewer clouds.
+        let there: f32 = (strong * 18.0f32 - n.to_f32()).max(0.0f32).min(1.0f32)
+        if there == 0.0f32 {
+            break
+        }
+        let turn: f32 = s.time / 11.0f32 + strewn(n)
+        let part: f32 = rest_of(turn)
+        let k: u64 = n * 17u64 + (turn - part).to_u64() * 5u64
+        let seen: f32 = there * strong * (part * 6.0f32).min(1.0f32) * (1.0f32 - part)
+        let size: f32 = 1.6f32 + 3.4f32 * part
+        let side: f32 = (strewn(k) - 0.5f32) * 2.0f32
+        let at: [f32; 3] = [8.0f32 + side.signum() * (3.8f32 + 3.0f32 * part), 6.4f32 + 2.0f32 * part, WAFER_Z + side * 2.5f32 - 1.0f32]
+        a.card(s, at, size, size, TILE_PUFF, shade_of(STEAM, 1.0f32, seen * 0.45f32))
+    }
+}
+
+/// Adds everything of a line that moves. `bays` has a bay for each of its blocks.
+pub fn LineArt.line(mut a: LineArt, book: FabBook, l: LineShow, bays: Vec<Bay>) {
+    let tier: u32 = TIER_LIGHTS[least(l.optics.to_u64(), 3u64)]
+    for i in 0u64..l.blocks.len() {
+        let s: Bay = bays[i]
+        // The wafer this machine works on.
+        let here: Option<WaferShow> = .None
+        for w in l.wafers {
+            if w.at == i {
+                here = .Some(w)
+            }
+        }
+        let pass: Pass = Pass { clip: 0.0f32, gone: 0.0f32, long: 1.0f32 }
+        let works: bool = here is .Some(_)
+        if here is .Some(w) {
+            pass = w.pass()
+            a.puppet.works(w.stage, pass, l.optics)
+        }
+        let power: f32 = s.power()
+        let calm: f32 = 0.85f32 + 0.1f32 * sin_of(s.time * 0.08f32)
+        let down: [f32; 3] = [0.0f32, -table_down(l.wafers, i), 0.0f32]
+        match l.blocks[i].1 {
+            .Litho => {
+                let o: Optics = optics_of(l.optics)
+                if !works {
+                    a.puppet.play(o.rig, o.wake, s.wake)
+                }
+                a.puppet.shift[o.lifter] = down
+                let used: u64 = if here is .Some(w) { w.mask } else { 0u64 }
+                if o.rig == RIG_PROJECTION {
+                    let x: Field = field(pass)
+                    a.bones(s, o.rig, calm + 0.45f32 * x.light * power)
+                    a.masks(book, s, l.masks, used, o, x.light * power)
+                    a.lenses(s, x, tier)
+                } else {
+                    let x: Shot = shot(pass)
+                    a.bones(s, o.rig, calm + 0.45f32 * x.light * power)
+                    a.masks(book, s, l.masks, used, o, 0.0f32)
+                    a.lamp(s, x, tier)
+                }
+            }
+            .Etcher => {
+                if !works {
+                    a.puppet.play(RIG_ETCHER, CLIP_ETCHER_WAKE, s.wake)
+                }
+                a.puppet.shift[BONE_ETCHER_LIFTER] = down
+                a.bones(s, RIG_ETCHER, calm)
+                a.bath(s, a.puppet.number(BONE_ETCHER_BOIL) * stir(pass).boil * power)
+            }
+            .Deposition => {
+                if !works {
+                    a.puppet.play(RIG_CHAMBER, CLIP_CHAMBER_WAKE, s.wake)
+                }
+                a.puppet.shift[BONE_CHAMBER_LIFTER] = down
+                let x: Bake = bake(pass)
+                let heat: f32 = a.puppet.number(BONE_CHAMBER_HEAT) * x.heat * power
+                a.bones(s, RIG_CHAMBER, 0.6f32 * calm + 0.7f32 * heat)
+                a.heat(s, heat)
+                if s.near {
+                    a.steam(s, a.puppet.number(BONE_CHAMBER_STEAM).max(x.steam) * power)
+                }
+            }
+            _ => {}
+        }
+        if here is .Some(w) {
+            let p: Print = Print { now: a.of_mask(book, w.mask), before: 0u64, tier, quartz: false }
+            p.before = p.now
+            if book.recipe_of(w.die) is .Some(r) {
+                p.quartz = book.recipes[r].wafer == a.quartz
+                if w.layer > 0u64 {
+                    p.before = a.design(book.recipes[r].layers[least(w.layer - 1u64, book.recipes[r].layers.len() - 1u64)])
+                }
+            }
+            let j: Joint = a.puppet.wafer(w, l.optics)
+            a.wafer(book, s, w, j, w.light(), p, l.optics)
+            if w.stage == FabStage.Etch && s.near {
+                let drip: f32 = a.puppet.number(BONE_ETCHER_DRIP).max(stir(pass).drip)
+                if drip > 0.0f32 {
+                    a.drops(s, j, drip)
+                }
+            }
+        }
+    }
+}
+
+/// Where the face of `w` is, in the block of its machine, which the puppet stands as: on its way, in the crane, or on
+/// the table, that turns under the target of a Deposition Chamber.
+pub fn Puppet.wafer(p: Puppet, w: WaferShow, optics: u8) -> Joint {
+    if w.stage == FabStage.Etch && p.number(BONE_ETCHER_HOLD) > 0.5f32 {
+        return p.joints[BONE_ETCHER_GRIP]
+    }
+    let (right, below): (f32, f32) = w.way_off()
+    let quat: [f32; 4] = if w.stage == FabStage.Deposit { p.joints[BONE_CHAMBER_ROTOR].quat } else { FLAT }
+    let back: f32 = 0.0f32
+    if w.stage == FabStage.Expose && optics == 0u8 {
+        right = right + shot(w.pass()).right
+    } else if w.stage == FabStage.Expose {
+        let x: Field = field(w.pass())
+        right = right + x.right
+        back = x.back
+    }
+    Joint { quat, at: [8.0f32 - right, WAFER_Y - below, WAFER_Z + back], size: [1.0f32, 1.0f32, 1.0f32] }
+}
+
+/// The tier of the optics that lie on Mask Writer `d`, finished or not, or 0 when it has a mask or nothing.
+pub fn FabBook.optics_on(b: FabBook, d: DeskShow) -> u8 {
+    for m in b.masks {
+        if m.fits != 0u8 && (d.writes == m.mask || d.writes == 0u64 && d.plate != 0u64 && (d.plate == m.mask || d.plate == m.blank)) {
+            return m.fits
+        }
+    }
+    0u8
+}
+
+/// Gold where the beam cut it just now, and its side.
+priv const GOLD_HOT: u32 = 0xFF9CD8FFu32
+priv const GOLD_SIDE: u32 = 0xFF2C6A94u32
+
+/// Adds optics on the table of a Mask Writer: the ring, the lenses in it, and the gold on them, `gold` wide from its
+/// middle, whose edge glows with the beam.
+priv fn LineArt.optics(mut a: LineArt, s: Bay, tier: u8, gold: f32, beam: f32) {
+    let lean: [f32; 4] = easel_turn()
+    let at: [f32; 3] = on_easel(0.0f32, 0.0f32, -0.05f32)
+    a.body(s, Way.Lit, SHAPE_OPTICS, Joint { quat: lean, at, size: [1.0f32, 1.0f32, 1.0f32] }, WHITE)
+    let way: Way = if s.lit { Way.Own } else { Way.Lit }
+    let glass: u32 = TIER_LIGHTS[least(tier.to_u64(), 3u64)]
+    a.put(s, way, SHAPE_SQUARE, on_easel(0.0f32, 0.0f32, 0.08f32), [5.7f32, 1.0f32, 5.7f32], lean, FAB_TILES[TILE_LENS], shade_of(blend(glass, WHITE, 0.1f32), if s.lit { 0.9f32 } else { 0.4f32 }, 1.0f32))
+    a.put(s, way, SHAPE_SQUARE, on_easel(0.0f32, 0.0f32, 0.18f32), [3.05f32, 1.0f32, 3.05f32], lean, FAB_TILES[TILE_LENS], shade_of(blend(glass, WHITE, 0.35f32), if s.lit { 1.0f32 } else { 0.5f32 }, 1.0f32))
+    if gold < 0.05f32 {
+        return
+    }
+    // A little more than the beam leaves, so that it fills the corners of the ring.
+    let wide: f32 = 2.08f32 * gold
+    a.put(s, Way.Lit, SHAPE_DRUM, on_easel(0.0f32, 0.0f32, 0.06f32), [wide, 0.38f32, wide], lean, FAB_TILES[TILE_WHITE], GOLD_SIDE)
+    a.put(s, Way.Lit, SHAPE_SQUARE, on_easel(0.0f32, 0.0f32, 0.44f32), [wide, 1.0f32, wide], lean, FAB_TILES[TILE_GOLD], WHITE)
+    a.put(s, Way.Clear, SHAPE_SQUARE, on_easel(0.0f32, 0.0f32, 0.46f32), [wide, 1.0f32, wide], lean, FAB_TILES[TILE_ARC], shade_of(GOLD_HOT, 1.0f32, beam * 0.8f32))
+}
+
+/// Adds everything that moves on a Mask Writer.
+pub fn LineArt.desk(mut a: LineArt, book: FabBook, d: DeskShow, s: Bay) {
+    let t: f32 = if d.writes == 0u64 { 0.0f32 } else { d.done * DESK_TICKS.to_f32() }
+    let k: Drawing = drawing(t, s.wake / WAKE_TICKS, a.of_mask(book, d.writes))
+    let optics: u8 = book.optics_on(d)
+    let lean: [f32; 4] = easel_turn()
+    // How far over the table the beam works, and the pen.
+    let (face, over): (f32, f32) = if optics == 0u8 { (0.14f32, PEN_OVER) } else { (0.45f32, CUT_OVER) }
+    if optics != 0u8 {
+        let x: Cutting = cutting(t, s.wake / WAKE_TICKS)
+        k.pen = x.pen
+        k.beam = x.beam
+    }
+    let beam: f32 = k.beam * s.power()
+    if s.lit {
+        a.body(s, Way.Own, SHAPE_DESK, Joint { quat: FLAT, at: [0.0f32; 3], size: [1.0f32, 1.0f32, 1.0f32] }, shade_of(WHITE, s.wake / WAKE_TICKS, 1.0f32))
+        // Its model is the same with and without energy, so its lamps shine on the wall and the floor from here.
+        let shine: f32 = s.wake / WAKE_TICKS
+        a.card(s, [8.0f32, 9.5f32, 13.3f32], 16.0f32, 10.0f32, TILE_GLOW, shade_of(LIGHT_WRITER, 1.0f32, 0.35f32 * shine))
+        a.put(s, Way.Clear, SHAPE_SQUARE, [8.0f32, 4.08f32, 4.5f32], [15.0f32, 1.0f32, 6.5f32], FLAT, FAB_TILES[TILE_GLOW], shade_of(LIGHT_WRITER, 1.0f32, 0.35f32 * shine))
+    }
+    if optics != 0u8 {
+        a.optics(s, optics, if optics_tier(d.plate) == optics { 0.0f32 } else { cutting(t, 1.0f32).gold }, beam)
+    } else if d.plate != 0u64 {
+        // It was modelled as it lies on the table.
+        a.body(s, Way.Lit, SHAPE_PLATE, Joint { quat: FLAT, at: on_easel(0.0f32, 0.0f32, 0.0f32), size: [1.0f32, 1.0f32, 1.0f32] }, WHITE)
+        let way: Way = if s.lit { Way.Own } else { Way.Lit }
+        let dim: f32 = if s.lit { 1.0f32 } else { 0.5f32 }
+        if book.mask_item(if d.writes == 0u64 { d.plate } else { d.writes }) is .Some(m) {
+            let n: u64 = a.design(m.design)
+            let sign: [u16; 4] = FAB_TILES[TILE_SIGN + n]
+            let (c, wide): (u32, f32) = (shade_of(FAB_ACCENTS[n], dim, 1.0f32), 2.0f32 * DRAW_HALF)
+            let step: f32 = 1.0f32 / DRAW_LINES.to_f32()
+            let whole: f32 = if d.writes == 0u64 || k.lines + k.along >= DRAW_LINES.to_f32() { 1.0f32 } else { k.lines * step }
+            if whole > 0.0f32 {
+                a.put(s, way, SHAPE_SQUARE, on_easel(0.0f32, DRAW_HALF - wide * whole * 0.5f32, face), [wide, 1.0f32, wide * whole], lean, cut(sign, 0.0f32, 0.0f32, 1.0f32, whole), c)
+            }
+            if whole < 1.0f32 && s.power() > 0.0f32 {
+                // The last few lines still glow, less and less.
+                for n in 1u64..=3u64 {
+                    let from: f32 = whole - n.to_f32() * 2.0f32 * step
+                    if from >= 0.0f32 {
+                        a.put(s, Way.Clear, SHAPE_SQUARE, on_easel(0.0f32, DRAW_HALF - wide * (from + whole) * 0.5f32, face + 0.01f32 * n.to_f32()), [wide, 1.0f32, wide * (whole - from)], lean,
+                            cut(sign, 0.0f32, from, 1.0f32, whole), shade_of(WHITE, 1.0f32, 0.28f32 * s.power()))
+                    }
+                }
+            }
+            if whole < 1.0f32 && k.along > 0.0f32 {
+                // The line that is being drawn, still hot.
+                let (from, to): (f32, f32) = if k.back { (1.0f32 - k.along, 1.0f32) } else { (0.0f32, k.along) }
+                a.put(s, way, SHAPE_SQUARE, on_easel(wide * ((from + to) * 0.5f32 - 0.5f32), DRAW_HALF - wide * (whole + step * 0.5f32), face), [wide * (to - from), 1.0f32, wide * step], lean,
+                    cut(sign, from, whole, to, whole + step), blend(c, WHITE, 0.6f32))
+            }
+        }
+    }
+    let g: f32 = if d.writes == 0u64 { 0.0f32 } else { gleam(t) }
+    if g > 0.0f32 && g < 1.0f32 {
+        // It runs over the whole plate, but on optics only over the glass.
+        let wide: f32 = if optics == 0u8 { SHEET_HALF } else { CUT_R - 0.2f32 }
+        let half: f32 = wide - 1.2f32
+        let at: f32 = lerp(-half, half, g)
+        let high: f32 = if optics == 0u8 { SHEET_HALF } else { (wide * wide - at * at).sqrt() }
+        a.put(s, Way.Clear, SHAPE_SQUARE, on_easel(at, 0.0f32, face + 0.05f32), [2.4f32, 1.0f32, 2.0f32 * high], lean, FAB_TILES[TILE_BAND], shade_of(WHITE, 1.0f32, sin_of(g * 3.1415927f32) * 0.9f32))
+    }
+    a.puppet.reach_for(k.pen)
+    a.bones(s, RIG_WRITER, 0.8f32 + 0.5f32 * beam)
+    if beam > 0.0f32 {
+        // The beam goes from the tip of the pen to where the line grows.
+        let tip: [f32; 3] = a.puppet.nib()
+        let at: [f32; 3] = on_easel(k.pen[0], k.pen[1], face)
+        let mid: [f32; 3] = [(tip[0] + at[0]) * 0.5f32, (tip[1] + at[1]) * 0.5f32, (tip[2] + at[2]) * 0.5f32]
+        a.put(s, Way.Own, SHAPE_BOX, mid, [0.22f32, over - face, 0.22f32], lean, FAB_TILES[TILE_WHITE], WHITE)
+        a.put(s, Way.Clear, SHAPE_BOX, mid, [0.6f32, over - face, 0.6f32], lean, FAB_TILES[TILE_WHITE], shade_of(LIGHT_WRITER, 1.0f32, beam * 0.5f32))
+        a.put(s, Way.Clear, SHAPE_SQUARE, on_easel(k.pen[0], k.pen[1], face + 0.08f32), [4.0f32, 1.0f32, 4.0f32], lean, FAB_TILES[TILE_GLOW], shade_of(blend(LIGHT_WRITER, WHITE, 0.4f32), 1.0f32, beam))
+        // Sparks fly off to the sides.
+        for n in 0u64..4u64 {
+            let part: f32 = rest_of(s.time / 4.0f32 + strewn(n + 20u64))
+            let side: f32 = (strewn(n * 3u64 + (s.time / 4.0f32).to_u64()) - 0.5f32) * 4.0f32
+            let spark: [f32; 3] = on_easel(k.pen[0] + side * part, k.pen[1] - 1.2f32 * part, face + 1.6f32 * part * (1.0f32 - part) * 2.0f32)
+            a.put(s, Way.Own, SHAPE_BOX, spark, [0.2f32, 0.2f32, 0.2f32], lean, FAB_TILES[TILE_WHITE], blend(WHITE, LIGHT_WRITER, part))
+        }
+    }
+}
+
+/// Where the camera is and looks.
+@derive(Copy)
+priv struct Viewer {
+    at: [f64; 3]
+    way: [f64; 3]
+    dim: i32
+}
+
+/// The way from the camera to the middle of the block at `pos`.
+priv fn Viewer.to(e: Viewer, pos: Pos) -> [f64; 3] {
+    [pos.x.to_f64() + 0.5f64 - e.at[0], pos.y.to_f64() + 0.5f64 - e.at[1], pos.z.to_f64() + 0.5f64 - e.at[2]]
+}
+
+/// Whether a block `d` away is near enough and not behind the camera.
+priv fn Viewer.sees(e: Viewer, d: [f64; 3]) -> bool {
+    d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= FAB_REACH * FAB_REACH && d[0] * e.way[0] + d[1] * e.way[1] + d[2] * e.way[2] >= -FAB_BEHIND
+}
+
+/// The light at the machine at `pos`. Looking it up is slow, so it is remembered for a while.
+priv fn LineArt.light_at(mut a: LineArt, pos: Pos, tick: u64) -> [u8; 4] needs { marrow.WorldRead } {
+    if a.lights.lookup(pos) is .Some(old) && tick < old.0 + LIGHT_TICKS {
+        return old.1
+    }
+    let (block, sky): (u8, u8) = marrow.WorldRead.light_at(pos.dim, pos.x, pos.y, pos.z)
+    let light: [u8; 4] = [marrow.pack_mesh_light(block), marrow.pack_mesh_light(sky), 0u8, 255u8]
+    if a.lights.len() > 1024u64 {
+        a.lights = Map.new<Pos, (u64, [u8; 4])>()
+    }
+    a.lights.insert(pos, (tick, light))
+    light
+}
+
+/// How far the machine at `pos` is awake at the time `now`: it gets up while `lit`, and lies down otherwise. One that
+/// is seen for the first time is already as it will be.
+pub fn LineArt.waking(mut a: LineArt, pos: Pos, lit: bool, now: u64) -> f32 {
+    let end: f32 = if lit { WAKE_TICKS } else { 0.0f32 }
+    let wake: f32 = end
+    if a.awake.lookup(pos) is .Some(old) {
+        // After a while out of sight it is as if seen for the first time.
+        let gone: u64 = if now > old.0 { now - old.0 } else { 0u64 }
+        if gone < 1000000000u64 {
+            let ticks: f32 = (gone.to_f64() / TICK_NS.to_f64()).to_f32()
+            wake = if lit { (old.1 + ticks).min(end) } else { (old.1 - ticks).max(end) }
+        }
+    } else if a.awake.len() > 1024u64 {
+        a.awake = Map.new<Pos, (u64, f32)>()
+    }
+    a.awake.insert(pos, (now, wake))
+    wake
+}
+
+/// Draws what moves in lines and on Mask Writers.
+pub fn Live.draw_fabs(mut live: Live) needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.Assets } {
+    if live.grid.fabs.lines.is_empty() && live.grid.fabs.desks.is_empty() {
+        return
+    }
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    let turn: f64 = cam.yaw.to_f64() * 0.017453292519943295f64
+    let tilt: f64 = cam.pitch.to_f64() * 0.017453292519943295f64
+    let viewer: Viewer = Viewer { at: [cam.x, cam.y, cam.z], way: [-std.f64.sin(turn) * std.f64.cos(tilt), -std.f64.sin(tilt), std.f64.cos(turn) * std.f64.cos(tilt)], dim: cam.dim }
+    let tick: u64 = live.grid.tick
+    let now: u64 = marrow.Core.wall_time_ns()
+    let part: f32 = live.art.beat.part(tick, now)
+    // What goes on by itself starts again every hour, or its numbers would get too coarse.
+    let time: f32 = (tick % 72000u64).to_f32() + part
+    for l in 0u64..live.grid.fabs.lines.len() {
+        if live.grid.fabs.lines[l].pos.dim != viewer.dim || !live.grid.line_in_view(l, viewer) {
+            continue
+        }
+        let show: LineShow = live.grid.line_show(l, part)
+        let bays: Vec<Bay> = Vec.new<Bay>()
+        for k in 0u64..show.blocks.len() {
+            let b: (Pos, Kind) = show.blocks[k]
+            let lit: bool = show.lit && show.on[k]
+            let d: [f64; 3] = viewer.to(b.0)
+            bays.push(Bay {
+                mid: [d[0].to_f32(), d[1].to_f32(), d[2].to_f32()], face: show.front, light: live.art.light_at(b.0, tick)
+                near: d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < FAB_NEAR * FAB_NEAR, lit, wake: live.art.waking(b.0, lit, now), time
+            })
+        }
+        live.art.line(live.grid.fabs.book, show, bays)
+    }
+    for i in 0u64..live.grid.fabs.desks.len() {
+        let pos: Pos = live.grid.fabs.desks[i].pos
+        let d: [f64; 3] = viewer.to(pos)
+        if pos.dim != viewer.dim || !viewer.sees(d) {
+            continue
+        }
+        let show: DeskShow = live.grid.desk_show(i, part)
+        if show.front == SIDE_WHOLE {
+            continue
+        }
+        let lit: bool = !(live.grid.desk_state(i) is DeskState.Offline | DeskState.NoEnergy)
+        live.art.desk(live.grid.fabs.book, show, Bay {
+            mid: [d[0].to_f32(), d[1].to_f32(), d[2].to_f32()], face: show.front, light: live.art.light_at(pos, tick)
+            near: d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < FAB_NEAR * FAB_NEAR, lit, wake: live.art.waking(pos, lit, now), time
+        })
+    }
+    live.art.flush()
+}
+
+/// Whether anything of line `l` can be seen: some of it is near enough and not behind the camera.
+priv fn Grid.line_in_view(g: Grid, l: u64, v: Viewer) -> bool {
+    if g.fabs.lines[l].front == SIDE_WHOLE {
+        return false
+    }
+    for pos in g.fabs.lines[l].blocks {
+        if v.sees(v.to(pos)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Hands this frame's pieces to the graphics card, the see-through ones last.
+priv fn LineArt.flush(mut a: LineArt) needs { marrow.Core, marrow.Gpu, marrow.Assets } {
+    let any: bool = false
+    for i in 0u64..FAB_SHAPES {
+        any = any || !a.solid[i].is_empty() || !a.distant[i].is_empty() || !a.clear[i].is_empty()
+    }
+    if !any {
+        return
+    }
+    if !a.ready {
+        a.load()
+    }
+    for i in 0u64..FAB_SHAPES {
+        send(if i < a.sharp.len() { a.sharp[i] } else { 0u32 }, mut a.solid[i])
+        send(if i < a.soft.len() { a.soft[i] } else { 0u32 }, mut a.distant[i])
+    }
+    for i in 0u64..FAB_SHAPES {
+        send(if i < a.soft.len() { a.soft[i] } else { 0u32 }, mut a.clear[i])
+    }
+}

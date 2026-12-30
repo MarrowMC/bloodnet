@@ -1,0 +1,234 @@
+namespace bloodnet
+
+priv const CK_LOG: u64 = 1u64
+priv const CK_OAK: u64 = 2u64
+priv const CK_BIRCH: u64 = 3u64
+priv const CK_STICK: u64 = 4u64
+priv const CK_STONE: u64 = 5u64
+priv const CK_AXE: u64 = 6u64
+priv const CK_DYE: u64 = 7u64
+priv const CK_SLAB: u64 = 8u64
+
+/// One recipe for `ck_book`: its kind, its slots and, for a shaped one, its shape.
+priv struct CkRecipe {
+    pub kind: u8
+    pub wide: u8
+    pub high: u8
+    pub squares: Vec<u32>
+    pub slots: Vec<Vec<u64>>
+    pub gives: u64
+    pub count: u32
+}
+
+/// Writes recipes the way Marrow does.
+priv fn ck_book(list: Vec<CkRecipe>) -> Vec<u8> {
+    let recipes: Vec<u8> = Vec.new<u8>()
+    let slots: Vec<u8> = Vec.new<u8>()
+    let items: Vec<u8> = Vec.new<u8>()
+    let results: Vec<u8> = Vec.new<u8>()
+    let shapes: Vec<u8> = Vec.new<u8>()
+    for i in 0u64..list.len() {
+        recipes.push_u64_le(i + 1u64)
+        recipes.push_u64_le(0u64)
+        recipes.push_u32_le((slots.len() / 8u64).to_u32())
+        recipes.push_u32_le(i.to_u32())
+        recipes.push_u32_le(if list[i].kind == 0u8 { (shapes.len() / 40u64).to_u32() } else { 0xFFFF_FFFFu32 })
+        for _ in 0u64..5u64 {
+            recipes.push_u32_le(0u32)
+        }
+        recipes.push(list[i].kind)
+        recipes.push(list[i].slots.len().to_u8())
+        recipes.push(1u8)
+        recipes.push(0u8)
+        recipes.push_u32_le(0u32)
+        for s in list[i].slots {
+            slots.push_u32_le((items.len() / 16u64).to_u32())
+            slots.push_u16_le(s.len().to_u16())
+            slots.push_u16_le(0u16)
+            for item in s {
+                items.push_u64_le(item)
+                items.push_u32_le(0u32)
+                items.push_u32_le(1u32)
+            }
+        }
+        results.push_u64_le(list[i].gives)
+        results.push_u32_le(list[i].count)
+        results.push_u32_le(0xFFFFu32)
+        if list[i].kind == 0u8 {
+            shapes.push(list[i].wide)
+            shapes.push(list[i].high)
+            shapes.push_u16_le(0u16)
+            for c in 0u64..9u64 {
+                shapes.push_u32_le(if c < list[i].squares.len() { list[i].squares[c] } else { 0xFFFF_FFFFu32 })
+            }
+        }
+    }
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push_u32_le(0x3243_524Du32)
+    out.push_u32_le(2u32)
+    for n in [recipes.len() / 56u64, slots.len() / 8u64, items.len() / 16u64, results.len() / 16u64, shapes.len() / 40u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 64u64, 0u64] {
+        out.push_u32_le(n.to_u32())
+    }
+    for part in [recipes, slots, items, results, shapes] {
+        for b in part {
+            out.push(b)
+        }
+    }
+    out
+}
+
+priv fn ck_raw() -> Vec<u8> {
+    let planks: Vec<u64> = [CK_OAK, CK_BIRCH]
+    let e: u32 = 0xFFFF_FFFFu32
+    ck_book([
+        CkRecipe { kind: 1u8, wide: 0u8, high: 0u8, squares: [], slots: [[CK_LOG]], gives: CK_OAK, count: 4u32 },
+        CkRecipe { kind: 0u8, wide: 1u8, high: 2u8, squares: [0u32, 1u32], slots: [planks.clone(), planks.clone()], gives: CK_STICK, count: 4u32 },
+        CkRecipe { kind: 0u8, wide: 2u8, high: 3u8, squares: [0u32, 1u32, 2u32, 3u32, e, 4u32], slots: [[CK_STONE], [CK_STONE], [CK_STONE], [CK_STICK], [CK_STICK]], gives: CK_AXE, count: 1u32 },
+        CkRecipe { kind: 1u8, wide: 0u8, high: 0u8, squares: [], slots: [[CK_DYE, CK_STONE], [CK_DYE]], gives: 50u64, count: 1u32 },
+        CkRecipe { kind: 1u8, wide: 0u8, high: 0u8, squares: [], slots: [[marrow.channel_hash("minecraft:milk_bucket")], [CK_DYE]], gives: 51u64, count: 1u32 },
+        CkRecipe { kind: 6u8, wide: 0u8, high: 0u8, squares: [], slots: [[CK_STONE]], gives: CK_SLAB, count: 2u32 },
+        CkRecipe { kind: 7u8, wide: 0u8, high: 0u8, squares: [], slots: [[CK_DYE], [CK_AXE, CK_STICK], [CK_STONE]], gives: 70u64, count: 1u32 },
+        CkRecipe { kind: 1u8, wide: 0u8, high: 0u8, squares: [], slots: [[CK_AXE], [CK_DYE]], gives: CK_AXE, count: 1u32 },
+        CkRecipe { kind: 1u8, wide: 0u8, high: 0u8, squares: [], slots: [[CK_AXE], [CK_LOG]], gives: CK_AXE, count: 2u32 },
+        CkRecipe { kind: 2u8, wide: 0u8, high: 0u8, squares: [], slots: [[CK_STONE]], gives: 60u64, count: 1u32 },
+    ])
+}
+
+priv fn ck_all() -> Cookbook {
+    let raw: Vec<u8> = ck_raw()
+    Cookbook.read(raw.view_of())
+}
+
+test "a recipe is found by its place in the table, smelting too" {
+    let raw: Vec<u8> = ck_raw()
+    let kinds: Vec<PatternKind> = [PatternKind.Crafting, PatternKind.Crafting, PatternKind.Crafting, PatternKind.Crafting, PatternKind.Crafting, PatternKind.Stonecutting, PatternKind.Smithing, PatternKind.Crafting, PatternKind.Crafting, PatternKind.Processing]
+    let gives: Vec<u64> = [CK_OAK, CK_STICK, CK_AXE, 50u64, 51u64, CK_SLAB, 70u64, CK_AXE, CK_AXE, 60u64]
+    for i in 0u64..kinds.len() {
+        let .Some((kind, r)) = recipe_numbered(raw.view_of(), i) else { assert false; return }
+        assert kind == kinds[i] && r.gives.item == gives[i]
+    }
+    assert recipe_numbered(raw.view_of(), 10u64) is .None
+    // The viewer's own recipes, such as those of the anvil, begin far above.
+    assert recipe_numbered(raw.view_of(), 900000u64) is .None
+    assert recipe_numbered([1u8, 2u8], 0u64) is .None
+}
+
+test "a recipe is laid on the grid in its own shape" {
+    let raw: Vec<u8> = ck_raw()
+    let z: u64 = 0u64
+    let .Some((_, axe)) = recipe_numbered(raw.view_of(), 2u64) else { assert false; return }
+    let laid: Vec<u64> = axe.on_grid([1u64, 2u64, 3u64, 4u64, 0u64, 5u64])
+    assert laid == [1u64, 2u64, z, 3u64, 4u64, z, z, 5u64, z]
+    let .Some((_, dye)) = recipe_numbered(raw.view_of(), 3u64) else { assert false; return }
+    assert dye.on_grid([7u64, 8u64]) == [7u64, 8u64, z, z, z, z, z, z, z]
+}
+
+test "the game's recipes are read, smelting left out" {
+    let c: Cookbook = ck_all()
+    assert c.ready && c.crafting.len() == 7u64 && c.cutting.len() == 1u64 && c.smithing.len() == 1u64
+    assert c.cuts(CK_STONE) == [Stack { item: CK_SLAB, count: 2u64 }]
+    assert c.cuts(CK_OAK).is_empty() && c.cuts(0u64).is_empty()
+    assert !Cookbook.read([1u8, 2u8, 3u8]).ready
+    let cut: Vec<u8> = ck_book([])
+    assert !Cookbook.read(cut.view_of()).ready
+}
+
+test "a shaped recipe is found anywhere in the grid, and turned round, but not with extras" {
+    let c: Cookbook = ck_all()
+    let z: u64 = 0u64
+    let high: Vec<u64> = [CK_OAK, z, z, CK_OAK, z, z, z, z, z]
+    let low: Vec<u64> = [z, z, z, z, z, CK_OAK, z, z, CK_BIRCH]
+    let both: Vec<Vec<u64>> = [move high, move low]
+    for grid in both {
+        let .Some(p) = c.craft_pattern(grid, false) else { assert false; return }
+        assert p.outputs == [Stack { item: CK_STICK, count: 4u64 }]
+    }
+    assert c.craft_pattern([CK_OAK, CK_OAK, z, z, z, z, z, z, z], false) is .None
+    assert c.craft_pattern([CK_OAK, z, z, CK_OAK, z, z, CK_OAK, z, z], false) is .None
+    assert c.craft_pattern([z, z, z, z, z, z, z, z, z], false) is .None
+    let axe: Vec<u64> = [CK_STONE, CK_STONE, z, CK_STONE, CK_STICK, z, z, CK_STICK, z]
+    let other: Vec<u64> = [z, CK_STONE, CK_STONE, z, CK_STICK, CK_STONE, z, CK_STICK, z]
+    assert c.craft_pattern(axe, false) is .Some(_)
+    let .Some(p) = c.craft_pattern(other, false) else { assert false; return }
+    assert p.inputs.len() == 2u64 && p.inputs[0u64].count == 3u64 && p.inputs[1u64].count == 2u64
+}
+
+test "a recipe without a shape finds each item its own slot" {
+    let c: Cookbook = ck_all()
+    let z: u64 = 0u64
+    // The dye fits both slots, the stone only the first.
+    let .Some(p) = c.craft_pattern([z, CK_DYE, z, z, z, z, z, z, CK_STONE], false) else { assert false; return }
+    assert p.outputs[0u64].item == 50u64
+    assert c.craft_pattern([z, CK_STONE, z, z, z, z, z, z, CK_STONE], false) is .None
+}
+
+test "substitutes are what the recipe takes, and buckets stay behind" {
+    let c: Cookbook = ck_all()
+    let z: u64 = 0u64
+    let grid: Vec<u64> = [CK_OAK, z, z, CK_OAK, z, z, z, z, z]
+    let .Some(plain) = c.craft_pattern(grid, false) else { assert false; return }
+    assert plain.inputs.len() == 1u64 && plain.inputs[0u64].others.is_empty()
+    let .Some(free) = c.craft_pattern(grid, true) else { assert false; return }
+    assert free.inputs[0u64].count == 2u64 && free.inputs[0u64].others == [CK_BIRCH]
+    let milk: u64 = marrow.channel_hash("minecraft:milk_bucket")
+    let .Some(cake) = c.craft_pattern([milk, CK_DYE, z, z, z, z, z, z, z], true) else { assert false; return }
+    assert cake.outputs.len() == 2u64
+    assert cake.outputs[1u64] == Stack { item: marrow.channel_hash("minecraft:bucket"), count: 1u64 }
+}
+
+test "stonecutting and processing patterns" {
+    let c: Cookbook = ck_all()
+    let .Some(cut) = c.cut_pattern(CK_STONE, CK_SLAB, false) else { assert false; return }
+    assert cut.kind == PatternKind.Stonecutting && cut.outputs[0u64].count == 2u64 && cut.assembled()
+    assert c.cut_pattern(CK_OAK, CK_SLAB, false) is .None
+    let a: Stack = Stack { item: CK_STONE, count: 3u64 }
+    let none: Stack = Stack { item: 0u64, count: 0u64 }
+    let .Some(p) = process_pattern([a, none, a], [Stack { item: 60u64, count: 1u64 }, none, Stack { item: 61u64, count: 2u64 }]) else { assert false; return }
+    assert p.inputs.len() == 1u64 && p.inputs[0u64].count == 6u64 && p.outputs.len() == 2u64 && !p.assembled()
+    assert process_pattern([none], [a]) is .None && process_pattern([a], [none]) is .None
+}
+
+test "a smithing pattern needs all three items in their places" {
+    let c: Cookbook = ck_all()
+    let .Some(p) = c.smith_pattern([CK_DYE, CK_AXE, CK_STONE], true) else { assert false; return }
+    assert p.kind == PatternKind.Smithing && p.assembled() && p.outputs == [Stack { item: 70u64, count: 1u64 }]
+    assert p.inputs.len() == 3u64
+    assert c.smith_pattern([CK_DYE, CK_STONE, CK_AXE], false) is .None
+    assert c.smith_pattern([0u64, CK_AXE, CK_STONE], false) is .None
+    assert c.smith_pattern([0u64, 0u64, 0u64], false) is .None
+}
+
+test "a recipe that only changes the data on an item is not crafted" {
+    let c: Cookbook = ck_all()
+    let z: u64 = 0u64
+    // Dyeing gives the same item back. A copy that leaves one more is a real recipe.
+    assert c.craft_pattern([CK_AXE, CK_DYE, z, z, z, z, z, z, z], false) is .None
+    let .Some(p) = c.craft_pattern([CK_AXE, CK_LOG, z, z, z, z, z, z, z], false) else { assert false; return }
+    assert p.outputs[0u64] == Stack { item: CK_AXE, count: 2u64 }
+}
+
+test "stack sizes come from the game's item list" {
+    let raw: Vec<u8> = Vec.new<u8>()
+    raw.push_u32_le(0x5441_4356u32)
+    raw.push_u32_le(1u32)
+    raw.push_u32_le(2u32)
+    raw.push_u32_le(0u32)
+    for n in 0u64..2u64 {
+        raw.push(0u8)
+        raw.push(if n == 0u64 { 16u8 } else { 1u8 })
+        raw.push_u16_le(2u16)
+        raw.push_u16_le(1u16)
+        raw.push_u16_le(0u16)
+        raw.push_u32_le(0u32)
+        raw.push_u64_le(700u64 + n)
+        for _ in 0u64..3u64 {
+            raw.push(65u8)
+        }
+    }
+    let sizes: Map<u64, u64> = read_sizes(raw.view_of())
+    assert stack_max(sizes, 700u64) == 16u64 && stack_max(sizes, 701u64) == 1u64 && stack_max(sizes, 5u64) == 64u64
+    let hex: str = "0aFf10"
+    assert from_hex(hex) == [10u8, 255u8, 16u8]
+    let bad: str = "0g"
+    assert from_hex(bad).is_empty()
+}

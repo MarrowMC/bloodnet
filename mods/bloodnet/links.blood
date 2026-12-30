@@ -1,0 +1,205 @@
+namespace bloodnet
+
+// How networks reach into each other. A Storage Bus on an Interface that is not set to anything sees
+// all of the Interface's network, and whatever stores or takes there does so in that network's own
+// storage. That may again be a Storage Bus on a third network, or on the first one: `Grid.chain`
+// keeps a move from going round in circles, and `walk_stock` keeps a network from counting itself.
+
+/// What is on the other side of a Storage Bus.
+@derive(Copy, Eq)
+pub enum Behind {
+    /// Slots or a tank: a container, or a block of bloodnet's own.
+    Slots,
+    /// All of another network, by its index in `Grid.states`.
+    Network(u64),
+    /// An Interface that is not set and has no other network behind it.
+    Nothing,
+}
+
+/// The network that the Interface at `node` stands for: its own, while nothing is set in it.
+pub fn Grid.behind_shelf(g: Grid, node: u64) -> Option<u64> {
+    if !g.graph.nodes[node].kind.is_interface() || !g.graph.nodes[node].bus.is_open() {
+        return .None
+    }
+    let state: u64 = g.state_of(node)
+    if state == NONE { .None } else { .Some(state) }
+}
+
+/// What Storage Bus `k` reaches.
+pub fn Grid.behind(g: Grid, k: u64) -> Behind {
+    let own: u64 = g.annexes[k].own
+    if own != NONE && g.graph.nodes[own].kind.is_fab() {
+        // A line is no storage: what is in it is on its way.
+        return Behind.Nothing
+    }
+    if own == NONE || !g.graph.nodes[own].kind.is_interface() || !g.graph.nodes[own].bus.is_open() {
+        return Behind.Slots
+    }
+    let .Some(other) = g.behind_shelf(own) else { return Behind.Nothing }
+    if other == g.annexes[k].state { Behind.Nothing } else { Behind.Network(other) }
+}
+
+/// Goes from network `from` into network `to`. Returns false when a move that came through one of the
+/// two is still going on. After true, `leave` ends it.
+priv fn Grid.enter(mut g: Grid, from: u64, to: u64) -> bool {
+    if from == to || g.chain.contains(to) {
+        return false
+    }
+    g.chain.push(from)
+    true
+}
+
+priv fn Grid.leave(mut g: Grid) {
+    let last: u64 = g.chain.len() - 1u64
+    g.chain.truncate(last)
+}
+
+/// How many of `amount` of `item` network `to` takes in from network `from`.
+pub fn Grid.link_fits(mut g: Grid, from: u64, to: u64, item: u64, amount: u64) -> u64 needs { marrow.WorldWrite } {
+    if !g.enter(from, to) {
+        return 0u64
+    }
+    g.ready_in(to, item, amount)
+    let fits: u64 = g.welcome(to, item, amount)
+    g.leave()
+    fits
+}
+
+/// Puts up to `amount` of `item` from network `from` into network `to`, which does not pay for it.
+/// Returns how many went.
+pub fn Grid.link_put(mut g: Grid, from: u64, to: u64, item: u64, amount: u64) -> u64 needs { marrow.WorldWrite } {
+    if !g.enter(from, to) {
+        return 0u64
+    }
+    g.ready_in(to, item, amount)
+    let fits: u64 = g.welcome(to, item, amount)
+    let r: Receipt = g.store_free(to, item, fits)
+    g.put_away(to)
+    g.leave()
+    r.stored + r.voided
+}
+
+/// Takes up to `amount` of `item` out of network `to` for network `from`. Returns how many came.
+priv fn Grid.link_pull(mut g: Grid, from: u64, to: u64, item: u64, amount: u64) -> u64 needs { marrow.WorldWrite } {
+    if !g.enter(from, to) {
+        return 0u64
+    }
+    g.ready_out(to, item, amount)
+    let got: u64 = g.take_free(to, item, amount, true)
+    g.put_away(to)
+    g.leave()
+    got
+}
+
+/// True when the Interface that is filling its slots right now must leave the one that Storage Bus `k`
+/// faces alone: both are in one network, and with `out` that one does not have a lower priority.
+/// Otherwise two of them would take the same things from each other for ever.
+priv fn Grid.is_rival(g: Grid, k: u64, out: bool) -> bool {
+    let own: u64 = g.annexes[k].own
+    if g.asker == NONE || own == NONE || !g.graph.nodes[own].kind.is_interface() || g.graph.nodes[own].net != g.graph.nodes[g.asker].net {
+        return false
+    }
+    !out || g.graph.nodes[g.asker].rank <= g.graph.nodes[own].rank
+}
+
+/// How many of `amount` of `item` fit behind Storage Bus `k`.
+pub fn Grid.behind_fits(mut g: Grid, k: u64, d: Door, item: u64, amount: u64) -> u64 needs { marrow.WorldWrite } {
+    let from: u64 = g.annexes[k].state
+    match g.behind(k) {
+        .Network(to) => g.link_fits(from, to, item, amount),
+        .Nothing => 0u64,
+        .Slots => if g.is_rival(k, false) { 0u64 } else { g.annexes[k].front(d).fits(mut g, item, amount) },
+    }
+}
+
+/// Puts up to `amount` of `item` behind Storage Bus `k`. Returns how many went.
+pub fn Grid.behind_put(mut g: Grid, k: u64, d: Door, item: u64, amount: u64) -> u64 needs { marrow.WorldWrite } {
+    let from: u64 = g.annexes[k].state
+    match g.behind(k) {
+        .Network(to) => g.link_put(from, to, item, amount),
+        .Nothing => 0u64,
+        .Slots => g.annexes[k].front(d).put(mut g, item, amount),
+    }
+}
+
+/// Takes up to `amount` of `item` out from behind Storage Bus `k`. Returns how many came.
+pub fn Grid.behind_pull(mut g: Grid, k: u64, d: Door, item: u64, amount: u64) -> u64 needs { marrow.WorldWrite } {
+    let from: u64 = g.annexes[k].state
+    match g.behind(k) {
+        .Network(to) => g.link_pull(from, to, item, amount),
+        .Nothing => 0u64,
+        .Slots => if g.is_rival(k, true) { 0u64 } else { g.annexes[k].front(d).pull(mut g, item, amount) },
+    }
+}
+
+/// What the network of Storage Bus `k` counts as its own of the stock of network `other`.
+pub fn Grid.link_stock(g: Grid, k: u64, other: u64) -> Bag {
+    let home: u64 = g.annexes[k].state
+    if g.reaches(other, home, mut [other]) {
+        // The other one lists some of this network's own stock.
+        return g.walk_stock(k, other, [home])
+    }
+    let out: Bag = Bag.new()
+    for st in g.states[other].ledger.stacks {
+        if g.annex_lists(k, st.item) {
+            out.add(st.item, g.states[other].ledger.available(st.item, true))
+        }
+    }
+    out
+}
+
+/// True when Storage Buses lead from network `from` to network `to`, straight or through others.
+/// `seen` has the networks that were looked at.
+priv fn Grid.reaches(g: Grid, from: u64, to: u64, mut seen: Vec<u64>) -> bool {
+    for m in g.states[from].mounts {
+        if m.annex == NONE {
+            continue
+        }
+        let .Network(next) = g.behind(m.annex) else { continue }
+        if next == to {
+            return true
+        }
+        if !seen.contains(next) {
+            seen.push(next)
+            if g.reaches(next, to, mut seen) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// What Storage Bus `k` shows of network `other` without what belongs to the networks in `path`, which
+/// are on the way there.
+priv fn Grid.walk_stock(g: Grid, k: u64, other: u64, path: Vec<u64>) -> Bag {
+    let out: Bag = Bag.new()
+    for m in g.states[other].mounts {
+        if m.annex == NONE {
+            for st in g.cells[m.cell].stacks {
+                if g.annex_lists(k, st.item) {
+                    out.add(st.item, st.count)
+                }
+            }
+            continue
+        }
+        for st in g.graph.nodes[g.annexes[m.annex].node].depot.hold {
+            if g.annex_lists(k, st.item) {
+                out.add(st.item, st.count)
+            }
+        }
+        let next: Bag = match g.behind(m.annex) {
+            .Network(on) => {
+                let longer: Vec<u64> = path.clone()
+                longer.push(other)
+                if longer.contains(on) { Bag.new() } else { g.walk_stock(m.annex, on, longer) }
+            },
+            _ => g.annexes[m.annex].seen.clone(),
+        }
+        for st in next.stacks {
+            if g.annex_lists(k, st.item) {
+                out.add(st.item, st.count)
+            }
+        }
+    }
+    out
+}

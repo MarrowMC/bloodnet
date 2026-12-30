@@ -1,0 +1,238 @@
+namespace bloodnet
+
+/// What a storage cell is made to hold.
+@derive(Copy, Eq)
+pub enum Stuff {
+    /// Items, counted one by one.
+    Items,
+    /// Fluids, counted in thousandths of a bucket.
+    Fluids,
+}
+
+/// Number of cell sizes: 1k, 4k, 16k, 64k and 256k.
+pub const CELL_TIERS: u8 = 5u8
+/// Different items one item cell can hold.
+pub const ITEM_TYPES_MAX: u64 = 63u64
+/// Different fluids one fluid cell can hold.
+pub const FLUID_TYPES_MAX: u64 = 18u64
+
+/// One storage cell and everything in it. The item a player carries only holds the cell's id;
+/// the contents stay here, so a full cell can be moved around like any other item.
+pub struct Cell {
+    pub id: u64
+    /// Size, from 0 for 1k up to 4 for 256k.
+    pub tier: u8
+    pub stuff: Stuff
+    /// True for a View Cell. It holds nothing; it only has a program, for a Terminal to filter by.
+    pub view: bool
+    pub stacks: Vec<Stack>
+    pub slot: Map<u64, u64>
+    /// Everything in the cell added up.
+    pub total: u64
+    /// What the cell is set to. An empty program takes anything.
+    pub program: Program
+    /// Turns the program around: take everything except what it lists.
+    pub deny: bool
+    /// Destroy what does not fit of an item the cell takes, instead of turning it away.
+    pub void: bool
+    /// Give every item the same share of the cell, so that none can crowd out the others.
+    pub even: bool
+    /// Let a line for one item cover the items like it too, and how that goes by wear.
+    pub fuzzy: bool
+    pub wear: Wear
+}
+
+/// An empty cell.
+pub fn Cell.new(id: u64, tier: u8, stuff: Stuff) -> Cell {
+    Cell {
+        id
+        tier: if tier < CELL_TIERS { tier } else { CELL_TIERS - 1u8 }
+        stuff
+        view: false
+        stacks: Vec.new<Stack>()
+        slot: Map.new<u64, u64>()
+        total: 0u64
+        program: Program.empty()
+        deny: false
+        void: false
+        even: false
+        fuzzy: false
+        wear: Wear.Any
+    }
+}
+
+/// An empty View Cell.
+pub fn Cell.new_view(id: u64) -> Cell {
+    Cell { view: true, ..Cell.new(id, 0u8, Stuff.Items) }
+}
+
+/// How large the cell is, in bytes.
+pub fn Cell.bytes(c: Cell) -> u64 {
+    if c.view {
+        return 0u64
+    }
+    1024u64 << (c.tier.to_u64() * 2u64)
+}
+
+/// Energy the cell uses each tick while it is in a Drive: half a BU for 1k, and half a BU more for
+/// every size above that.
+pub fn Cell.draw(c: Cell) -> u64 {
+    if c.view { 0u64 } else { (c.tier.to_u64() + 1u64) * MILLI / 2u64 }
+}
+
+/// Bytes every different item costs, on top of its count.
+pub fn Cell.type_bytes(c: Cell) -> u64 {
+    c.bytes() / 128u64
+}
+
+/// How many items, or thousandths of a bucket, fit in one byte.
+pub fn Cell.per_byte(c: Cell) -> u64 {
+    match c.stuff {
+        .Items => 8u64,
+        .Fluids => 8000u64,
+    }
+}
+
+/// How many different items the cell can hold.
+pub fn Cell.types_max(c: Cell) -> u64 {
+    match c.stuff {
+        .Items => ITEM_TYPES_MAX,
+        .Fluids => FLUID_TYPES_MAX,
+    }
+}
+
+/// Bytes in use.
+pub fn Cell.used(c: Cell) -> u64 {
+    let per: u64 = c.per_byte()
+    c.stacks.len() * c.type_bytes() + (c.total + per - 1u64) / per
+}
+
+/// How many of `item` are in the cell.
+pub fn Cell.count(c: Cell, item: u64) -> u64 {
+    if c.slot.lookup(item) is .Some(at) { c.stacks[at].count } else { 0u64 }
+}
+
+/// True when the cell is set to take `item`. A cell that was not set to anything takes all; one
+/// whose tags are not known yet takes nothing.
+pub fn Cell.accepts(c: Cell, item: u64) -> bool {
+    c.program.entries.is_empty() || (c.program.ready && c.program.lists(item) != c.deny)
+}
+
+/// True when `item` should go here before other cells of the same priority: it already holds
+/// some, or it is set to hold it.
+pub fn Cell.prefers(c: Cell, item: u64) -> bool {
+    c.slot.contains(item) || (!c.deny && c.program.ready && c.program.lists(item))
+}
+
+/// The most of one item the cell takes: everything, or an equal share of it with an Equal
+/// Distribution Card. The shares are for as many items as the program lets in. With a Fuzzy Card
+/// nobody can tell how many that will be, so there they are for as many as a cell can hold.
+pub fn Cell.share(c: Cell) -> u64 {
+    if !c.even {
+        return NONE
+    }
+    let types: u64 = c.types_max()
+    if !c.deny && !c.fuzzy && !c.program.entries.is_empty() {
+        types = most(least(types, c.program.kinds), 1u64)
+    }
+    (minus(c.bytes(), types * c.type_bytes()) * c.per_byte() + types - 1u64) / types
+}
+
+/// How many more of `item` fit.
+pub fn Cell.room(c: Cell, item: u64) -> u64 {
+    if !c.accepts(item) {
+        return 0u64
+    }
+    let types: u64 = c.stacks.len()
+    if !c.slot.contains(item) {
+        if types >= c.types_max() {
+            return 0u64
+        }
+        types = types + 1u64
+    }
+    let fits: u64 = minus(minus(c.bytes(), types * c.type_bytes()) * c.per_byte(), c.total)
+    least(fits, minus(c.share(), c.count(item)))
+}
+
+/// Adds `amount` of `item` whether it fits or not.
+pub fn Cell.force(mut c: Cell, item: u64, amount: u64) {
+    if amount == 0u64 {
+        return
+    }
+    if c.slot.lookup(item) is .Some(at) {
+        c.stacks[at].count = c.stacks[at].count + amount
+    } else {
+        c.slot.insert(item, c.stacks.len())
+        c.stacks.push(Stack { item, count: amount })
+    }
+    c.total = c.total + amount
+}
+
+/// Adds up to `amount` of `item` and returns how many went in.
+pub fn Cell.insert(mut c: Cell, item: u64, amount: u64) -> u64 {
+    let add: u64 = least(amount, c.room(item))
+    c.force(item, add)
+    add
+}
+
+/// Takes up to `amount` of `item` out and returns how many came.
+pub fn Cell.extract(mut c: Cell, item: u64, amount: u64) -> u64 {
+    let .Some(at) = c.slot.lookup(item) else { return 0u64 }
+    let taken: u64 = least(amount, c.stacks[at].count)
+    c.stacks[at].count = c.stacks[at].count - taken
+    c.total = c.total - taken
+    if c.stacks[at].count == 0u64 {
+        let last: u64 = c.stacks.len() - 1u64
+        if at != last {
+            let moved: u64 = c.stacks[last].item
+            c.stacks.swap(at, last)
+            c.slot.insert(moved, at)
+        }
+        c.stacks.truncate(last)
+        let _: Option<u64> = c.slot.remove(item)
+    }
+    taken
+}
+
+/// True when nothing would be lost by forgetting the cell: it is empty, set to nothing and
+/// without cards.
+pub fn Cell.is_blank(c: Cell) -> bool {
+    c.total == 0u64 && c.program.entries.is_empty() && !(c.deny || c.void || c.even || c.fuzzy)
+}
+
+/// What the light on a cell in a Drive says.
+@derive(Copy, Eq)
+pub enum CellLight {
+    /// Nothing in it.
+    Empty,
+    /// Holds something and has room.
+    Some,
+    /// Holds as many different items as it can.
+    TypesFull,
+    /// No room for anything.
+    Full,
+}
+
+/// The state its light shows.
+pub fn Cell.light(c: Cell) -> CellLight {
+    if c.total == 0u64 {
+        return CellLight.Empty
+    }
+    if c.used() >= c.bytes() {
+        return CellLight.Full
+    }
+    if c.stacks.len() >= c.types_max() { CellLight.TypesFull } else { CellLight.Some }
+}
+
+/// Size as players say it: "64k".
+pub fn cell_size(tier: u8) -> str {
+    "${1u64 << (tier.to_u64() * 2u64)}k"
+}
+
+/// Registry path of the cell item, as in `bloodnet:<path>`.
+pub fn cell_path(tier: u8, stuff: Stuff) -> str {
+    match stuff {
+        .Items => "item_cell_${cell_size(tier)}",
+        .Fluids => "fluid_cell_${cell_size(tier)}",
+    }
+}

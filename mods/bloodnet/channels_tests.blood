@@ -1,0 +1,202 @@
+namespace bloodnet
+
+priv fn ct(x: i32, y: i32, z: i32) -> Pos {
+    Pos.at(0i32, x, 64i32 + y, z)
+}
+
+priv fn c_at(g: Graph, pos: Pos) -> u64 {
+    g.find(pos) ?? NONE
+}
+
+/// A Controller at x=0 and a line of `cable` from x=1 to `len`, with a Terminal on the north and
+/// on the south side of every one of the last `with` cables.
+priv fn c_line(cable: Kind, len: i32, with: i32) -> Graph {
+    let g: Graph = Graph.new()
+    let _: bool = g.add(ct(0i32, 0i32, 0i32), Kind.Heart)
+    for x in 1i32..len + 1i32 {
+        let _: bool = g.add(ct(x, 0i32, 0i32), cable)
+        if x > len - with {
+            let _: bool = g.add(ct(x, 0i32, 0i32).on(FACE_NORTH), Kind.Console)
+            let _: bool = g.add(ct(x, 0i32, 0i32).on(FACE_SOUTH), Kind.Console)
+        }
+    }
+    g.rebuild()
+    g
+}
+
+test "a cable carries eight channels, and the devices after that go without" {
+    let g: Graph = c_line(Kind.Capillary, 6i32, 5i32)
+    assert g.nets[0u64].wanted == 10u64
+    assert g.nets[0u64].channels == 8u64
+    assert g.nodes[c_at(g, ct(1i32, 0i32, 0i32))].channels == 8u64
+    assert g.nodes[c_at(g, ct(2i32, 0i32, 0i32))].channels == 8u64
+    assert g.nodes[c_at(g, ct(3i32, 0i32, 0i32))].channels == 6u64
+    // The nearest are served first; the two at the far end are not.
+    assert g.online(c_at(g, ct(5i32, 0i32, 0i32).on(FACE_NORTH)))
+    assert !g.online(c_at(g, ct(6i32, 0i32, 0i32).on(FACE_NORTH)))
+    assert !g.online(c_at(g, ct(6i32, 0i32, 0i32).on(FACE_SOUTH)))
+    // The cable itself needs no channel.
+    assert g.online(c_at(g, ct(6i32, 0i32, 0i32)))
+}
+
+test "a dense cable carries thirty-two, and each branch its own eight" {
+    let g: Graph = Graph.new()
+    let _: bool = g.add(ct(0i32, 0i32, 0i32), Kind.Heart)
+    for x in 1i32..6i32 {
+        let _: bool = g.add(ct(x, 0i32, 0i32), Kind.Artery)
+        // A branch of two cables with ten Terminals.
+        for y in 1i32..4i32 {
+            let _: bool = g.add(ct(x, y, 0i32), Kind.Vein)
+            for face in [FACE_NORTH, FACE_SOUTH, FACE_EAST, FACE_WEST] {
+                if y > 1i32 {
+                    let _: bool = g.add(ct(x, y, 0i32).on(face), Kind.Console)
+                }
+            }
+        }
+        let _: bool = g.add(ct(x, 3i32, 0i32).on(FACE_UP), Kind.Console)
+    }
+    g.rebuild()
+    assert g.nets[0u64].wanted == 45u64
+    assert g.nets[0u64].channels == 32u64
+    assert g.nodes[c_at(g, ct(1i32, 0i32, 0i32))].channels == 32u64
+    assert g.nodes[c_at(g, ct(1i32, 1i32, 0i32))].channels == 8u64
+}
+
+test "without a Controller eight devices work and nine do not" {
+    let g: Graph = Graph.new()
+    for x in 0i32..5i32 {
+        let _: bool = g.add(ct(x, 0i32, 0i32), Kind.Capillary)
+        if x < 4i32 {
+            let _: bool = g.add(ct(x, 0i32, 0i32).on(FACE_NORTH), Kind.Console)
+            let _: bool = g.add(ct(x, 0i32, 0i32).on(FACE_SOUTH), Kind.Console)
+        }
+    }
+    g.rebuild()
+    assert g.nets[0u64].channels == 8u64
+    assert g.online(c_at(g, ct(3i32, 0i32, 0i32).on(FACE_NORTH)))
+    // Every cable shows what the whole network uses.
+    assert g.nodes[c_at(g, ct(4i32, 0i32, 0i32))].channels == 8u64
+    let _: bool = g.add(ct(4i32, 0i32, 0i32).on(FACE_NORTH), Kind.Console)
+    g.rebuild()
+    assert g.nets[0u64].channels == 0u64 && g.nets[0u64].wanted == 9u64
+    assert !g.online(c_at(g, ct(0i32, 0i32, 0i32).on(FACE_NORTH)))
+    assert g.online(c_at(g, ct(0i32, 0i32, 0i32)))
+}
+
+test "a machine passes on eight channels, and its own is one of them" {
+    let g: Graph = Graph.new()
+    let _: bool = g.add(ct(0i32, 0i32, 0i32), Kind.Heart)
+    for x in 1i32..11i32 {
+        let _: bool = g.add(ct(x, 0i32, 0i32), Kind.Drive)
+    }
+    g.rebuild()
+    assert g.nets[0u64].channels == 8u64
+    assert g.nodes[c_at(g, ct(1i32, 0i32, 0i32))].channels == 8u64
+    assert g.nodes[c_at(g, ct(8i32, 0i32, 0i32))].channels == 1u64
+    assert g.online(c_at(g, ct(8i32, 0i32, 0i32)))
+    assert !g.online(c_at(g, ct(9i32, 0i32, 0i32)))
+}
+
+test "power blocks need no channel, and crafting blocks that touch share one" {
+    let g: Graph = Graph.new()
+    let _: bool = g.add(ct(0i32, 0i32, 0i32), Kind.Heart)
+    let _: bool = g.add(ct(1i32, 0i32, 0i32), Kind.Capillary)
+    let _: bool = g.add(ct(1i32, 1i32, 0i32), Kind.EnergyCell)
+    for x in 2i32..5i32 {
+        for z in 0i32..2i32 {
+            let _: bool = g.add(ct(x, 0i32, z), Kind.Cortex)
+        }
+    }
+    g.rebuild()
+    assert g.nets[0u64].wanted == 1u64 && g.nets[0u64].channels == 1u64
+    assert g.online(c_at(g, ct(4i32, 0i32, 1i32)))
+    assert g.nodes[c_at(g, ct(1i32, 0i32, 0i32))].channels == 1u64
+}
+
+test "routes go through dense cable as far as it goes" {
+    let g: Graph = Graph.new()
+    let _: bool = g.add(ct(0i32, 0i32, 0i32), Kind.Heart)
+    // The short way: glass. The long way: over the top, dense.
+    for x in 1i32..5i32 {
+        let _: bool = g.add(ct(x, 0i32, 0i32), Kind.Capillary)
+    }
+    let _: bool = g.add(ct(0i32, 1i32, 0i32), Kind.Artery)
+    for x in 0i32..5i32 {
+        let _: bool = g.add(ct(x, 2i32, 0i32), Kind.Artery)
+    }
+    let _: bool = g.add(ct(4i32, 1i32, 0i32), Kind.Artery)
+    let _: bool = g.add(ct(4i32, 0i32, 0i32).on(FACE_NORTH), Kind.Console)
+    g.rebuild()
+    let far: u64 = c_at(g, ct(4i32, 0i32, 0i32))
+    assert g.nodes[far].parent == c_at(g, ct(4i32, 1i32, 0i32))
+    assert g.nodes[c_at(g, ct(2i32, 2i32, 0i32))].channels == 1u64
+    assert g.nodes[c_at(g, ct(1i32, 0i32, 0i32))].channels == 0u64
+}
+
+test "each side of each Controller block starts routes of its own" {
+    let g: Graph = Graph.new()
+    let _: bool = g.add(ct(0i32, 0i32, 0i32), Kind.Heart)
+    let _: bool = g.add(ct(1i32, 0i32, 0i32), Kind.Heart)
+    // One row of cable on each Controller block, eight Terminals on each.
+    for x in 0i32..2i32 {
+        for z in 1i32..5i32 {
+            let _: bool = g.add(ct(x, 0i32, z), Kind.Capillary)
+            let _: bool = g.add(ct(x, 0i32, z).on(if x == 0i32 { FACE_WEST } else { FACE_EAST }), Kind.Console)
+            let _: bool = g.add(ct(x, 0i32, z).on(FACE_UP), Kind.Console)
+        }
+    }
+    g.rebuild()
+    assert g.nets[0u64].channels == 16u64
+    assert g.nodes[c_at(g, ct(1i32, 0i32, 1i32))].depth == 1u32
+}
+
+test "a dense cable takes anchors and nothing else" {
+    let g: Graph = Graph.new()
+    let _: bool = g.add(ct(0i32, 0i32, 0i32), Kind.Artery)
+    assert !g.add(ct(0i32, 0i32, 0i32).on(FACE_UP), Kind.Console)
+    assert !g.add(ct(0i32, 0i32, 0i32).on(FACE_UP), Kind.Toggle)
+    assert g.add(ct(0i32, 0i32, 0i32).on(FACE_UP), Kind.Anchor)
+    let _: bool = g.add(ct(1i32, 0i32, 0i32), Kind.Capillary)
+    assert g.add(ct(1i32, 0i32, 0i32).on(FACE_UP), Kind.Console)
+    // A cable with a Terminal on it cannot be swapped for a dense one.
+    assert !g.recast(ct(1i32, 0i32, 0i32), Kind.Spine, TINT_PLAIN)
+    assert g.recast(ct(1i32, 0i32, 0i32), Kind.Nerve, TINT_PLAIN)
+}
+
+test "each channel costs energy for every block it passes" {
+    let g: Graph = c_line(Kind.Capillary, 4i32, 1i32)
+    // Two channels over four cables, and the two Terminals themselves: ten steps of 1/128 BU.
+    assert g.nets[0u64].draw == 6000u64 + 2u64 * 500u64 + 10u64 * MILLI / 128u64
+}
+
+/// A row of `kinds` that looks south, eastwards from `(x, y)`.
+priv fn c_row(mut g: Graph, x: i32, y: i32, kinds: Vec<Kind>) {
+    for i in 0u64..kinds.len() {
+        assert g.add(ct(x + i.to_i32(), y, 1i32), kinds[i])
+        let at: u64 = g.nodes.len() - 1u64
+        g.nodes[at].front = FACE_SOUTH
+    }
+}
+
+test "the machines of a line take one channel between them, and two lines two" {
+    let g: Graph = c_line(Kind.Vein, 8i32, 0i32)
+    let row: Vec<Kind> = [Kind.Etcher, Kind.Litho, Kind.Deposition, Kind.Deposition]
+    c_row(mut g, 2i32, 0i32, row)
+    g.rebuild()
+    assert g.nets.len() == 1u64 && g.nets[0u64].wanted == 1u64 && g.nets[0u64].channels == 1u64
+    // One on top of the other they are two, and a machine that looks another way is by itself.
+    c_row(mut g, 2i32, 1i32, row)
+    g.rebuild()
+    assert g.nets[0u64].channels == 2u64
+    g.nodes[c_at(g, ct(5i32, 1i32, 1i32))].front = FACE_NORTH
+    g.rebuild()
+    assert g.nets[0u64].channels == 3u64
+    for x in 2i32..6i32 {
+        assert g.online(c_at(g, ct(x, 0i32, 1i32))) && g.online(c_at(g, ct(x, 1i32, 1i32)))
+    }
+    // Without a Controller a line works by itself.
+    let h: Graph = Graph.new()
+    c_row(mut h, 0i32, 0i32, row)
+    h.rebuild()
+    assert h.nets.len() == 1u64 && h.nets[0u64].channels == 1u64 && h.online(0u64)
+}

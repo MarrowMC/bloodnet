@@ -1,0 +1,281 @@
+namespace bloodnet
+
+// What a storage cell or a View Cell is set to: a list of items, tags and whole mods. Tags and
+// mods are kept as such and looked up in the game's own lists each time a world loads, so an
+// item that a new mod adds to a tag is covered without touching the cell.
+
+/// What one line of a program goes by.
+@derive(Copy, Eq)
+pub enum By {
+    /// One item or fluid.
+    Item,
+    /// Everything in an item tag.
+    Tag,
+    /// Everything from one mod.
+    Mod,
+}
+
+/// One line of a program.
+pub struct Entry {
+    pub by: By
+    /// Hash of `name`.
+    pub key: u64
+    /// `minecraft:iron_ingot`, `c:ingots` or `create`. Empty for an item whose id is not known.
+    pub name: str
+}
+
+/// A line for one item, by its number.
+pub fn Entry.item(key: u64) -> Entry {
+    Entry { by: By.Item, key, name: "" }
+}
+
+/// A line for a tag or a mod, by its name.
+pub fn Entry.named(by: By, name: str) -> Entry {
+    Entry { by, key: marrow.channel_hash(name), name: name.clone() }
+}
+
+/// Lines one program can have. AE2's cells have as many.
+pub const PROGRAM_MAX: u64 = 63u64
+
+/// A list of what a cell is set to. An empty one is set to nothing in particular.
+pub struct Program {
+    pub entries: Vec<Entry>
+    /// Everything the lines cover in this game, items with data among them.
+    pub covers: Map<u64, bool>
+    /// The plain items that are covered whatever data they have, by a tag or a mod.
+    pub wide: Map<u64, bool>
+    /// What the lines for single items stand for with a Fuzzy Card.
+    pub kin: Kin
+    /// How many different things the lines are for, not counting those that differ only in data.
+    pub kinds: u64
+    /// False while a line waits for the game's lists.
+    pub ready: bool
+}
+
+/// A program without lines.
+pub fn Program.empty() -> Program {
+    Program { entries: Vec.new<Entry>(), covers: Map.new<u64, bool>(), wide: Map.new<u64, bool>(), kin: Kin.none(), kinds: 0u64, ready: true }
+}
+
+/// A program for single items.
+pub fn Program.of_items(items: Vec<u64>) -> Program {
+    let p: Program = Program.empty()
+    for item in items {
+        p.entries.push(Entry.item(item))
+        p.covers.insert(item, true)
+    }
+    p.kinds = p.covers.len()
+    p
+}
+
+/// Position of the line that goes by `by` and `key`.
+pub fn Program.find(p: Program, by: By, key: u64) -> Option<u64> {
+    for i in 0u64..p.entries.len() {
+        if p.entries[i].by == by && p.entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// True when the program lists `item`, by itself, by a tag or by its mod.
+pub fn Program.lists(p: Program, item: u64) -> bool {
+    p.covers.contains(item)
+}
+
+/// Works out what the lines cover. A line for a mod covers its items, its fluids, or both. One
+/// for an item covers just that, or with a Fuzzy Card, set to `fuzzy`, all that it stands for.
+pub fn Program.resolve(mut p: Program, c: Catalog, s: Specials, items: bool, fluids: bool, fuzzy: Option<Wear>) {
+    p.covers = Map.new<u64, bool>()
+    p.wide = Map.new<u64, bool>()
+    p.kin = Kin.none()
+    p.ready = true
+    let single: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..p.entries.len() {
+        let key: u64 = p.entries[i].key
+        if p.entries[i].by == By.Item {
+            p.covers.insert(key, true)
+            single.push(key)
+            continue
+        }
+        p.ready = p.ready && c.ready()
+        if p.entries[i].by == By.Tag {
+            for item in c.members(key) {
+                p.wide.insert(item, true)
+            }
+        } else {
+            for t in c.things {
+                if t.home == key && (if t.fluid { fluids } else { items }) {
+                    p.wide.insert(t.id, true)
+                }
+            }
+        }
+    }
+    if fuzzy is .Some(wear) {
+        p.ready = p.ready && (single.is_empty() || c.ready())
+        p.kin = s.kin(c, single, wear)
+    }
+    for item in p.wide.keys() {
+        p.covers.insert(item, true)
+    }
+    for item in p.kin.sides.keys() {
+        p.admit(s, item)
+    }
+    p.kinds = p.covers.len()
+    for e in s.list {
+        p.admit(s, e.id)
+    }
+}
+
+/// Covers `item` if a line stands for more than a single item and for this one too.
+pub fn Program.admit(mut p: Program, s: Specials, item: u64) {
+    if p.wide.contains(s.base(item)) || s.covers(p.kin, item) {
+        p.covers.insert(item, true)
+    }
+}
+
+/// The four cards that go into a cell.
+@derive(Copy, Eq)
+pub enum Card {
+    /// Turns the program around: take everything except what it lists.
+    Inverter,
+    /// Gives every item an equal share of the cell.
+    Equal,
+    /// Destroys what does not fit instead of turning it away.
+    Overflow,
+    /// Lets a line for one item cover the items like it too.
+    Fuzzy,
+}
+
+/// All four, in the order the Workbench shows them.
+pub fn all_cards() -> Vec<Card> {
+    [Card.Inverter, Card.Equal, Card.Overflow, Card.Fuzzy]
+}
+
+/// Registry path of the card's item.
+pub fn Card.path(c: Card) -> str {
+    match c {
+        .Inverter => "card_inverter",
+        .Equal => "card_equal",
+        .Overflow => "card_overflow",
+        .Fuzzy => "card_fuzzy",
+    }
+}
+
+/// Name of the card's item.
+pub fn Card.label(c: Card) -> str {
+    match c {
+        .Inverter => "Inverter Card",
+        .Equal => "Equal Distribution Card",
+        .Overflow => "Overflow Destruction Card",
+        .Fuzzy => "Fuzzy Card",
+    }
+}
+
+/// What the card does, in a line.
+pub fn Card.about(c: Card) -> str {
+    match c {
+        .Inverter => "The program lists what to refuse.",
+        .Equal => "Every item gets an equal share of the bytes.",
+        .Overflow => "What does not fit is destroyed.",
+        .Fuzzy => "An item stands for its kind, whatever data it has. One that does not wear out also stands for all with the same tags.",
+    }
+}
+
+/// True when the card does something in this cell.
+pub fn Card.fits(card: Card, c: Cell) -> bool {
+    match card {
+        .Inverter => true,
+        .Equal | .Overflow => !c.view,
+        .Fuzzy => c.stuff == Stuff.Items,
+    }
+}
+
+/// True when the cell has this card.
+pub fn Cell.has(c: Cell, card: Card) -> bool {
+    match card {
+        .Inverter => c.deny,
+        .Equal => c.even,
+        .Overflow => c.void,
+        .Fuzzy => c.fuzzy,
+    }
+}
+
+/// Puts the card in or takes it out.
+pub fn Cell.set_card(mut c: Cell, card: Card, on: bool) {
+    match card {
+        .Inverter => { c.deny = on }
+        .Equal => { c.even = on }
+        .Overflow => { c.void = on }
+        .Fuzzy => { c.fuzzy = on }
+    }
+}
+
+/// Works out one cell's program again after it or a card changed.
+pub fn Grid.resolve_cell(mut g: Grid, at: u64, c: Catalog) {
+    let both: bool = g.cells[at].view
+    let fluids: bool = g.cells[at].stuff == Stuff.Fluids
+    let fuzzy: Option<Wear> = if g.cells[at].fuzzy { .Some(g.cells[at].wear) } else { .None }
+    let p: Program = std.mem.replace<Program>(mut g.cells[at].program, Program.empty())
+    p.resolve(c, g.specials, both || !fluids, both || fluids, fuzzy)
+    g.cells[at].program = move p
+}
+
+/// Has every program take note of `item`, an item with data that was not known before.
+pub fn Grid.admit(mut g: Grid, item: u64) {
+    let s: Specials = std.mem.replace<Specials>(mut g.specials, Specials.new())
+    for i in 0u64..g.cells.len() {
+        if !g.cells[i].program.entries.is_empty() {
+            g.cells[i].program.admit(s, item)
+        }
+    }
+    g.specials = move s
+}
+
+/// Works out every program anew, for a world or a set of mods that just loaded.
+pub fn Grid.resolve_programs(mut g: Grid, c: Catalog) {
+    for i in 0u64..g.cells.len() {
+        if !g.cells[i].program.entries.is_empty() {
+            g.resolve_cell(i, c)
+        }
+    }
+    for t in c.things {
+        if t.fluid {
+            g.fluids.insert(t.id, true)
+        }
+    }
+}
+
+/// Raises the cell at `at` to the next size and leaves everything in it. Returns false for the
+/// largest, and for a View Cell, which holds nothing.
+pub fn Grid.raise_cell(mut g: Grid, at: u64) -> bool {
+    if g.cells[at].view || g.cells[at].tier + 1u8 >= CELL_TIERS {
+        return false
+    }
+    g.cells[at].tier = g.cells[at].tier + 1u8
+    true
+}
+
+/// True when a Terminal with these View Cells in it should show `item`. `ids` are the records
+/// the cells stand for. One that lists `item` is enough; one with an Inverter Card that lists it
+/// hides it whatever the others say.
+pub fn Grid.view_shows(g: Grid, ids: Vec<u64>, item: u64) -> bool {
+    let wanted: bool = false
+    let found: bool = false
+    for id in ids {
+        let .Some(at) = g.cell_of.lookup(id) else { continue }
+        if !g.cells[at].view || g.cells[at].program.entries.is_empty() {
+            continue
+        }
+        let lists: bool = g.cells[at].program.lists(item)
+        if g.cells[at].deny {
+            if lists {
+                return false
+            }
+        } else {
+            wanted = true
+            found = found || lists
+        }
+    }
+    found || !wanted
+}

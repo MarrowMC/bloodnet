@@ -1,0 +1,298 @@
+namespace bloodnet
+
+// The Pattern Provider's screen, and the Pattern Access Terminal's, which shows the patterns of
+// every Provider on the network.
+
+priv const PROV_W: f32 = 178.0f32
+priv const PROV_H: f32 = 218.0f32
+/// The least rows the Pattern Access Terminal shows.
+priv const IDX_ROWS: u64 = 3u64
+
+/// What a pattern does, in a line: "4 Stick from 2 Oak Planks".
+pub fn Pattern.text(p: Pattern, names: Names) -> str {
+    let gives: Vec<str> = Vec.new<str>()
+    for o in p.outputs {
+        gives.push("${group(o.count)} ${names.label(o.item)}")
+    }
+    let takes: Vec<str> = Vec.new<str>()
+    for l in p.inputs {
+        takes.push("${group(l.count)} ${names.label(l.item)}")
+    }
+    "${join_text(gives, ", ")} from ${join_text(takes, ", ")}"
+}
+
+/// The nine pattern slots of Provider `s`. A click takes the pattern out; a click on an empty
+/// slot puts in the pattern the player picked, if any.
+priv fn draw_patterns(mut live: Live, s: u64, id: str, x: f32, y: f32) needs { marrow.Ui } {
+    for i in 0u64..CARD_SLOTS {
+        let card: u64 = live.grid.crafts.supplies[s].cards[i]
+        let at: u64 = live.grid.crafts.book.find(card) ?? NONE
+        let shows: u64 = if at == NONE { 0u64 } else { live.grid.crafts.book.all[at].outputs[0u64].item }
+        let count: u64 = if at == NONE { 0u64 } else { live.grid.crafts.book.all[at].outputs[0u64].count }
+        let label: str = if at == NONE { "Empty pattern slot" } else { "Pattern: ${live.names.label(shows)}" }
+        let it: marrow.Interaction = ui_ghost_of("${id}.${i}", label, live.grid.show(shows, count), false, marrow.rect(x + i.to_f32() * CELL, y, CELL, CELL))
+        if it.hovered && at != NONE {
+            ui_tip("${id}.tip", "${live.grid.crafts.book.all[at].kind.label()}\n${live.grid.crafts.book.all[at].text(live.names)}\nClick to take it out")
+        }
+        if it.clicked && at != NONE {
+            live.actions.push(UiAction { kind: ACT_CARD_OUT, slot: i, item: card, one: false, left: s, age: 0u64 })
+        }
+    }
+}
+
+/// The player's inventory; a click on a pattern puts it into Provider `s`.
+priv fn draw_card_inventory(mut live: Live, th: kit_vanilla.VanillaTheme, s: u64, x: f32, y: f32) needs { marrow.Ui } {
+    let (slot, act): (i32, marrow.SlotAction) = live.draw_bag(th, x, y)
+    if slot < 0i32 || act is .None {
+        return
+    }
+    let ui: u64 = slot.to_u64()
+    if ui >= live.inv.len() || live.inv[ui].count == 0u64 {
+        return
+    }
+    if live.grid.crafts.book.of_stack(live.inv[ui]) is .None {
+        live.say("Only written patterns go into a Pattern Provider.")
+        return
+    }
+    live.actions.push(UiAction { kind: ACT_CARD_IN, slot: ui, item: live.inv[ui].item, one: false, left: s, age: 0u64 })
+}
+
+/// The side after `face` as a player goes through them: all sides, the top, the bottom, and the four
+/// around.
+pub fn next_side(face: u8) -> u8 {
+    match face {
+        SIDE_WHOLE => FACE_UP,
+        FACE_UP => FACE_DOWN,
+        FACE_DOWN => FACE_NORTH,
+        FACE_EAST => SIDE_WHOLE,
+        _ => face + 1u8,
+    }
+}
+
+/// What stops Provider `s`, or an empty text.
+pub fn Grid.supply_trouble(g: Grid, s: u64, names: Names) -> str {
+    let lock: Lock = g.crafts.supplies[s].lock
+    if g.crafts.supplies[s].is_locked() {
+        return match g.crafts.supplies[s].hold {
+            .Signal => "Locked until redstone comes on",
+            .Quiet => "Locked until redstone goes off and on",
+            .Back(item, left) => "Waits for ${group(left)} ${names.label(item)}",
+            .Nothing => if lock == Lock.WhileOn { "Locked: redstone is on" } else { "Locked: redstone is off" },
+        }
+    }
+    if !g.crafts.supplies[s].out.is_empty() {
+        let p: Parcel = g.crafts.supplies[s].out[0u64]
+        return "Machine full: ${group(p.count)} ${names.label(p.item)}"
+    }
+    if !g.crafts.supplies[s].back.is_empty() { "Storage has no room left" } else { "" }
+}
+
+/// What the Provider at `node` holds and where it sends things, in a sentence or two.
+pub fn Grid.supply_text(g: Grid, node: u64, names: Names) -> str {
+    let .Some(s) = g.crafts.supply_of.lookup(g.graph.nodes[node].pos) else { return "" }
+    let cards: u64 = 0u64
+    for id in g.crafts.supplies[s].cards {
+        if id != 0u64 {
+            cards = cards + 1u64
+        }
+    }
+    let trouble: str = g.supply_trouble(s, names)
+    let sides: Vec<u8> = g.sides_of(s)
+    let to: str = if sides.len() == 1u64 { "Works with its ${side_name(sides[0u64])} only" } else { "Works with all sides" }
+    "${cards} of ${CARD_SLOTS} patterns. ${to}.${if trouble.len() > 0u64 { " ${trouble}." } else { "" }}"
+}
+
+/// Draws the Pattern Provider screen.
+pub fn draw_provider(mut live: Live) needs { marrow.Ui } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let (ox, oy): (f32, f32) = ui_frame_slots(th, "bloodnet.provider", (live.grid.kind_at(live.screen_pos) ?? Kind.Provider).label(), PROV_W, PROV_H)
+    let x: f32 = ox + 8.0f32
+    draw_back(mut live, th, ox + PROV_W - 8.0f32, oy + 3.0f32)
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else { live.want_close = true; return }
+    let .Some(s) = live.grid.crafts.supply_of.lookup(live.screen_pos) else { return }
+    draw_patterns(mut live, s, "bloodnet.provider.card", x, oy + 19.0f32)
+
+    let blocking: bool = live.grid.crafts.supplies[s].blocking
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.provider.blocking", if blocking { "Blocking: on" } else { "Blocking: off" }, true, marrow.rect(x, oy + 40.0f32, 80.0f32, 14.0f32)) {
+        live.grid.crafts.supplies[s].blocking = !blocking
+        live.dirty = true
+    }
+    let listed: bool = live.grid.crafts.supplies[s].listed
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.provider.listed", if listed { "Listed: yes" } else { "Listed: no" }, true, marrow.rect(x + 82.0f32, oy + 40.0f32, 80.0f32, 14.0f32)) {
+        live.grid.crafts.supplies[s].listed = !listed
+        live.dirty = true
+    }
+    let lock: Lock = live.grid.crafts.supplies[s].lock
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.provider.lock", "Lock: ${lock.text()}", true, marrow.rect(x, oy + 56.0f32, 162.0f32, 14.0f32)) {
+        live.grid.crafts.supplies[s].set_lock(Lock.from_code((lock.code() + 1u8) % all_locks().len().to_u8()))
+        live.dirty = true
+    }
+    if !live.screen_pos.is_part() {
+        let side: u8 = live.grid.graph.nodes[node].front
+        let label: str = if side == SIDE_WHOLE { "Sends to: all sides" } else { "Sends to: ${side_name(side)} only" }
+        if kit_vanilla.mc_button_sdk(th, "bloodnet.provider.side", label, true, marrow.rect(x, oy + 72.0f32, 162.0f32, 14.0f32)) {
+            if live.grid.set_front(node, next_side(side)) {
+                live.touched.push(live.screen_pos)
+                live.dirty = true
+            }
+        }
+    } else {
+        ui_text("bloodnet.provider.side", "Works with what it sits against", x, oy + 75.0f32, UI_DIM)
+    }
+    let rank: i32 = live.grid.graph.nodes[node].rank
+    let step: i32 = if live.shift { 10i32 } else { 1i32 }
+    ui_text("bloodnet.provider.rank", "Priority ${rank}", x, oy + 92.0f32, UI_TEXT)
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.provider.less", "-", rank > 0i32 - PROVIDER_RANK_LIMIT, marrow.rect(x + 130.0f32, oy + 88.0f32, 15.0f32, 14.0f32)) {
+        live.grid.graph.nodes[node].rank = rank - step
+        live.dirty = true
+    }
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.provider.more", "+", rank < PROVIDER_RANK_LIMIT, marrow.rect(x + 147.0f32, oy + 88.0f32, 15.0f32, 14.0f32)) {
+        live.grid.graph.nodes[node].rank = rank + step
+        live.dirty = true
+    }
+    let waits: str = if !live.grid.graph.online(node) { live.screen_fault() } else { live.grid.supply_trouble(s, live.names) }
+    if waits.len() > 0u64 {
+        ui_text("bloodnet.provider.waits", ui_fit(waits, 162.0f32), x, oy + 107.0f32, UI_WARN)
+    } else {
+        ui_text("bloodnet.provider.hint", "Click a pattern to put it in", x, oy + 107.0f32, UI_DIM)
+    }
+    draw_card_inventory(mut live, th, s, x, oy + 120.0f32)
+}
+
+/// The Providers of network `state` that `roster` asks for and that have a pattern for something
+/// whose name has `query` in it, as indices in `Crafts.supplies`. The ones at `kept` count as
+/// having room.
+pub fn Grid.listed_supplies(g: Grid, state: u64, query: str, names: Names, roster: Roster, kept: Vec<Pos>) -> Vec<u64> {
+    let q: str = query.lower()
+    let out: Vec<u64> = Vec.new<u64>()
+    for s in 0u64..g.crafts.supplies.len() {
+        if (roster != Roster.All && !g.crafts.supplies[s].listed) || g.state_at(g.crafts.supplies[s].pos) != .Some(state) {
+            continue
+        }
+        if roster == Roster.Roomy && !g.crafts.supplies[s].cards.contains(0u64) && !kept.contains(g.crafts.supplies[s].pos) {
+            continue
+        }
+        let hit: bool = q.len() == 0u64
+        for id in g.crafts.supplies[s].cards {
+            if hit {
+                break
+            }
+            if g.crafts.book.find(id) is .Some(at) {
+                for o in g.crafts.book.all[at].outputs {
+                    hit = hit || names.label(o.item).lower().contains(q)
+                }
+            }
+        }
+        if hit {
+            out.push(s)
+        }
+    }
+    out
+}
+
+/// Draws the Pattern Access Terminal: every Provider on the network, each with a line for its name
+/// and one for its slots.
+pub fn draw_index(mut live: Live) needs { marrow.Ui, marrow.Input } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let state: u64 = live.screen_state()
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    let fit: u64 = board_fit(vh, BOARD_PLAIN)
+    let h: Habit = live.liking()
+    let rows: u64 = h.tall.rows(IDX_ROWS, fit)
+    let head: f32 = BOARD_TOP + rows.to_f32() * CELL
+    let (ox, oy): (f32, f32) = ui_board(th, "bloodnet.index", "Pattern Access", head + 7.0f32, head + BOARD_PLAIN)
+    let x: f32 = ox + GAME_SLOTS
+    let gy: f32 = oy + BOARD_TOP
+    let find: marrow.Rect = marrow.rect(ox + 104.0f32, oy + 3.0f32, 65.0f32, 12.0f32)
+    marrow.Ui.surface(find, ui_fill(UI_WELL, UI_LINE))
+    live.start_in("bloodnet.index.search")
+    let edit: marrow.InputResult = live.field("bloodnet.index.search", live.craft.query, "Search", 40u32, marrow.rect(find.x + 3.0f32, find.y + 2.0f32, find.w - 6.0f32, 9.0f32))
+    if edit.changed {
+        live.craft.query = edit.value.clone()
+        marrow.Ui.set_scroll_offset("bloodnet.index", 0.0f32)
+    }
+    let m: Mouse = live.mouse()
+    live.analyser.pixels.look(vw, vh, m.x, m.y)
+    let px: Pixels = live.analyser.pixels.clone()
+    let (sign, shows): (u64, str) = match h.roster {
+        .Listed => (GLYPH_EYE, "Listed Providers"),
+        .Roomy => (GLYPH_PLUS, "With an empty slot"),
+        .All => (GLYPH_PROVIDER, "All Providers"),
+    }
+    if ui_knob(px, th, "bloodnet.knob.roster", shows, sign, side_spot(ox, oy, 0u64)) is .Some(back) {
+        h.roster = h.roster.next(back)
+        live.craft.roomy.clear()
+        marrow.Ui.set_scroll_offset("bloodnet.index", 0.0f32)
+    }
+    if ui_knob(px, th, "bloodnet.knob.height", "Height: ${rows} rows", GLYPH_HEIGHT, side_spot(ox, oy, 1u64)) is .Some(back) {
+        h.tall = h.tall.next(back, IDX_ROWS, fit)
+    }
+    if ui_knob(px, th, "bloodnet.knob.options", "Settings", GLYPH_GEAR, side_spot(ox, oy, 2u64)) is .Some(_) {
+        live.go_to(Screen.Options)
+    }
+    live.like(h)
+
+    let view: marrow.Rect = marrow.rect(x, gy, LIST_W, rows.to_f32() * CELL)
+    ui_rect(view.x, view.y, view.w, view.h, UI_WELL)
+    let found: Vec<u64> = if state == NONE { Vec.new<u64>() } else { live.grid.listed_supplies(state, live.craft.query, live.names, h.roster, live.craft.roomy) }
+    if h.roster == Roster.Roomy {
+        for s in found {
+            if !live.craft.roomy.contains(live.grid.crafts.supplies[s].pos) {
+                live.craft.roomy.push(live.grid.crafts.supplies[s].pos)
+            }
+        }
+    }
+    let lines: u64 = most(found.len() * 2u64, rows)
+    let first: u64 = least(ui_scroll(live, th, "bloodnet.index", view, marrow.rect(ox + 175.0f32, gy, 12.0f32, view.h), lines.to_f32() * CELL, CELL), lines - rows)
+    if found.is_empty() {
+        let why: str = if state == NONE { live.screen_fault() } else { "No Pattern Provider to show." }
+        let _: f32 = ui_paragraph("bloodnet.index.none", why, x + 6.0f32, gy + 6.0f32, LIST_W - 12.0f32, rows, if state == NONE { UI_BAD } else { UI_DIM })
+    }
+    // Patterns from the inventory go into the Provider that is picked, or the first one shown.
+    let target: u64 = NONE
+    for s in found {
+        if live.grid.crafts.supplies[s].pos == live.craft.shown {
+            target = s
+        }
+    }
+    if target == NONE && !found.is_empty() {
+        target = found[0u64]
+    }
+    for r in 0u64..rows {
+        let line: u64 = first + r
+        if line / 2u64 >= found.len() {
+            break
+        }
+        let s: u64 = found[line / 2u64]
+        let y: f32 = gy + r.to_f32() * CELL
+        if line % 2u64 == 0u64 {
+            draw_supply_name(mut live, s, s == target, r, x, y)
+        } else {
+            draw_patterns(mut live, s, "bloodnet.index.${r}.card", x, y)
+        }
+    }
+    if target != NONE {
+        draw_card_inventory(mut live, th, target, x, oy + head + BOARD_PLAIN - 96.0f32)
+    } else {
+        let _: (i32, marrow.SlotAction) = live.draw_bag(th, x, oy + head + BOARD_PLAIN - 96.0f32)
+    }
+}
+
+/// The line above the slots of Provider `s`, with its block and where it stands. A click picks it for
+/// the patterns that come from the inventory.
+priv fn draw_supply_name(mut live: Live, s: u64, picked: bool, row: u64, x: f32, y: f32) needs { marrow.Ui } {
+    let at: Pos = live.grid.crafts.supplies[s].pos
+    let place: str = "${pos_text(at)}${if at.is_part() { ", ${side_name(at.side)}" } else { "" }}"
+    let kind: Kind = live.grid.kind_at(at) ?? Kind.Provider
+    let hit: marrow.Interaction = marrow.Ui.sense("bloodnet.index.${row}.pick", marrow.UiRole.Button, "Provider at ${place}", marrow.rect(x, y, LIST_W, CELL))
+    ui_rect(x, y, LIST_W, CELL, if hit.hovered { 0x2C3342FFu32 } else { 0x1D212BFFu32 })
+    marrow.Ui.item("bloodnet.index.${row}.icon", ui_item(id_of(kind.path()), 1u64), marrow.rect(x + 1.0f32, y + 1.0f32, 16.0f32, 16.0f32))
+    ui_text("bloodnet.index.${row}.name", ui_fit(place, LIST_W - 22.0f32), x + 20.0f32, y + 5.0f32, if picked { UI_ACCENT } else { UI_TEXT })
+    if hit.hovered {
+        marrow.Ui.capture_mouse()
+        ui_tip("bloodnet.index.tip", "${kind.label()} at ${place}\n${if picked { "Patterns you click below go in here" } else { "Click to put patterns in here" }}")
+    }
+    if hit.clicked {
+        live.craft.shown = at
+    }
+}

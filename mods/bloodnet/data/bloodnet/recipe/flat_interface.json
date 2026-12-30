@@ -1,0 +1,11 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "misc",
+  "ingredients": [
+    "bloodnet:interface"
+  ],
+  "result": {
+    "id": "bloodnet:flat_interface",
+    "count": 1
+  }
+}

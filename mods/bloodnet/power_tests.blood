@@ -1,0 +1,276 @@
+namespace bloodnet
+
+priv fn pp(x: i32, z: i32) -> Pos {
+    Pos.at(0i32, x, 64i32, z)
+}
+
+priv fn turn(mut g: Grid, ticks: u64) {
+    for _ in 0u64..ticks {
+        g.begin_tick()
+        let _: bool = g.run_generators()
+        g.settle_power()
+    }
+}
+
+priv fn net_state(g: Grid, pos: Pos) -> u64 {
+    let node: u64 = g.graph.find(pos) ?? NONE
+    g.graph.nets[g.graph.nodes[node].net].state
+}
+
+test "a Controller holds 8,000 BU, uses 6 a tick and stops when it runs dry" {
+    let g: Grid = Grid.new()
+    assert g.place(pp(0i32, 0i32), Kind.Heart)
+    assert !g.graph.online(0u64)
+    assert g.states[0u64].energy_cap == 8000u64 * MILLI
+    // It starts once a second's worth of energy is stored.
+    assert g.charge(0u64, 119u64 * MILLI) == 119u64 * MILLI
+    turn(mut g, 1u64)
+    assert !g.graph.online(0u64)
+    assert g.faults(0u64)[0u64].kind == FaultKind.NoPower
+    let _: u64 = g.charge(0u64, 1u64 * MILLI)
+    turn(mut g, 1u64)
+    assert g.graph.online(0u64)
+    assert g.states[0u64].energy == 114u64 * MILLI
+    assert g.charge(0u64, 90000u64 * MILLI) == 7886u64 * MILLI
+    turn(mut g, 1333u64)
+    assert g.graph.online(0u64)
+    turn(mut g, 1u64)
+    assert !g.graph.online(0u64)
+    // What is left stays: it was too little for a tick, not nothing.
+    assert g.states[0u64].energy == 2u64 * MILLI
+}
+
+test "moving items costs energy, and no more moves than there is energy for" {
+    let g: Grid = Grid.new()
+    let _: bool = g.place(pp(0i32, 0i32), Kind.Drive)
+    let _: bool = g.place(pp(1i32, 0i32), Kind.Vein)
+    let _: bool = g.place(pp(1i32, 0i32).on(FACE_UP), Kind.Console)
+    let drive: u64 = g.graph.find(pp(0i32, 0i32)) ?? NONE
+    let id: u64 = g.new_cell(4u8, Stuff.Items)
+    let _: u64 = g.slot_put(drive, 0u64, id)
+    let at: u64 = net_state(g, pp(0i32, 0i32))
+    // Three things in the network, 25 BU each.
+    assert g.states[at].energy_cap == 75u64 * MILLI
+    let _: u64 = g.charge(at, 75u64 * MILLI)
+    turn(mut g, 1u64)
+    let left: u64 = g.states[at].energy
+    let terminal: u64 = g.graph.find(pp(1i32, 0i32).on(FACE_UP)) ?? NONE
+    assert g.graph.online(terminal)
+    let got: u64 = g.deposit(terminal, 5u64, 64u64).stored
+    assert got == 64u64
+    assert g.states[at].energy == left - 64u64 * MILLI
+    g.begin_tick()
+    assert g.deposit(terminal, 5u64, 64u64).stored == (left - 64u64 * MILLI) / MILLI
+}
+
+test "a cut network splits its energy by what each block can hold" {
+    let g: Grid = Grid.new()
+    let _: bool = g.place(pp(0i32, 0i32), Kind.EnergyCell)
+    let _: bool = g.place(pp(1i32, 0i32), Kind.Vein)
+    let _: bool = g.place(pp(2i32, 0i32), Kind.EnergyCell)
+    let at: u64 = net_state(g, pp(1i32, 0i32))
+    let _: u64 = g.charge(at, 100000u64 * MILLI)
+    assert g.remove(pp(1i32, 0i32)) is .Some(_)
+    let a: u64 = g.states[net_state(g, pp(0i32, 0i32))].energy
+    let b: u64 = g.states[net_state(g, pp(2i32, 0i32))].energy
+    // The cable takes the little it held with it; the cells share the rest evenly.
+    assert a + b <= 100000u64 * MILLI && a + b > 99980u64 * MILLI
+    assert a - least(a, b) < 10u64 && b - least(a, b) < 10u64
+    // Joined again, it adds up.
+    assert g.place(pp(1i32, 0i32), Kind.Vein)
+    assert g.states[net_state(g, pp(1i32, 0i32))].energy == a + b
+}
+
+test "generators fill the network and a creative cell never runs out" {
+    let g: Grid = Grid.new()
+    let coal: u64 = marrow.channel_hash("minecraft:coal")
+    let _: bool = g.place(pp(0i32, 0i32), Kind.Burner)
+    let _: bool = g.place(pp(1i32, 0i32), Kind.EnergyCell)
+    let burner: u64 = g.graph.find(pp(0i32, 0i32)) ?? NONE
+    assert g.fuel_add(burner, 12345u64, 1u64) == 0u64
+    assert g.fuel_add(burner, coal, 70u64) == 64u64
+    turn(mut g, 200u64)
+    // One coal is 1,600 ticks in a furnace: 8,000 BU, at 40 a tick for 200 ticks.
+    assert g.states[0u64].energy == 8000u64 * MILLI
+    assert g.graph.nodes[burner].fuel_count == 63u64
+    assert g.fuel_take(burner) == Stack { item: coal, count: 63u64 }
+    let _: bool = g.place(pp(0i32, 1i32), Kind.Pacemaker)
+    let _: bool = g.place(pp(1i32, 1i32), Kind.Pacemaker)
+    turn(mut g, 10u64)
+    assert g.states[0u64].energy == 8200u64 * MILLI
+
+    let free: Grid = Grid.new()
+    let _: bool = free.place(pp(0i32, 0i32), Kind.Heart)
+    let _: bool = free.place(pp(1i32, 0i32), Kind.CreativeCell)
+    assert free.graph.online(0u64)
+    turn(mut free, 50u64)
+    assert free.graph.online(0u64)
+    assert free.drain(0u64, 999999u64 * MILLI) == 999999u64 * MILLI
+}
+
+test "a port follows the room of its network without changing in every tick" {
+    assert !port_is_off(8000u64, 8000u64) && !port_is_off(0u64, 0u64)
+    // Never open for more than fits, and never closed while anything does.
+    assert port_is_off(8000u64, 7999u64) && port_is_off(0u64, 1u64)
+    assert !port_is_off(7500u64, 8000u64) && port_is_off(6900u64, 8000u64)
+    assert Kind.Heart.takes_power() && Kind.Acceptor.takes_power() && !Kind.EnergyCell.takes_power()
+}
+
+test "two networks on one fiber run one Passive Generator between them" {
+    let g: Grid = Grid.new()
+    for x in 0i32..5i32 {
+        assert g.place(pp(x, 0i32), Kind.Vein)
+    }
+    for x in [0i32, 4i32] {
+        assert g.place(pp(x, 1i32), Kind.Pacemaker) && g.place(pp(x, 2i32), Kind.EnergyCell)
+    }
+    assert g.place(pp(2i32, 0i32).on(FACE_EAST), Kind.Fiber)
+    assert g.graph.nets.len() == 2u64
+    turn(mut g, 10u64)
+    assert g.energy_of(0u64) == 200u64 * MILLI
+    // On their own again, each runs its own.
+    let _: Option<Kind> = g.remove(pp(2i32, 0i32).on(FACE_EAST))
+    let _: Option<Kind> = g.remove(pp(2i32, 0i32))
+    let before: u64 = g.states[0u64].energy + g.states[1u64].energy
+    turn(mut g, 10u64)
+    assert g.graph.nets.len() == 2u64 && g.states[0u64].energy + g.states[1u64].energy == before + 400u64 * MILLI
+}
+
+test "a fiber shares energy and nothing else" {
+    let g: Grid = Grid.new()
+    let _: bool = g.place(pp(0i32, 0i32), Kind.EnergyCell)
+    let _: bool = g.place(pp(1i32, 0i32), Kind.Vein)
+    let _: bool = g.place(pp(2i32, 0i32), Kind.Vein)
+    let _: bool = g.place(pp(3i32, 0i32), Kind.Drive)
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    let drive: u64 = g.graph.find(pp(3i32, 0i32)) ?? NONE
+    let _: u64 = g.slot_put(drive, 0u64, id)
+    let _: u64 = g.charge(0u64, 1000u64 * MILLI)
+    turn(mut g, 1u64)
+    assert g.graph.nets.len() == 1u64
+    assert g.place(pp(1i32, 0i32).on(FACE_EAST), Kind.Fiber)
+    assert g.graph.nets.len() == 2u64
+    let near: u64 = net_state(g, pp(0i32, 0i32))
+    let far: u64 = net_state(g, pp(3i32, 0i32))
+    assert near != far
+    assert g.states[near].ledger.cells == 0u64 && g.states[far].ledger.cells == 1u64
+    turn(mut g, 100u64)
+    // The far side holds 50 BU at most, but runs on what the near side has stored.
+    assert g.graph.online(drive)
+    assert g.states[far].energy_cap == 50u64 * MILLI
+    assert g.energy_of(far) > 700u64 * MILLI
+    assert g.energy_of(far) == g.energy_of(near)
+}
+
+test "rates and amounts read well" {
+    assert bu(8000000u64) == "8,000"
+    assert bu_rate(6000u64) == "6"
+    assert bu_rate(6500u64) == "6.5"
+}
+
+test "every cell in a Drive uses energy, a larger one more" {
+    let g: Grid = Grid.unmetered()
+    assert g.place(pp(0i32, 0i32), Kind.Heart)
+    assert g.place(pp(1i32, 0i32), Kind.Drive)
+    let drive: u64 = g.graph.find(pp(1i32, 0i32)) ?? NONE
+    let at: u64 = net_state(g, pp(0i32, 0i32))
+    let bare: u64 = g.states[at].draw
+    assert g.own_draw(drive) == 2000u64
+    // 1k, 4k, 16k, 64k and 256k, in turn.
+    let sum: u64 = 0u64
+    for (tier, uses) in [(0u8, 500u64), (1u8, 1000u64), (2u8, 1500u64), (3u8, 2000u64), (4u8, 2500u64)] {
+        let stuff: Stuff = if tier == 2u8 { Stuff.Fluids } else { Stuff.Items }
+        let id: u64 = g.new_cell(tier, stuff)
+        assert g.slot_put(drive, tier.to_u64(), id) == id
+        sum = sum + uses
+        assert g.states[at].draw == bare + sum && g.own_draw(drive) == 2000u64 + sum
+    }
+    // It is counted once, however often the networks are worked out, and gone with the cell.
+    g.rebuild()
+    assert g.states[at].draw == bare + sum
+    assert g.slot_take(drive, 4u64) != 0u64
+    assert g.states[at].draw == bare + sum - 2500u64
+    let view: u64 = g.new_view()
+    assert g.slot_put(drive, 4u64, view) == view
+    assert g.states[at].draw == bare + sum - 2500u64
+}
+
+test "the blocks of a crafting CPU, a tunnel and a Storage Monitor use what they should" {
+    for k in [Kind.Cortex, Kind.Memory1k, Kind.Memory4k, Kind.Memory16k, Kind.Memory64k, Kind.Memory256k, Kind.CoProcessor, Kind.Readout] {
+        assert k.spec().draw == 1000u64
+    }
+    assert Kind.Tunnel.spec().draw == 2000u64
+    // A sixteenth of a BU.
+    assert Kind.Dial.spec().draw == 63u64 && Kind.Till.spec().draw == 500u64
+}
+
+test "Energy Cards get more out of fuel, and Acceleration Cards burn it faster" {
+    let coal: u64 = marrow.channel_hash("minecraft:coal")
+    // Cards for energy and speed, the most it makes in a tick, and what one coal gives.
+    for (energy, speed, rate, whole) in [(0u64, 0u64, 40u64, 8000u64), (1u64, 0u64, 40u64, 12000u64), (3u64, 0u64, 40u64, 20000u64),
+        (0u64, 1u64, 60u64, 8000u64), (0u64, 3u64, 100u64, 8000u64), (1u64, 2u64, 80u64, 12000u64)]
+    {
+        let g: Grid = Grid.new()
+        assert g.place(pp(0i32, 0i32), Kind.Burner) && g.place(pp(1i32, 0i32), Kind.EnergyCell)
+        let burner: u64 = g.graph.find(pp(0i32, 0i32)) ?? NONE
+        g.graph.nodes[burner].set_cards(Upgrade.Energy, energy)
+        g.graph.nodes[burner].set_cards(Upgrade.Speed, speed)
+        assert g.fuel_add(burner, coal, 1u64) == 1u64
+        turn(mut g, 10u64)
+        assert g.states[0u64].energy == 10u64 * rate * MILLI
+        turn(mut g, 600u64)
+        // Rounding loses less than one BU.
+        assert g.states[0u64].energy / MILLI + 1u64 >= whole && g.states[0u64].energy <= whole * MILLI && g.graph.nodes[burner].burn == 0u64
+    }
+}
+
+test "a Generator burns all that a furnace burns, and leaves the bucket of its lava in the slot" {
+    let fuels: Map<u64, u64> = fuel_table()
+    let ticks: u64 = 0u64
+    for item in fuels.keys() {
+        ticks = ticks + (fuels.lookup(item) ?? 0u64)
+    }
+    // As the game's own list of item components has it.
+    assert fuels.len() == 347u64 && ticks == 144173u64
+
+    let g: Grid = Grid.new()
+    let id: fn(str) -> u64 = |name: str| -> u64 { marrow.channel_hash("minecraft:${name}") }
+    let (lava, bucket): (u64, u64) = (id("lava_bucket"), id("bucket"))
+    g.crafts.sizes.insert(lava, 1u64)
+    let _: bool = g.place(pp(0i32, 0i32), Kind.Burner)
+    let _: bool = g.place(pp(1i32, 0i32), Kind.EnergyCell)
+    let burner: u64 = g.graph.find(pp(0i32, 0i32)) ?? NONE
+    assert g.fuel_add(burner, id("stone"), 1u64) == 0u64 && g.fuel_add(burner, bucket, 1u64) == 0u64
+    // One bucket is all the slot holds, as a slot of a furnace does.
+    assert g.fuel_add(burner, lava, 3u64) == 1u64 && g.fuel_waiting(burner) == 1u64
+    turn(mut g, 10u64)
+    assert g.graph.nodes[burner].fuel_item == bucket && g.graph.nodes[burner].fuel_count == 1u64
+    // The bucket is in the way of more, and does not burn, until it is taken out.
+    assert g.fuel_waiting(burner) == 0u64 && g.fuel_add(burner, lava, 1u64) == 0u64
+    turn(mut g, 2500u64)
+    assert g.states[0u64].energy == 100000u64 * MILLI && g.graph.nodes[burner].burn == 0u64
+    assert g.fuel_take(burner) == Stack { item: bucket, count: 1u64 } && g.fuel_add(burner, lava, 1u64) == 1u64
+}
+
+test "how long the energy lasts is told only when it runs out within a day" {
+    let g: Grid = Grid.new()
+    assert g.place(pp(0i32, 0i32), Kind.Heart)
+    let _: u64 = g.charge(0u64, 8000u64 * MILLI)
+    assert g.power_left(0u64) is .None
+    // 100 BU a second out of 8,000.
+    g.states[0u64].meter.spent.push(100u64 * MILLI)
+    g.states[0u64].meter.made.push(0u64)
+    assert g.power_left(0u64) is .Some(80u64)
+    // It gets nearly all of it back: that would be 22 hours, and then 220.
+    let nearly: Grid = Grid.new()
+    assert nearly.place(pp(0i32, 0i32), Kind.Heart)
+    let _: u64 = nearly.charge(0u64, 8000u64 * MILLI)
+    nearly.states[0u64].meter.spent.push(100u64 * MILLI)
+    nearly.states[0u64].meter.made.push(100u64 * MILLI - 100u64)
+    assert nearly.power_left(0u64) is .Some(80000u64)
+    nearly.states[0u64].meter.made.push(100u64 * MILLI)
+    nearly.states[0u64].meter.spent.push(100u64 * MILLI)
+    nearly.states[0u64].meter.made.push(100u64 * MILLI)
+    nearly.states[0u64].meter.spent.push(100u64 * MILLI)
+    assert nearly.power_left(0u64) is .None
+}

@@ -1,0 +1,247 @@
+namespace bloodnet
+
+priv const BUS_H: f32 = 220.0f32
+/// Filter slots in a row, and rows shown at once.
+priv const BUS_ROW: u64 = 9u64
+priv const BUS_ROWS: u64 = 2u64
+/// Filter slots shown at once.
+pub const FILTER_SHOWN: u64 = BUS_ROW * BUS_ROWS
+/// Width of a button for a setting, and how far apart they are, one below the other.
+priv const CHOICE_W: f32 = 62.0f32
+priv const CHOICE_STEP: f32 = 15.0f32
+
+/// What the bus at `node` is doing, or why it does nothing, in one or two short sentences.
+pub fn Grid.bus_text(g: Grid, node: u64, names: Names) -> str {
+    let inward: bool = g.graph.nodes[node].kind == Kind.Intake
+    let item: u64 = g.graph.nodes[node].bus.item
+    let name: str = names.label(item)
+    match g.graph.nodes[node].bus.note {
+        .Fresh => "Looking at what is in front of it.",
+        .Shut => match g.graph.nodes[node].gate.when {
+            .WithoutSignal => "Waits for redstone to go off.",
+            .OncePerPulse => "Waits for the next redstone pulse.",
+            .Always | .WithSignal => "Waits for redstone to come on.",
+        },
+        .Alone => "Nothing to work with in front of it. Put a chest, a machine or a tank against it.",
+        .Unset => "Set what it should send: click an item below.",
+        .NothingThere => if g.graph.nodes[node].bus.is_open() { "What it faces is empty." } else if g.graph.nodes[node].upgrades.has(Upgrade.Inverter) { "What it faces holds nothing else." } else { "What it faces holds none of these." },
+        .Marked => "What is left cannot be stored: a storage cell that is not empty, or an item with too much data.",
+        .Sealed => "Nobody has opened this chest yet. Open it once, and the bus can use it.",
+        .NoneInStock => "The network has no ${name}.",
+        .NoPattern => "The network has no ${name} and no pattern for it. Put one into a Pattern Provider.",
+        .NoParts => {
+            let lacks: u64 = 0u64
+            for e in g.crafts.wishes {
+                if e.pos == g.graph.nodes[node].pos && e.item == item {
+                    lacks = e.lacks
+                }
+            }
+            if lacks == 0u64 { "The network cannot make ${name} right now." } else { "To make ${name}, the network needs ${names.label(lacks)}." }
+        }
+        .NoCpu => "Every crafting CPU is busy or too small to make ${name}.",
+        .Crafting => "Waits for ${name}, which is being made.",
+        .NetworkFull => "No cell has room for ${name} or is set to take it.",
+        .Refused => "What it faces is full or does not take ${name}.",
+        .Tired => "The network has too little energy to move ${name}.",
+        .Moving => {
+            let each: u64 = g.graph.nodes[node].bus.moved * TICKS_PER_SECOND / g.graph.tuning.bus_every()
+            let much: str = if g.stuff_of(item) == Stuff.Fluids { "${group(each * FLUID_PER_ITEM)} mB" } else { group(each) }
+            "${if inward { "Taking in" } else { "Sending" }} ${name}, ${much} a second."
+        }
+    }
+}
+
+/// The colour that goes with a note.
+priv fn note_color(n: BusNote) -> u32 {
+    match n {
+        .Moving | .Crafting => UI_OK,
+        .Fresh | .Shut | .NothingThere | .NoneInStock => UI_DIM,
+        .Alone | .Unset | .Marked | .Sealed | .NoPattern | .NoParts | .NoCpu | .NetworkFull | .Refused | .Tired => UI_WARN,
+    }
+}
+
+/// What the filter of the bus at `node` means as it is set now.
+priv fn filter_text(g: Grid, node: u64) -> str {
+    let open: bool = g.graph.nodes[node].bus.is_open()
+    if g.graph.nodes[node].kind == Kind.Intake {
+        if open { "Takes everything" } else if g.graph.nodes[node].upgrades.has(Upgrade.Inverter) { "Takes all but these" } else { "Takes only these" }
+    } else {
+        if open { "Sends nothing yet" } else if g.graph.nodes[node].crafts_only() { "Crafts these and sends them" } else {
+            match g.graph.nodes[node].bus.order {
+                .First => "Sends these, the first one first",
+                .Turns => "Sends these, taking turns",
+                .Random => "Sends these, picked at random",
+            }
+        }
+    }
+}
+
+/// The filter slots of the bus at `node`, two rows at a time, in the columns of the inventory. The
+/// scrollbar hangs on the right of the panel.
+pub fn draw_filter(mut live: Live, th: kit_vanilla.VanillaTheme, node: u64, x: f32, y: f32) needs { marrow.Ui } {
+    let slots: u64 = live.grid.graph.nodes[node].bus.list.len()
+    let rows: u64 = (slots + BUS_ROW - 1u64) / BUS_ROW
+    let view: marrow.Rect = marrow.rect(x, y, 162.0f32, BUS_ROWS.to_f32() * 18.0f32)
+    let first: u64 = 0u64
+    if rows > BUS_ROWS {
+        let tall: f32 = rows.to_f32() * 18.0f32
+        let off: f32 = marrow.Ui.scroll_offset("bloodnet.bus.rows", view, tall, view.h, 18.0f32)
+        let dragged: f32 = kit_vanilla.mc_scrollbar_sdk(th, "bloodnet.bus.bar", marrow.rect(x + GAME_W - GAME_SLOTS + 2.0f32, y, 6.0f32, view.h), view.h, tall, off)
+        if dragged != off {
+            marrow.Ui.set_scroll_offset("bloodnet.bus.rows", dragged)
+            off = dragged
+        }
+        first = least(((off + 9.0f32) / 18.0f32).to_u64(), rows - BUS_ROWS)
+    }
+    for k in 0u64..BUS_ROWS * BUS_ROW {
+        let i: u64 = first * BUS_ROW + k
+        if i >= slots {
+            break
+        }
+        let item: u64 = live.grid.graph.nodes[node].bus.list[i]
+        let r: marrow.Rect = marrow.rect(x + (k % BUS_ROW).to_f32() * 18.0f32, y + (k / BUS_ROW).to_f32() * 18.0f32, 18.0f32, 18.0f32)
+        let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "bloodnet.bus.slot.${k}", live.grid.show(live.catalog.icon_of(item), 1u64), marrow.SLOT_FLAG_DARK, r)
+        if live.bus_slot == i {
+            marrow.Ui.surface(r, ui_fill(0u32, UI_ACCENT))
+        }
+        if item == 0u64 && marrow.Ui.hit_test(r) {
+            ui_tip("bloodnet.bus.tip", "Click an item in your inventory to add it\nRight-click a full bucket there for its fluid")
+        }
+        if item != 0u64 && live.grid.stuff_of(item) == Stuff.Fluids {
+            ui_rect(r.x + 2.0f32, r.y + 15.0f32, 14.0f32, 1.0f32, 0x4AA3DFFFu32)
+        }
+        if act is .PickupAll | .PickupHalf | .QuickMove {
+            live.bus_slot = i
+            if live.grid.graph.nodes[node].bus.clear(i) {
+                live.dirty = true
+            }
+        }
+    }
+}
+
+/// A button that goes on to the next choice of a setting. `word` is the choice made now, and `tip`
+/// says what it means. Returns true when it was clicked.
+pub fn choice(th: kit_vanilla.VanillaTheme, id: str, word: str, tip: str, x: f32, y: f32) -> bool needs { marrow.Ui } {
+    let r: marrow.Rect = marrow.rect(x, y, CHOICE_W, 13.0f32)
+    let hit: bool = kit_vanilla.mc_button_sdk(th, id, word, true, r)
+    if marrow.Ui.hit_test(r) {
+        ui_tip("${id}.tip", tip)
+    }
+    hit
+}
+
+/// `choice` number `i` of the column on the left of a panel that starts at `ox`, `oy`.
+pub fn side_choice(th: kit_vanilla.VanillaTheme, id: str, word: str, tip: str, ox: f32, oy: f32, i: u64) -> bool needs { marrow.Ui } {
+    choice(th, id, word, tip, ox - CHOICE_W - 2.0f32, oy + 2.0f32 + i.to_f32() * CHOICE_STEP)
+}
+
+/// The settings of the bus at `node`, and those its cards bring with them.
+priv fn draw_choices(mut live: Live, th: kit_vanilla.VanillaTheme, node: u64, ox: f32, oy: f32) needs { marrow.Ui } {
+    let count: u64 = 0u64
+    let cards: Upgrades = live.grid.graph.nodes[node].upgrades
+    if cards.has(Upgrade.Redstone) {
+        let when: When = live.grid.graph.nodes[node].gate.when
+        if side_choice(th, "bloodnet.bus.when", when.word(), "Redstone Card\n${when.text()}", ox, oy, 0u64) {
+            let next: When = When.from_code((when.code() + 1u8) % all_whens().len().to_u8())
+            live.grid.graph.nodes[node].gate.set(next)
+            live.grid.graph.nodes[node].bus.stir()
+            live.dirty = true
+        }
+        count = count + 1u64
+    }
+    if cards.has(Upgrade.Fuzzy) {
+        let wear: Wear = live.grid.graph.nodes[node].wear
+        if side_choice(th, "bloodnet.bus.wear", wear.word(), "Fuzzy Card\n${wear.text()}", ox, oy, count) {
+            live.grid.graph.nodes[node].wear = wear.next()
+            live.grid.graph.nodes[node].bus.stir()
+            live.dirty = true
+        }
+        count = count + 1u64
+    }
+    if live.grid.graph.nodes[node].kind == Kind.Outlet {
+        let order: Rota = live.grid.graph.nodes[node].bus.order
+        if side_choice(th, "bloodnet.bus.order", order.word(), order.text(), ox, oy, count) {
+            live.grid.graph.nodes[node].bus.order = Rota.from_code((order.code() + 1u8) % all_rotas().len().to_u8())
+            live.grid.graph.nodes[node].bus.next = 0u64
+            live.dirty = true
+        }
+        count = count + 1u64
+    }
+    if cards.has(Upgrade.Crafting) {
+        let only: bool = live.grid.graph.nodes[node].bus.craft_only
+        let tip: str = if only { "Leaves the stock alone and sends only what it had crafted" } else { "Sends what is in stock, and crafts more when there is none" }
+        if side_choice(th, "bloodnet.bus.craft", if only { "Craft only" } else { "Stock first" }, "Crafting Card\n${tip}", ox, oy, count) {
+            live.grid.graph.nodes[node].bus.craft_only = !only
+            live.grid.graph.nodes[node].bus.stir()
+            live.dirty = true
+        }
+    }
+}
+
+/// The Import and Export Bus screen: the filter, the cards, what the bus is doing and why, and the
+/// player's inventory to set the filter from. Only cards leave the inventory.
+pub fn draw_bus(mut live: Live) needs { marrow.Ui } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else {
+        live.want_close = true
+        return
+    }
+    if !live.grid.graph.nodes[node].kind.is_bus() {
+        live.want_close = true
+        return
+    }
+    let (ox, oy): (f32, f32) = ui_slim(th, "bloodnet.bus", live.grid.graph.nodes[node].kind.label(), BUS_H)
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.close", "Done", true, marrow.rect(ox + GAME_W - 46.0f32, oy + 3.0f32, 38.0f32, 13.0f32)) {
+        live.want_close = true
+    }
+    let x: f32 = ox + GAME_SLOTS
+    ui_text("bloodnet.bus.filter", filter_text(live.grid, node), x, oy + 18.0f32, UI_TEXT)
+    draw_filter(mut live, th, node, x, oy + 28.0f32)
+    draw_side_cards(mut live, node, ox, oy)
+    let online: bool = live.grid.graph.online(node)
+    let note: BusNote = live.grid.graph.nodes[node].bus.note
+    let doing: str = if online { live.grid.bus_text(node, live.names) } else { live.grid.offline_text(node) }
+    let color: u32 = if online { note_color(note) } else { UI_BAD }
+    // What it faces and what it does there, or what stops the whole network.
+    let lines: u64 = 5u64
+    let wide: f32 = LIST_W
+    let tall: f32 = lines.to_f32() * UI_ROW + 6.0f32
+    marrow.Ui.surface(marrow.rect(x, oy + 67.0f32, wide, tall), ui_fill(UI_WELL, UI_LINE))
+    ui_rect(x, oy + 67.0f32, 2.0f32, tall, color)
+    let at: f32 = oy + 71.0f32
+    if online {
+        let faces: str = live.grid.graph.nodes[node].bus.faces.clone()
+        ui_text("bloodnet.bus.faces", if faces.len() == 0u64 { "Faces nothing" } else { "Faces: ${faces}" }, x + 6.0f32, at, UI_DIM)
+        at = at + UI_ROW
+    }
+    let _: f32 = ui_paragraph("bloodnet.bus.doing", doing, x + 6.0f32, at, wide - 10.0f32, if online { 4u64 } else { lines }, if online && note == BusNote.Moving { UI_TEXT } else { color })
+    draw_choices(mut live, th, node, ox, oy)
+    let (slot, act): (i32, marrow.SlotAction) = live.draw_bag(th, x, oy + 125.0f32)
+    if slot >= 0i32 && act is .PickupAll | .PickupHalf | .QuickMove {
+        live.pick_filter(node, slot.to_u64(), act is .PickupHalf)
+    }
+}
+
+/// A click on inventory slot `at` while the screen of the bus at `node` is open: a card goes into the
+/// bus, anything else into its filter. With the right button a full bucket stands for its fluid.
+pub fn Live.pick_filter(mut live: Live, node: u64, at: u64, right: bool) {
+    if at >= live.inv.len() || live.inv[at].item == 0u64 {
+        return
+    }
+    let item: u64 = live.inv[at].item
+    // With a filter slot picked, a card can be put into the filter like any other item.
+    if live.bus_slot == NONE && live.offer_cards(node, at, right) {
+        return
+    }
+    let fluid: u64 = if right { live.catalog.fluid_of_bucket(item) } else { 0u64 }
+    if fluid != 0u64 {
+        live.grid.fluids.insert(fluid, true)
+    }
+    let slot_now: u64 = live.grid.graph.nodes[node].bus.set(live.bus_slot, if fluid != 0u64 { fluid } else { item })
+    if slot_now == NONE {
+        live.say("All ${live.grid.graph.nodes[node].bus.list.len()} filter slots are in use. Click one to empty it.")
+        return
+    }
+    live.bus_slot = NONE
+    live.dirty = true
+}

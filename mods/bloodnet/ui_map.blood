@@ -1,0 +1,779 @@
+namespace bloodnet
+
+// The analyser's map: the network as it lies in the world, coloured by the chosen layer, over a strip
+// with what the colours mean and how to look at it.
+
+/// The map's window on the screen, and how the map lies in it.
+@derive(Copy)
+pub struct MapFrame {
+    pub r: marrow.Rect
+    /// The middle of the window, and the point of the map that is there.
+    pub mx: f32
+    pub my: f32
+    pub cu: f32
+    pub cv: f32
+    /// Interface pixels to a block.
+    pub span: f32
+}
+
+/// Where a point of the map is on the screen, between two interface pixels.
+pub fn MapFrame.x(f: MapFrame, u: f32) -> f32 {
+    ((u - f.cu) * f.span + f.mx + 0.5f32).floor()
+}
+
+pub fn MapFrame.y(f: MapFrame, v: f32) -> f32 {
+    ((v - f.cv) * f.span + f.my + 0.5f32).floor()
+}
+
+/// How thick a cable is drawn.
+priv fn cable_width(p: Pixels, wide: u8, span: f32) -> f32 {
+    let base: f32 = if wide <= 1u8 { 0.6f32 } else if wide == 2u8 { 1.3f32 } else { 2.6f32 }
+    let near: f32 = if span < 4.0f32 { 0.5f32 } else if span < 12.0f32 { 1.0f32 } else if span < 24.0f32 { 1.5f32 } else { 2.0f32 }
+    p.stroke(base * near)
+}
+
+/// How large a device's sign is drawn; 0 when there is only room for a dot.
+priv fn sign_size(span: f32) -> u64 {
+    if span >= 24.0f32 { 16u64 } else if span >= 16.0f32 { 12u64 } else if span >= 8.0f32 { 8u64 } else { 0u64 }
+}
+
+/// The map, and the strip under it.
+pub fn draw_map_page(mut live: Live, r: marrow.Rect, m: Mouse) needs { marrow.Core, marrow.Ui } {
+    let box: marrow.Rect = marrow.rect(r.x, r.y, r.w, r.h - AN_ROW)
+    live.analyser.sheet.update(live.scan, live.analyser.view, live.analyser.layer)
+    // What is on the screen stays where it is when the panel opens or closes beside the map.
+    let mid: f32 = (box.x + box.w * 0.5f32).floor()
+    if live.analyser.mid != mid {
+        if live.analyser.mid != 0.0f32 {
+            live.analyser.cu = live.analyser.cu + (mid - live.analyser.mid) / live.analyser.span()
+        }
+        live.analyser.mid = mid
+        live.analyser.want_see = true
+    }
+    if live.analyser.want_fit {
+        live.analyser.want_fit = false
+        live.analyser.fit(box.w, box.h)
+    }
+    if live.analyser.want_show || live.analyser.want_see {
+        let show: bool = live.analyser.want_show
+        live.analyser.want_show = false
+        live.analyser.want_see = false
+        if live.analyser.picked is .Some(pos) {
+            if live.scan.at.lookup(pos) is .Some(i) {
+                let at: Place = live.analyser.sheet.places[i]
+                if show {
+                    live.analyser.bring(at, box.w, box.h)
+                } else {
+                    live.analyser.nudge(at, box.w, box.h)
+                }
+            }
+        }
+    }
+    live.analyser.steer(live.scan, box, m)
+    draw_map(live, box, m)
+    draw_strip(mut live, marrow.rect(r.x, r.y + r.h - AN_ROW, r.w, AN_ROW))
+}
+
+/// Moves the map as little as it takes to have `p` in good view.
+pub fn Analyser.nudge(mut a: Analyser, p: Place, w: f32, h: f32) {
+    let span: f32 = a.span()
+    let (x, y): (f32, f32) = ((p.u - a.cu) * span, (p.v - a.cv) * span)
+    let (rx, ry): (f32, f32) = (w * 0.5f32 - 24.0f32, h * 0.5f32 - 24.0f32)
+    a.cu = a.cu + (if x > rx { x - rx } else if x < -rx { x + rx } else { 0.0f32 }) / span
+    a.cv = a.cv + (if y > ry { y - ry } else if y < -ry { y + ry } else { 0.0f32 }) / span
+}
+
+/// Moves the map to `p`, close enough to read. It stays as it is when `p` is in good view already.
+pub fn Analyser.bring(mut a: Analyser, p: Place, w: f32, h: f32) {
+    let x: f32 = (p.u - a.cu) * a.span()
+    let y: f32 = (p.v - a.cv) * a.span()
+    if a.zoom >= SHOW_ZOOM && x.abs() < w * 0.5f32 - 16.0f32 && y.abs() < h * 0.5f32 - 16.0f32 {
+        return
+    }
+    a.cu = p.u
+    a.cv = p.v
+    a.zoom = most(a.zoom, SHOW_ZOOM)
+}
+
+/// Moves, zooms and selects with the mouse.
+priv fn Analyser.steer(mut a: Analyser, s: Scan, box: marrow.Rect, m: Mouse) needs { marrow.Ui } {
+    let hit: marrow.Interaction = marrow.Ui.sense("bloodnet.an.map", marrow.UiRole.Region, "Map of the network", box)
+    let mx: f32 = (box.x + box.w * 0.5f32).floor()
+    let my: f32 = (box.y + box.h * 0.5f32).floor()
+    if hit.hovered && m.wheel != 0.0f32 {
+        a.zoom_by(if m.wheel > 0.0f32 { 1i32 } else { -1i32 }, m.x - mx, m.y - my)
+    }
+    let let_go: bool = false
+    if a.grab is .Some(g) {
+        let dx: f32 = m.x - g.mx
+        let dy: f32 = m.y - g.my
+        if m.down {
+            a.dragged = a.dragged || dx * dx + dy * dy > 6.0f32
+            if a.dragged {
+                a.cu = g.cu - dx / a.span()
+                a.cv = g.cv - dy / a.span()
+            }
+        } else {
+            let_go = !a.dragged
+            a.grab = .None
+        }
+    } else if hit.hovered && m.down {
+        a.grab = .Some(Grab { mx: m.x, my: m.y, cu: a.cu, cv: a.cv })
+        a.dragged = false
+    } else if hit.clicked {
+        let_go = true
+    }
+    if let_go {
+        let reach: f32 = 6.0f32 / a.span()
+        a.pick(s, a.cu + (m.x - mx) / a.span(), a.cv + (m.y - my) / a.span(), if reach > 0.55f32 { reach } else { 0.55f32 })
+    }
+}
+
+/// Faint lines where chunks meet, so that the map can be matched to the world.
+priv fn draw_chunks(a: Analyser, s: Scan, f: MapFrame) needs { marrow.Ui } {
+    if a.view == View.Tree || f.span < 2.0f32 {
+        return
+    }
+    let zero: Pos = s.spots[s.root].pos
+    let one: f32 = a.pixels.one()
+    let (over, down): (i32, i32) = match a.view {
+        .Top | .Tree => (zero.x, zero.z),
+        .South => (zero.x, 0i32 - zero.y),
+        .East => (0i32 - zero.z, 0i32 - zero.y),
+    }
+    // Lines lie between blocks, half a block before the first one of a chunk.
+    let turned: bool = a.view == View.East
+    let u: i32 = ((f.cu - f.r.w * 0.5f32 / f.span).floor().to_i32() + over) / 16i32 * 16i32 - 16i32 - over
+    while f.x(u.to_f32()) < f.r.x + f.r.w {
+        ink(f.x(u.to_f32() + (if turned { 0.5f32 } else { -0.5f32 })), f.r.y, one, f.r.h, 0x171B24FFu32)
+        u = u + 16i32
+    }
+    let v: i32 = ((f.cv - f.r.h * 0.5f32 / f.span).floor().to_i32() + down) / 16i32 * 16i32 - 16i32 - down
+    while f.y(v.to_f32()) < f.r.y + f.r.h {
+        ink(f.r.x, f.y(v.to_f32() + (if a.view == View.Top { -0.5f32 } else { 0.5f32 })), f.r.w, one, 0x171B24FFu32)
+        v = v + 16i32
+    }
+}
+
+priv fn draw_map(live: Live, box: marrow.Rect, m: Mouse) needs { marrow.Core, marrow.Ui } {
+    let f: MapFrame = MapFrame {
+        r: box, mx: (box.x + box.w * 0.5f32).floor(), my: (box.y + box.h * 0.5f32).floor()
+        cu: live.analyser.cu, cv: live.analyser.cv, span: live.analyser.span()
+    }
+    marrow.Ui.push_clip(box)
+    draw_chunks(live.analyser, live.scan, f)
+    draw_runs(live.analyser, live.scan, f)
+    if live.analyser.layer == Layer.Traffic {
+        draw_flow(live.analyser, live.scan, f, marrow.Core.wall_time_ns())
+    }
+    draw_spots(live.analyser, live.scan, f)
+    draw_labels(live.grid, live.analyser, live.scan, f)
+    if live.analyser.picked is .Some(pos) {
+        draw_picked(live.analyser, live.scan, f, pos)
+    }
+    marrow.Ui.pop_clip()
+    if marrow.Ui.hit_test(box) && !live.analyser.dragged {
+        let reach: f32 = 5.0f32 / f.span
+        let under: Vec<u64> = live.analyser.sheet.near(live.scan, f.cu + (m.x - f.mx) / f.span, f.cv + (m.y - f.my) / f.span, if reach > 0.55f32 { reach } else { 0.55f32 })
+        if !under.is_empty() {
+            draw_hover(live, f, m, under)
+        }
+    }
+}
+
+priv fn draw_runs(a: Analyser, s: Scan, f: MapFrame) needs { marrow.Ui } {
+    let left: f32 = f.r.x - 4.0f32
+    let right: f32 = f.r.x + f.r.w + 4.0f32
+    let top: f32 = f.r.y - 4.0f32
+    let low: f32 = f.r.y + f.r.h + 4.0f32
+    for run in a.sheet.runs {
+        let x0: f32 = f.x(run.u0)
+        let y0: f32 = f.y(run.v0)
+        let x1: f32 = f.x(run.u1)
+        let y1: f32 = f.y(run.v1)
+        if x1 < left || x0 > right || y1 < top || y0 > low {
+            continue
+        }
+        let t: f32 = cable_width(a.pixels, run.wide, f.span)
+        let h: f32 = t * 0.5f32
+        if run.hop {
+            // Dashes, since there is no cable here. Only those that can be seen are drawn.
+            let flat: bool = y0 == y1
+            let from: f32 = if flat { left - x0 } else { top - y0 }
+            let to: f32 = if flat { x1.min(right) - x0 } else { y1.min(low) - y0 }
+            let d: f32 = if from > 0.0f32 { (from / 6.0f32).floor() * 6.0f32 } else { 0.0f32 }
+            while d < to {
+                let long: f32 = (to - d).min(3.0f32)
+                if flat { ink(x0 + d, y0 - h, long, t, run.rgba) } else { ink(x0 - h, y0 + d, t, long, run.rgba) }
+                d = d + 6.0f32
+            }
+            continue
+        }
+        if y0 == y1 {
+            ink(x0 - h, y0 - h, x1 - x0 + t, t, run.rgba)
+        } else {
+            ink(x0 - h, y0 - h, t, y1 - y0 + t, run.rgba)
+        }
+    }
+    let _: bool = s.ready
+}
+
+/// Dots that run along the cables the way the items go, faster where more moves.
+priv fn draw_flow(a: Analyser, s: Scan, f: MapFrame, now_ns: u64) needs { marrow.Ui } {
+    if f.span < 3.0f32 || s.most_flow == 0u64 {
+        return
+    }
+    let secs: f32 = ((now_ns / 1000000u64) % 1000000u64).to_f32() / 1000.0f32
+    let size: f32 = a.pixels.stroke(1.0f32)
+    let apart: f32 = 14.0f32
+    let budget: u64 = 400u64
+    for run in a.sheet.runs {
+        for way in 0u8..2u8 {
+            let flow: u64 = if way == 0u8 { run.along } else { run.against }
+            if flow == 0u64 {
+                continue
+            }
+            let x0: f32 = f.x(run.u0)
+            let y0: f32 = f.y(run.v0)
+            let x1: f32 = f.x(run.u1)
+            let y1: f32 = f.y(run.v1)
+            if x1 < f.r.x || x0 > f.r.x + f.r.w || y1 < f.r.y || y0 > f.r.y + f.r.h {
+                continue
+            }
+            let flat: bool = y0 == y1
+            let len: f32 = if flat { x1 - x0 } else { y1 - y0 }
+            let speed: f32 = 8.0f32 + 22.0f32 * std.f32.sqrt(flow.to_f32() / s.most_flow.to_f32())
+            let gone: f32 = secs * speed
+            let first: f32 = gone - (gone / apart).floor() * apart
+            // Two ways on one cable keep to their own side of it.
+            let aside: f32 = if run.along > 0u64 && run.against > 0u64 { if way == 0u8 { -1.0f32 } else { 1.0f32 } } else { 0.0f32 }
+            let d: f32 = first
+            while d < len && budget > 0u64 {
+                budget = budget - 1u64
+                // Bright in front and fading behind, so that a still picture shows the way too.
+                for part in 0u64..4u64 {
+                    let back: f32 = d - part.to_f32() * size
+                    if back < 0.0f32 {
+                        break
+                    }
+                    let at: f32 = if way == 0u8 { back } else { len - back }
+                    let x: f32 = (if flat { x0 + at } else { x0 + aside }) - size * 0.5f32
+                    let y: f32 = (if flat { y0 + aside } else { y0 + at }) - size * 0.5f32
+                    ink(x, y, size, size, [0xFFFFFFFFu32, 0xFFFFFFA0u32, 0xFFFFFF60u32, 0xFFFFFF30u32][part])
+                }
+                d = d + apart
+            }
+        }
+    }
+}
+
+/// The parts of the map that are taken already, so that labels cover neither devices nor each other.
+pub struct Taken {
+    pub r: marrow.Rect
+    pub spaces: Vec<marrow.Rect>
+}
+
+/// Takes a space if it is free and inside the map.
+pub fn Taken.claim(mut t: Taken, x: f32, y: f32, w: f32, h: f32) -> bool {
+    if x < t.r.x + 1.0f32 || y < t.r.y + 1.0f32 || x + w > t.r.x + t.r.w - 1.0f32 || y + h > t.r.y + t.r.h - 1.0f32 {
+        return false
+    }
+    for s in t.spaces {
+        if x < s.x + s.w && x + w > s.x && y < s.y + s.h && y + h > s.y {
+            return false
+        }
+    }
+    t.spaces.push(marrow.rect(x, y, w, h))
+    true
+}
+
+/// The larger of two lengths.
+pub fn most_of(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// Writes on the map: the name of the root, then what the layer has to say about cables and
+/// devices, the most important first, wherever there is room.
+priv fn draw_labels(g: Grid, a: Analyser, s: Scan, f: MapFrame) needs { marrow.Ui } {
+    let sign: f32 = sign_size(f.span).to_f32()
+    let half: f32 = if sign > 0.0f32 { sign * 0.5f32 + 1.0f32 } else { 1.0f32 }
+    let t: Taken = Taken { r: f.r, spaces: Vec.new<marrow.Rect>() }
+    for i in 0u64..s.spots.len() {
+        if s.spots[i].kind.is_cable() {
+            continue
+        }
+        let x: f32 = f.x(a.sheet.places[i].u)
+        let y: f32 = f.y(a.sheet.places[i].v)
+        if x > f.r.x - 16.0f32 && x < f.r.x + f.r.w + 16.0f32 && y > f.r.y - 16.0f32 && y < f.r.y + f.r.h + 16.0f32 {
+            let own: f32 = if i == s.root { most_of(half, 6.0f32) } else { half }
+            t.spaces.push(marrow.rect(x - own, y - own, own * 2.0f32, own * 2.0f32))
+            if alarm(a.layer, s.spots[i]) is .Some(_) {
+                let (bx, by): (f32, f32) = badge_at(x, y, f.span)
+                t.spaces.push(marrow.rect(bx, by, 8.0f32, 8.0f32))
+            }
+        }
+    }
+    if a.picked is .Some(pos) {
+        if s.at.lookup(pos) is .Some(i) {
+            t.spaces.push(marrow.rect(f.x(a.sheet.places[i].u) - half - 3.0f32, f.y(a.sheet.places[i].v) - half - 3.0f32, half * 2.0f32 + 6.0f32, half * 2.0f32 + 6.0f32))
+        }
+    }
+    draw_root_name(a, s, f, mut t)
+    if a.layer is .Traffic | .Channels {
+        draw_loads(g, a, s, f, mut t)
+    } else {
+        draw_captions(a, s, f, half, mut t)
+    }
+}
+
+/// What the stretches carry, written on them, the busiest first for as long as there is room.
+priv fn draw_loads(g: Grid, a: Analyser, s: Scan, f: MapFrame, mut t: Taken) needs { marrow.Ui } {
+    let sm: f32 = a.pixels.small()
+    let moving: bool = a.layer == Layer.Traffic
+    let best: Vec<Run> = Vec.new<Run>()
+    for run in a.sheet.runs {
+        if if moving { run.along + run.against > 0u64 && run.item != 0u64 } else { run.channels > 0u64 } {
+            best.push(run)
+        }
+    }
+    if moving {
+        best.sort_by { (x: Run, y: Run) -> std.Ordering => (y.along + y.against).cmp(x.along + x.against) }
+    } else {
+        best.sort_by { (x: Run, y: Run) -> std.Ordering => (y.channels * 1000u64 / most(y.limit, 1u64)).cmp(x.channels * 1000u64 / most(x.limit, 1u64)) }
+    }
+    let count: u64 = 0u64
+    for run in best {
+        if count >= (if moving { 10u64 } else { 30u64 }) {
+            break
+        }
+        let x0: f32 = f.x(run.u0)
+        let y0: f32 = f.y(run.v0)
+        let x1: f32 = f.x(run.u1)
+        let y1: f32 = f.y(run.v1)
+        let full: bool = !moving && at_limit(run.channels, run.limit)
+        let text: str = if moving { "${rate_text(run.along + run.against)}/s" } else { if run.limit == 0u64 { "${run.channels}" } else { "${run.channels}/${run.limit}" } }
+        let left: f32 = if moving { 11.0f32 } else { 2.0f32 }
+        let w: f32 = ink_width(text, sm).ceil() + left + 2.0f32
+        // On a line that is too short for it the label goes beside the line. From afar only the
+        // busiest and the full get that much room; the limit is left out of the others.
+        let flat: bool = y0 == y1
+        let fits: bool = if flat { x1 - x0 >= w + 4.0f32 } else { y1 - y0 >= 16.0f32 }
+        if !fits && !full && (if moving { count >= 3u64 } else { f.span < 12.0f32 }) {
+            text = "${run.channels}"
+            w = ink_width(text, sm).ceil() + 4.0f32
+            fits = flat && !moving && x1 - x0 >= w + 2.0f32
+            if !fits {
+                continue
+            }
+        }
+        for (at, aside) in (if fits { [(0.5f32, 0.0f32), (0.3f32, 0.0f32), (0.7f32, 0.0f32), (0.15f32, 0.0f32), (0.85f32, 0.0f32)] } else { [(0.5f32, 1.0f32), (0.5f32, -1.0f32), (0.0f32, 1.0f32), (1.0f32, 1.0f32), (0.0f32, -1.0f32)] }) {
+            let x: f32 = (x0 + (x1 - x0) * at + (if flat { 0.0f32 } else { aside * (w * 0.5f32 + 3.0f32) }) - w * 0.5f32).floor()
+            let y: f32 = (y0 + (y1 - y0) * at + (if flat { aside * 8.0f32 } else { 0.0f32 })).floor() - 5.0f32
+            if fits && ((flat && (x < x0 || x + w > x1)) || (!flat && (y < y0 || y + 10.0f32 > y1))) {
+                continue
+            }
+            if !t.claim(x, y, w, 10.0f32) {
+                continue
+            }
+            ink_plate(x, y, w, 10.0f32, if full { 0x33280FF5u32 } else { 0x161A23F2u32 })
+            if moving {
+                marrow.Ui.item("bloodnet.an.load.${count}", g.show(run.item, 1u64), marrow.rect(x + 2.0f32, y + 1.0f32, 8.0f32, 8.0f32))
+            }
+            ink_text(text, x + left, y + 3.0f32, sm, if full { LAY_WARN } else { INK_TEXT })
+            count = count + 1u64
+            break
+        }
+    }
+}
+
+/// The cables that can be seen, as they lie on the screen.
+pub fn Analyser.lines(a: Analyser, f: MapFrame) -> Vec<marrow.Rect> {
+    let out: Vec<marrow.Rect> = Vec.new<marrow.Rect>()
+    for run in a.sheet.runs {
+        let r: marrow.Rect = marrow.rect(f.x(run.u0), f.y(run.v0), f.x(run.u1) - f.x(run.u0), f.y(run.v1) - f.y(run.v0))
+        if r.x + r.w >= f.r.x && r.x <= f.r.x + f.r.w && r.y + r.h >= f.r.y && r.y <= f.r.y + f.r.h {
+            out.push(r)
+        }
+    }
+    out
+}
+
+/// Whether one of the lines runs through this space.
+pub fn crosses(lines: Vec<marrow.Rect>, x: f32, y: f32, w: f32, h: f32) -> bool {
+    for l in lines {
+        if x < l.x + l.w && x + w > l.x && y <= l.y + l.h && y + h >= l.y && l.w >= l.h {
+            return true
+        }
+        if x <= l.x + l.w && x + w >= l.x && y < l.y + l.h && y + h > l.y && l.h > l.w {
+            return true
+        }
+    }
+    false
+}
+
+/// Writes at a device what the layer has to say about it. The health layer says what it is.
+priv fn draw_captions(a: Analyser, s: Scan, f: MapFrame, half: f32, mut t: Taken) needs { marrow.Ui } {
+    if a.layer == Layer.Health && a.view != View.Tree {
+        draw_clusters(a, s, f, mut t)
+        return
+    }
+    if a.layer == Layer.Distance && f.span < 8.0f32 {
+        return
+    }
+    let lines: Vec<marrow.Rect> = if a.layer == Layer.Health { a.lines(f) } else { Vec.new<marrow.Rect>() }
+    let sm: f32 = a.pixels.small()
+    let best: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    for i in 0u64..s.spots.len() {
+        let p: Spot = s.spots[i]
+        let weight: u64 = match a.layer {
+            // Makers first, then whoever uses the most.
+            .Energy => if p.made > 0u64 { p.made + (1u64 << 40u64) } else { p.used },
+            .Storage => if p.kind == Kind.Drive && p.room > 0u64 { permille(p.held, p.room) + 1u64 } else { 0u64 },
+            .Age => p.last_fault,
+            .Health => if p.kind.is_cable() || i == s.root { 0u64 } else if alarm(a.layer, p) is .Some(_) { 3u64 } else if p.kind.is_part() { 2u64 } else { 1u64 },
+            _ => if p.kind.is_cable() || i == s.root { 0u64 } else { p.depth.to_u64() },
+        }
+        if weight > 0u64 {
+            best.push((i, weight))
+        }
+    }
+    best.sort_by { (x: (u64, u64), y: (u64, u64)) -> std.Ordering => if x.1 != y.1 { y.1.cmp(x.1) } else { x.0.cmp(y.0) } }
+    let count: u64 = 0u64
+    for (i, _) in best {
+        // From afar only the ones that matter most; closer up there is room for the rest.
+        if count >= (if f.span < 8.0f32 { 14u64 } else { 60u64 }) {
+            break
+        }
+        let p: Spot = s.spots[i]
+        let text: str = match a.layer {
+            .Energy => if p.made > 0u64 { "+${bu_rate(p.made)}" } else { "-${bu_rate(p.used)}" },
+            .Storage => percent(permille(p.held, p.room)),
+            .Age => ago(s.tick, p.last_fault),
+            .Health => p.kind.label(),
+            _ => "${p.depth}",
+        }
+        let w: f32 = ink_width(text, sm)
+        let x: f32 = f.x(a.sheet.places[i].u)
+        let y: f32 = f.y(a.sheet.places[i].v)
+        // Below, above, to the right, to the left; in the tree to the right first.
+        for side in (if a.view == View.Tree { [2u64, 0u64, 1u64, 3u64] } else { [0u64, 1u64, 2u64, 3u64] }) {
+            let at: (f32, f32) = if side == 0u64 { (x - w * 0.5f32, y + half + 1.0f32) } else if side == 1u64 { (x - w * 0.5f32, y - half - 7.0f32) } else if side == 2u64 { (x + half + 2.0f32, y - 3.0f32) } else { (x - half - w - 2.0f32, y - 3.0f32) }
+            // Two names in a row need a gap between them.
+            let gap: f32 = if side < 2u64 { 3.0f32 } else { 0.0f32 }
+            if !crosses(lines, at.0 - 1.0f32, at.1 - 1.0f32, w + 2.0f32, 8.0f32) && t.claim(at.0.floor() - gap, at.1, w + gap * 2.0f32, 6.0f32) {
+                let rgba: u32 = if a.layer == Layer.Health { INK_SOFT } else { s.spot_color(a.layer, i).0 }
+                ink(at.0.floor() - 1.0f32, at.1 - 1.0f32, w + 1.0f32, 7.0f32, 0x0A0C11C0u32)
+                ink_text(text, at.0, at.1, sm, blend(rgba, 0xFFFFFFFFu32, 0.35f32))
+                count = count + 1u64
+                break
+            }
+        }
+    }
+}
+
+/// How badly a block is off on a layer that marks trouble.
+priv fn alarm(l: Layer, p: Spot) -> Option<Severity> {
+    match l {
+        .Health => if p.trouble is .None && p.starved { .Some(Severity.Failure) } else { p.trouble },
+        .Channels => if p.starved { .Some(Severity.Failure) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn draw_spots(a: Analyser, s: Scan, f: MapFrame) needs { marrow.Ui } {
+    let sm: f32 = a.pixels.small()
+    let sign: u64 = sign_size(f.span)
+    let pad: f32 = 20.0f32
+    for i in a.sheet.order {
+        let p: Spot = s.spots[i]
+        let x: f32 = f.x(a.sheet.places[i].u)
+        let y: f32 = f.y(a.sheet.places[i].v)
+        if x < f.r.x - pad || x > f.r.x + f.r.w + pad || y < f.r.y - pad || y > f.r.y + f.r.h + pad {
+            continue
+        }
+        let (rgba, lit): (u32, bool) = s.spot_color(a.layer, i)
+        if p.kind.is_cable() {
+            // Cables are lines already; one only gets a mark of its own when it is in trouble, or
+            // when it is all there is.
+            if alarm(a.layer, p) is .Some(t) {
+                draw_badge(a.pixels, t, x, y, f.span)
+            } else if s.spots.len() == 1u64 {
+                ink(x - 2.0f32, y - 2.0f32, 4.0f32, 4.0f32, rgba)
+            }
+            continue
+        }
+        if p.kind == Kind.Heart {
+            let half: f32 = f.span * 0.5f32
+            ink(x - half, y - half, f.span, f.span, if sign == 0u64 { rgba } else { 0x232936FFu32 })
+            if i != s.root {
+                continue
+            }
+            if sign == 0u64 {
+                // The root is marked at any distance.
+                ink_plate(x - 5.0f32, y - 5.0f32, 10.0f32, 10.0f32, 0x232936FFu32)
+                ink_sign(a.pixels, GLYPH_HEART, x - 4.0f32, y - 4.0f32, 8u64, INK_TEXT)
+                continue
+            }
+        }
+        // Parts are drawn smaller than blocks, as they are.
+        let size: u64 = if p.kind.is_part() && sign > 8u64 { sign - 4u64 } else { sign }
+        if size == 0u64 {
+            let side: f32 = if f.span > 3.0f32 { f.span - 1.0f32 } else { f.span }
+            let own: f32 = if p.kind.is_part() { side * 0.6f32 } else { side }
+            ink(x - own * 0.5f32, y - own * 0.5f32, own, own, rgba)
+        } else {
+            let half: f32 = size.to_f32() * 0.5f32
+            let plate: f32 = if size > 8u64 { half + 2.0f32 } else { half }
+            if p.kind != Kind.Heart {
+                ink_plate(x - plate, y - plate, plate * 2.0f32, plate * 2.0f32, 0x141821FFu32)
+            }
+            if a.layer == Layer.Storage && p.kind == Kind.Drive && p.room > 0u64 {
+                let full: f32 = plate * 2.0f32 * permille(p.held, p.room).to_f32() / 1000.0f32
+                ink(x - plate, y + plate - full, plate * 2.0f32, full, faded(rgba, 0x70u32))
+            }
+            ink_sign(a.pixels, p.kind.glyph(), x - half, y - half, size, if lit { rgba } else { 0x566073FFu32 })
+        }
+        if a.sheet.pile[i] > 1u32 && f.span >= 12.0f32 && !p.kind.is_part() {
+            let count: str = "x${a.sheet.pile[i]}"
+            let w: f32 = ink_width(count, sm)
+            let px: f32 = (x + f.span * 0.5f32).floor() - w
+            ink(px - 1.0f32, y + f.span * 0.5f32 - 6.0f32, w + 1.0f32, 7.0f32, INK_BACK | 0xFFu32)
+            ink_text(count, px, y + f.span * 0.5f32 - 5.0f32, sm, INK_SOFT)
+        }
+        if alarm(a.layer, p) is .Some(t) {
+            draw_badge(a.pixels, t, x, y, f.span)
+        }
+    }
+}
+
+/// Names the block all routes lead to, on whichever side of it there is room.
+priv fn draw_root_name(a: Analyser, s: Scan, f: MapFrame, mut t: Taken) needs { marrow.Ui } {
+    if s.alone() {
+        return
+    }
+    let sm: f32 = a.pixels.small()
+    let name: str = if s.summary.hearts > 0u64 { "Controller" } else { "Root" }
+    let w: f32 = ink_width(name, sm)
+    let x: f32 = f.x(a.sheet.places[s.root].u)
+    let y: f32 = f.y(a.sheet.places[s.root].v)
+    let half: f32 = if f.span > 10.0f32 { f.span * 0.5f32 + 1.0f32 } else { 6.0f32 }
+    for at in [(x - w * 0.5f32, y - half - 8.0f32), (x - w * 0.5f32, y + half + 2.0f32), (x - half - w - 2.0f32, y - half - 5.0f32), (x + half + 2.0f32, y - half - 5.0f32), (x - half - w - 2.0f32, y + half), (x + half + 2.0f32, y + half)] {
+        if t.claim(at.0.floor(), at.1, w, 6.0f32) {
+            ink(at.0.floor() - 1.0f32, at.1 - 1.0f32, w + 1.0f32, 7.0f32, 0x0A0C11C0u32)
+            ink_text(name, at.0, at.1, sm, INK_TEXT)
+            return
+        }
+    }
+}
+
+/// Where the sign of trouble goes for a block at (x, y): at its upper right corner.
+priv fn badge_at(x: f32, y: f32, span: f32) -> (f32, f32) {
+    let off: f32 = if span >= 16.0f32 { (span * 0.5f32).floor() - 3.0f32 } else { 2.0f32 }
+    (x + off, y - off - 8.0f32)
+}
+
+/// A sign beside a block that is in trouble, large enough to see from any distance.
+priv fn draw_badge(px: Pixels, t: Severity, x: f32, y: f32, span: f32) needs { marrow.Ui } {
+    if t == Severity.Note {
+        return
+    }
+    let (bx, by): (f32, f32) = badge_at(x, y, span)
+    ink_plate(bx - 1.0f32, by - 1.0f32, 10.0f32, 10.0f32, INK_BACK | 0xFFu32)
+    ink_sign(px, if t == Severity.Failure { GLYPH_FAILURE } else { GLYPH_WARNING }, bx, by, 8u64, trouble_color(t))
+}
+
+/// Marks the selected block, or the place where it was.
+priv fn draw_picked(a: Analyser, s: Scan, f: MapFrame, pos: Pos) needs { marrow.Ui } {
+    let at: Option<Place> = if s.at.lookup(pos) is .Some(i) { .Some(a.sheet.places[i]) } else { place_for(a.view, s, pos) }
+    let .Some(p) = at else { return }
+    let x: f32 = f.x(p.u)
+    let y: f32 = f.y(p.v)
+    let half: f32 = if f.span >= 16.0f32 { f.span * 0.5f32 + 1.0f32 } else { 7.0f32 }
+    let len: f32 = if half > 9.0f32 { 5.0f32 } else { 4.0f32 }
+    ink_corners(x - half, y - half, half * 2.0f32, half * 2.0f32, len, a.pixels.stroke(1.0f32), LAY_LOOK)
+}
+
+priv fn wider(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// The block under the mouse: what it is and what the layer says about it.
+priv fn draw_hover(live: Live, f: MapFrame, m: Mouse, under: Vec<u64>) needs { marrow.Ui } {
+    let i: u64 = under[0u64]
+    let p: Spot = live.scan.spots[i]
+    let a: Place = live.analyser.sheet.places[i]
+    let px: Pixels = live.analyser.pixels.clone()
+    let half: f32 = if f.span >= 16.0f32 { f.span * 0.5f32 + 1.0f32 } else { 6.0f32 }
+    marrow.Ui.push_clip(f.r)
+    ink_corners(f.x(a.u) - half, f.y(a.v) - half, half * 2.0f32, half * 2.0f32, 3.0f32, px.stroke(0.6f32), 0xFFFFFFC0u32)
+    marrow.Ui.pop_clip()
+    let sm: f32 = px.small()
+    let name: str = p.kind.label()
+    let figure: str = if live.analyser.layer == Layer.Health && p.trouble is .Some(_) { live.scan.trouble_at(p.pos) } else { live.scan.spot_figure(live.analyser.layer, i) }
+    let item: bool = live.analyser.layer == Layer.Traffic && p.item != 0u64
+    let more: str = if item { "mostly ${live.names.label(p.item)}${if live.grid.fluids.contains(p.item) { ", 8 to a bucket" } else { "" }}" } else if under.len() > 1u64 && !live.scan.spots[under[1u64]].kind.is_cable() { "Click again for the next one here" } else { "" }
+    let w: f32 = wider(wider(ink_width(name, sm), ink_width(figure, sm)), ink_width(more, sm))
+    let rows: f32 = 1.0f32 + (if figure.len() > 0u64 { 1.0f32 } else { 0.0f32 }) + (if more.len() > 0u64 { 1.0f32 } else { 0.0f32 })
+    let row: f32 = ink_row(sm)
+    // To the right of the mouse, or to the left of it where the panel begins.
+    let (tw, th): (f32, f32) = (w + 8.0f32, rows * row + 5.0f32)
+    let tx: f32 = if m.x + 8.0f32 + tw <= f.r.x + f.r.w { m.x + 8.0f32 } else { m.x - tw - 4.0f32 }
+    let ty: f32 = if m.y + 12.0f32 + th <= f.r.y + f.r.h { m.y + 12.0f32 } else { m.y - th - 4.0f32 }
+    let r: marrow.Rect = marrow.rect(tx, ty, tw, th)
+    marrow.Ui.push_layer(marrow.UiLayer.Tooltip)
+    ink_plate(r.x, r.y, r.w, r.h, 0x1D222DF8u32)
+    ink_text(name, r.x + 4.0f32, r.y + 3.0f32, sm, INK_TEXT)
+    let y: f32 = r.y + 3.0f32 + row
+    if figure.len() > 0u64 {
+        ink_text(figure, r.x + 4.0f32, y, sm, INK_SOFT)
+        y = y + row
+    }
+    if more.len() > 0u64 {
+        ink_text(more, r.x + 4.0f32, y, sm, INK_FAINT)
+    }
+    marrow.Ui.pop_layer()
+}
+
+/// The name of the worst fault at `pos`.
+pub fn Scan.trouble_at(s: Scan, pos: Pos) -> str {
+    for f in s.findings {
+        if f.fault.pos == pos {
+            return f.fault.kind.title(f.fault.block)
+        }
+    }
+    ""
+}
+
+/// The strip under the map: what the colours mean on the left, the two layers without a headline and the
+/// ways to look at the map on the right.
+priv fn draw_strip(mut live: Live, r: marrow.Rect) needs { marrow.Ui } {
+    let p: Pixels = live.analyser.pixels.clone()
+    ink(r.x, r.y, r.w, p.one(), INK_RULE)
+    let y: f32 = r.y + 2.0f32
+    let x: f32 = r.x + r.w - 14.0f32
+    if ink_button(p, "bloodnet.an.fit", "Show the whole network", GLYPH_FIT, x, y, false) {
+        live.analyser.want_fit = true
+    }
+    if ink_button(p, "bloodnet.an.in", "Closer (scroll up)", GLYPH_PLUS, x - 13.0f32, y, false) {
+        live.analyser.zoom_by(1i32, 0.0f32, 0.0f32)
+    }
+    if ink_button(p, "bloodnet.an.out", "Farther (scroll down)", GLYPH_MINUS, x - 26.0f32, y, false) {
+        live.analyser.zoom_by(-1i32, 0.0f32, 0.0f32)
+    }
+    if live.scan.alone() {
+        return
+    }
+    let view: View = live.analyser.view
+    if ink_button(p, "bloodnet.an.tree", "Routes as a tree", GLYPH_TREE, x - 44.0f32, y, view == View.Tree) {
+        live.analyser.look(View.Tree)
+    }
+    let side: bool = view is .South | .East
+    if ink_button(p, "bloodnet.an.side", if side { "Turn to the other side" } else { "From the side" }, GLYPH_SIDE, x - 57.0f32, y, side) {
+        live.analyser.look(if view == View.South { View.East } else { View.South })
+    }
+    if ink_button(p, "bloodnet.an.top", "From above", GLYPH_TOP, x - 70.0f32, y, view == View.Top) {
+        live.analyser.look(View.Top)
+    }
+    let at: f32 = x - 101.0f32
+    for (l, tip) in [(Layer.Distance, "How far each block is"), (Layer.Age, "Where the last faults were")] {
+        if ink_button(p, "bloodnet.an.layer.${l.label()}", tip, l.glyph(), at, y, live.analyser.layer == l) {
+            live.analyser.layer = if live.analyser.layer == l { Layer.Health } else { l }
+        }
+        at = at + 13.0f32
+    }
+    ink(x - 73.5f32, r.y + 4.0f32, p.one(), 8.0f32, INK_RULE)
+    ink(x - 30.5f32, r.y + 4.0f32, p.one(), 8.0f32, INK_RULE)
+    let left: f32 = r.x + AN_EDGE
+    let layer: Layer = live.analyser.layer
+    if layer is .Distance | .Age {
+        // These have no headline that names them.
+        ink_text(layer.label(), left, p.mid(r.y + 7.0f32), p.small(), INK_TEXT)
+        left = left + ink_width(layer.label(), p.small()) + 8.0f32
+    }
+    let room: f32 = x - 104.0f32 - left
+    if room >= p.column(110.0f32) {
+        draw_keys(p, live.scan, layer, left, r.y + 5.0f32, room < p.column(200.0f32))
+    }
+}
+
+/// One entry of the legend: a small square and what it stands for. Returns where the next goes.
+priv fn legend_key(p: Pixels, x: f32, y: f32, rgba: u32, text: str) -> f32 needs { marrow.Ui } {
+    let sm: f32 = p.small()
+    ink_plate(x, y, 5.0f32, 5.0f32, rgba)
+    ink_text(text, x + 8.0f32, p.mid(y + 2.0f32), sm, INK_SOFT)
+    x + 8.0f32 + ink_width(text, sm) + 8.0f32
+}
+
+/// A scale from one colour to another with a text at each end.
+priv fn legend_scale(p: Pixels, x: f32, y: f32, wide: f32, colors: Vec<u32>, lo: str, hi: str) needs { marrow.Ui } {
+    let sm: f32 = p.small()
+    ink_text(lo, x, p.mid(y + 2.0f32), sm, INK_SOFT)
+    let at: f32 = x + ink_width(lo, sm) + 4.0f32
+    let step: f32 = wide / colors.len().to_f32()
+    for i in 0u64..colors.len() {
+        // Each step lies over the end of the one before, so that no gaps show between them.
+        ink(at + i.to_f32() * step, y, wide - i.to_f32() * step, 5.0f32, colors[i])
+    }
+    ink_text(hi, at + wide + 4.0f32, p.mid(y + 2.0f32), sm, INK_SOFT)
+}
+
+/// The colours of a layer with what they stand for, in fewer words when `short`.
+pub fn draw_keys(p: Pixels, s: Scan, l: Layer, x0: f32, y: f32, short: bool) needs { marrow.Ui } {
+    let x: f32 = x0
+    let steps: u64 = 16u64
+    let wide: f32 = if short { 44.0f32 } else { 64.0f32 }
+    match l {
+        .Health => {
+            x = legend_key(p, x, y, LAY_BAD, if short { "Broken" } else { "Does not work" })
+            x = legend_key(p, x, y, LAY_WARN, if short { "Check" } else { "Needs a look" })
+            x = legend_key(p, x, y, LAY_NOTE, "Not set up")
+        }
+        .Channels => {
+            legend_scale(p, x, y, wide, [channel_color(i + 1u64, steps + 1u64) for i in 0u64..steps], if short { "1" } else { "One channel" }, "")
+            x = x + (if short { ink_width("1", p.small()) } else { ink_width("One channel", p.small()) }) + wide + 9.0f32
+            x = legend_key(p, x, y, LAY_WARN, "Full")
+            x = legend_key(p, x, y, LAY_BAD, if short { "None" } else { "Goes without" })
+        }
+        .Energy => {
+            x = legend_key(p, x, y, LAY_MAKES, if short { "Makes" } else { "Makes energy" })
+            x = legend_key(p, x, y, LAY_USES, if short { "Uses" } else { "Uses it" })
+            x = legend_key(p, x, y, LAY_KEEPS, if short { "Stores" } else { "Stores it" })
+        }
+        .Traffic => if s.most_flow > 0u64 { legend_scale(p, x, y, wide, [traffic_color(i * i * 1000u64 / 225u64, 1000u64) for i in 0u64..steps], if short { "0" } else { "Nothing" }, if short { "${rate_text(s.most_flow)}/s" } else { "${rate_text(s.most_flow)} items a second" }) },
+        .Storage => legend_scale(p, x, y, wide, [fill_color(i * 1000u64 / 15u64) for i in 0u64..steps], "Empty", "Full"),
+        .Distance => legend_scale(p, x, y, wide, [distance_color(i.to_u32(), 15u32) for i in 0u64..steps], if short { "0" } else if s.summary.hearts > 0u64 { "Controller" } else { "Root" }, if short { "${s.summary.max_depth} blocks" } else { "${s.summary.max_depth} blocks away" }),
+        .Age => {
+            for (_, rgba, text) in age_steps() {
+                if short {
+                    ink(x, y, 12.0f32, 5.0f32, rgba)
+                    x = x + 12.0f32
+                } else {
+                    x = legend_key(p, x, y, rgba, text)
+                }
+            }
+            if short {
+                ink_text("Now to 1 hour", x + 4.0f32, p.mid(y + 2.0f32), p.small(), INK_SOFT)
+            } else {
+                x = legend_key(p, x, y, LAY_QUIET, "older or never")
+            }
+        }
+    }
+}
+
+/// The whole network in one line, as far as the layer is concerned.
+pub fn Scan.caption(s: Scan, l: Layer) -> str {
+    let m: Summary = s.summary
+    match l {
+        .Health => if s.findings.is_empty() { "Everything works" } else if s.findings.len() == 1u64 { "1 problem" } else { "${s.findings.len()} problems" },
+        .Channels => {
+            let missing: u64 = minus(m.wanted, m.channels)
+            let have: str = if m.hearts == 0u64 { "${of_limit(m.channels, m.ad_hoc)} channels in use" } else { "${m.channels} channels in use" }
+            if missing == 0u64 { have } else if m.hearts == 0u64 { "${m.wanted} devices, but only ${m.ad_hoc} channels without a Controller" } else { "${have}, ${missing} ${if missing == 1u64 { "device goes" } else { "devices go" }} without" }
+        }
+        .Energy => if m.endless { "Endless energy, ${bu_rate(m.spent)} BU a tick in use" } else { "Makes ${bu_rate(m.made)} and uses ${bu_rate(m.spent)} BU a tick" },
+        .Traffic => if s.most_flow == 0u64 { "No items are moving" } else { "Items on the move, brighter where more pass" },
+        .Storage => if m.cells == 0u64 { "No storage cells" } else { "${percent(permille(m.used, m.capacity))} full: ${short_count(m.used)} of ${short_count(m.capacity)} bytes" },
+        .Distance => if m.hearts > 0u64 { "Blocks between each device and the Controller" } else { "Blocks between each device and the root" },
+        .Age => if s.last_fault > 0u64 { "Time since each block last had a problem" } else { "No block has had a problem so far" },
+    }
+}

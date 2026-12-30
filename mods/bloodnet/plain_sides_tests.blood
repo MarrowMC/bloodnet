@@ -1,0 +1,70 @@
+namespace bloodnet
+
+/// The text of a model of one box over the whole block; `more` goes with every side and `turn` with
+/// the box.
+priv fn one_box(more: str, turn: str) -> str {
+    let sides: Vec<str> = ["\"${n}\":{\"texture\":\"#a\",\"cullface\":\"${n}\"${more}}" for n in ["down", "up", "north", "south", "west", "east"]]
+    let text: str = ""
+    for i in 0u64..sides.len() {
+        text = if i == 0u64 { sides[i].clone() } else { "${text},${sides[i]}" }
+    }
+    "{\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16]${turn},\"faces\":{${text}}}]}"
+}
+
+/// Whether a block with the model `text` can be shown on a facade.
+priv fn plain(text: str) -> bool {
+    let sides: Option<Vec<ModelSide>> = try { sides_in_model(text, 0i64, 0i64)? } catch { std.json.Bad { .. } => return false }
+    match sides {
+        .Some(s) => all_sides_whole([ModelPiece { sure: true, sides: s }]),
+        .None => false,
+    }
+}
+
+test "a facade shows a side that is one whole picture and no other" {
+    assert plain(one_box("", ""))
+    // The whole picture, flipped, on a box that an editor says is turned by nothing.
+    assert plain(one_box(",\"uv\":[16,0,0,16]", ",\"rotation\":{\"angle\":0,\"axis\":\"y\",\"origin\":[8,8,8]}"))
+    // A patch of a sheet, and a box that is turned.
+    assert !plain(one_box(",\"uv\":[0.25,0.25,8.25,8.25]", ""))
+    assert !plain(one_box("", ",\"rotation\":{\"angle\":45,\"axis\":\"y\",\"origin\":[8,8,8]}"))
+    // No boxes: either the parent has them, or the game draws the block in another way.
+    assert !plain("{\"parent\":\"minecraft:block/block\"}")
+    assert !plain("{\"elements\":[]}") && !plain("not a model")
+}
+
+test "a facade is judged by the side that the game would take" {
+    let small: ModelSide = ModelSide { hidden_by: .None, face: FACE_UP, whole: false }
+    let sides: Vec<ModelSide> = [small]
+    for f in 0u8..6u8 {
+        sides.push(ModelSide { hidden_by: .Some(f), face: f, whole: true })
+    }
+    // Something small inside does not matter when the sides in front of it are whole.
+    assert all_sides_whole([ModelPiece { sure: true, sides: sides.clone() }])
+    // It does when the game may pick a model that has nothing else.
+    assert !all_sides_whole([ModelPiece { sure: false, sides: [small] }])
+    assert !all_sides_whole([ModelPiece { sure: false, sides: sides.clone() }, ModelPiece { sure: true, sides: [ModelSide { hidden_by: .Some(FACE_UP), face: FACE_UP, whole: false }] }])
+    // A side that is missing cannot be shown either.
+    sides.truncate(3u64)
+    assert !all_sides_whole([ModelPiece { sure: true, sides: [sides[1], sides[2]] }])
+}
+
+test "a block state turns the sides of its model" {
+    assert model_turned(FACE_NORTH, 0i64, 90i64) == FACE_EAST && model_turned(FACE_NORTH, 0i64, 270i64) == FACE_WEST
+    assert model_turned(FACE_UP, 90i64, 0i64) == FACE_NORTH && model_turned(FACE_UP, 90i64, 180i64) == FACE_SOUTH
+    assert model_turned(FACE_UP, 0i64, 90i64) == FACE_UP
+}
+
+test "the parts of a block state follow its properties" {
+    let props: str = "facing=north,lit=false"
+    for (when, shown) in [
+        ("{\"facing\":\"north\"}", true),
+        ("{\"facing\":\"south|north\",\"lit\":\"false\"}", true),
+        ("{\"lit\":true}", false),
+        ("{\"facing\":\"!north\"}", false),
+        ("{\"OR\":[{\"lit\":\"true\"},{\"facing\":\"north\"}]}", true),
+        ("{\"AND\":[{\"lit\":\"true\"},{\"facing\":\"north\"}]}", false),
+    ] {
+        let got: bool = try { part_shown(std.json.Cursor.new(when), props)? } catch { std.json.Bad { .. } => !shown }
+        assert got == shown
+    }
+}

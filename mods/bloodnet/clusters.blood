@@ -1,0 +1,146 @@
+namespace bloodnet
+
+// Names for a map seen from afar, where a single block is only a dot: devices of one kind that lie
+// close together share one name, like the stations of a line.
+
+/// How many blocks may lie between two groups that share a name.
+priv const CLUSTER_GAP: f32 = 3.0f32
+
+/// Devices of one kind that lie close together, and the space they take up on the map.
+@derive(Copy)
+pub struct Cluster {
+    pub kind: Kind
+    /// How many blocks there are in it, and how many things they make up.
+    pub count: u64
+    pub things: u64
+    pub u0: f32
+    pub v0: f32
+    pub u1: f32
+    pub v1: f32
+}
+
+/// What a cluster is called. A crafting CPU or a line is one thing, however many blocks it is made of.
+pub fn Cluster.label(c: Cluster) -> str {
+    if c.kind.family() == Kind.Cortex.family() {
+        return if c.things == 1u64 { "Crafting CPU" } else { "${c.things} Crafting CPUs" }
+    }
+    if c.kind == Kind.Litho && c.count > c.things {
+        return if c.things == 1u64 { LINE_LABEL.clone() } else { "${c.things} ${LINE_LABEL}s" }
+    }
+    c.kind.counted(c.count)
+}
+
+/// True when the two are of one kind and lie close enough to share a name.
+priv fn Cluster.joins(a: Cluster, b: Cluster) -> bool {
+    a.kind.family() == b.kind.family() && a.u0 - b.u1 <= CLUSTER_GAP && b.u0 - a.u1 <= CLUSTER_GAP && a.v0 - b.v1 <= CLUSTER_GAP && b.v0 - a.v1 <= CLUSTER_GAP
+}
+
+/// The smaller of two lengths.
+priv fn least_of(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+/// The clusters of the devices at `places`, the largest first.
+pub fn Scan.clusters(s: Scan, places: Vec<Place>) -> Vec<Cluster> {
+    let out: Vec<Cluster> = Vec.new<Cluster>()
+    for g in s.join([if p.kind.is_cable() || p.kind == Kind.Heart { NONE } else { p.thing() } for p in s.spots]) {
+        let first: Place = places[g.spots[0u64]]
+        let c: Cluster = Cluster { kind: g.kind, count: g.spots.len(), things: 1u64, u0: first.u, v0: first.v, u1: first.u, v1: first.v }
+        for i in g.spots {
+            c.kind = c.kind.with(s.spots[i].kind)
+            c.u0 = least_of(c.u0, places[i].u)
+            c.v0 = least_of(c.v0, places[i].v)
+            c.u1 = most_of(c.u1, places[i].u)
+            c.v1 = most_of(c.v1, places[i].v)
+        }
+        // It takes in whatever it reaches, which may let it reach more.
+        let k: u64 = 0u64
+        while k < out.len() {
+            if !c.joins(out[k]) {
+                k = k + 1u64
+                continue
+            }
+            let o: Cluster = out[k]
+            out[k] = out[out.len() - 1u64]
+            out.truncate(out.len() - 1u64)
+            c = Cluster { kind: o.kind.with(c.kind), count: c.count + o.count, things: c.things + o.things, u0: least_of(c.u0, o.u0), v0: least_of(c.v0, o.v0), u1: most_of(c.u1, o.u1), v1: most_of(c.v1, o.v1) }
+            k = 0u64
+        }
+        out.push(c)
+    }
+    out.sort_by { (a: Cluster, b: Cluster) -> std.Ordering => if a.count != b.count { b.count.cmp(a.count) } else if a.u0 < b.u0 { std.Ordering.Less } else if a.u0 > b.u0 { std.Ordering.Greater } else { std.Ordering.Equal } }
+    out
+}
+
+/// Names that are written at most from afar, and how many of those may say the same.
+priv const NAMES_MOST: u64 = 14u64
+priv const NAMES_ALIKE: u64 = 2u64
+
+/// Writes the names over and under the clusters, in the nearest row that is free, with a fine line
+/// from the name to the blocks where it is not right beside them.
+pub fn draw_clusters(a: Analyser, s: Scan, f: MapFrame, mut t: Taken) needs { marrow.Ui } {
+    let sm: f32 = a.pixels.small()
+    let one: f32 = a.pixels.one()
+    let lines: Vec<marrow.Rect> = a.lines(f)
+    let names: Vec<marrow.Rect> = Vec.new<marrow.Rect>()
+    let said: Vec<str> = Vec.new<str>()
+    // Close up every device has its sign on the map; from afar the name brings it along.
+    let near: bool = f.span >= 8.0f32
+    let half: f32 = if f.span >= 12.0f32 || !near { f.span * 0.5f32 + 1.0f32 } else { 6.0f32 }
+    let lead: f32 = if near { 0.0f32 } else { 11.0f32 }
+    for c in a.sheet.clusters {
+        let text: str = c.label()
+        if !near && (said.len() >= NAMES_MOST || [1u64 for o in said if o == text].len() >= NAMES_ALIKE) {
+            continue
+        }
+        let w: f32 = ink_width(text, sm).ceil() + lead
+        // In the middle of what is in sight of the cluster.
+        let x0: f32 = most_of(f.x(c.u0), f.r.x)
+        let x1: f32 = least_of(f.x(c.u1), f.r.x + f.r.w)
+        if x0 > x1 + 0.5f32 || f.y(c.v0) > f.r.y + f.r.h || f.y(c.v1) < f.r.y {
+            continue
+        }
+        let x: f32 = ((x0 + x1) * 0.5f32).floor()
+        let (top, low): (f32, f32) = (f.y(c.v0) - half, f.y(c.v1) + half)
+        let done: bool = false
+        for row in 0u64..7u64 {
+            let far: f32 = 2.0f32 + row.to_f32() * 11.0f32
+            for under in [true, false] {
+                let y: f32 = (if under { low + far } else { top - far - 9.0f32 }).floor()
+                for shift in [0.0f32, 0.35f32, -0.35f32] {
+                    if done {
+                        continue
+                    }
+                    let left: f32 = (x - w * 0.5f32 + shift * w).floor()
+                    // The line to the blocks runs through no name and no other device.
+                    let post: marrow.Rect = if under { marrow.rect(x, low + 1.0f32, 1.0f32, y - low - 1.0f32) } else { marrow.rect(x, y + 9.0f32, 1.0f32, top - y - 10.0f32) }
+                    if crosses(lines, left, y, w, 9.0f32) || (row > 0u64 && (meets(names, post) || meets(t.spaces, post))) || !t.claim(left - 3.0f32, y, w + 6.0f32, 9.0f32) {
+                        continue
+                    }
+                    done = true
+                    if row > 0u64 {
+                        ink(x, post.y, one, post.h, 0x4A5367FFu32)
+                        t.spaces.push(post)
+                    }
+                    names.push(marrow.rect(left, y, w, 9.0f32))
+                    said.push(text.clone())
+                    if !near {
+                        ink_sign(a.pixels, if c.kind.family() == Kind.Cortex.family() { GLYPH_CORTEX } else { c.kind.glyph() }, left, y, 8u64, kind_color(c.kind, INK_SOFT))
+                    }
+                    ink_text(text, left + lead, y + 2.0f32, sm, INK_SOFT)
+                }
+            }
+        }
+    }
+    let _: bool = s.ready
+}
+
+/// Whether `r` lies over one of `spaces`.
+priv fn meets(spaces: Vec<marrow.Rect>, r: marrow.Rect) -> bool {
+    for s in spaces {
+        if r.x < s.x + s.w && r.x + r.w > s.x && r.y < s.y + s.h && r.y + r.h > s.y {
+            return true
+        }
+    }
+    false
+}

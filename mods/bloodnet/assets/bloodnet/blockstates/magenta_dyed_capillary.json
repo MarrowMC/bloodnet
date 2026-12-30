@@ -1,0 +1,207 @@
+{
+  "multipart": [
+    {
+      "when": {
+        "OR": [
+          {
+            "north": "false",
+            "east": "false",
+            "down": "false"
+          },
+          {
+            "north": "false",
+            "east": "false",
+            "up": "false"
+          },
+          {
+            "north": "false",
+            "west": "false",
+            "down": "false"
+          },
+          {
+            "north": "false",
+            "west": "false",
+            "up": "false"
+          },
+          {
+            "south": "false",
+            "east": "false",
+            "down": "false"
+          },
+          {
+            "south": "false",
+            "east": "false",
+            "up": "false"
+          },
+          {
+            "south": "false",
+            "west": "false",
+            "down": "false"
+          },
+          {
+            "south": "false",
+            "west": "false",
+            "up": "false"
+          },
+          {
+            "north": "true",
+            "south": "true",
+            "down": "true"
+          },
+          {
+            "north": "true",
+            "south": "true",
+            "east": "true"
+          },
+          {
+            "north": "true",
+            "south": "true",
+            "up": "true"
+          },
+          {
+            "north": "true",
+            "south": "true",
+            "west": "true"
+          },
+          {
+            "east": "true",
+            "west": "true",
+            "down": "true"
+          },
+          {
+            "east": "true",
+            "west": "true",
+            "north": "true"
+          },
+          {
+            "east": "true",
+            "west": "true",
+            "south": "true"
+          },
+          {
+            "east": "true",
+            "west": "true",
+            "up": "true"
+          },
+          {
+            "down": "true",
+            "up": "true",
+            "east": "true"
+          },
+          {
+            "down": "true",
+            "up": "true",
+            "north": "true"
+          },
+          {
+            "down": "true",
+            "up": "true",
+            "south": "true"
+          },
+          {
+            "down": "true",
+            "up": "true",
+            "west": "true"
+          }
+        ]
+      },
+      "apply": {
+        "model": "bloodnet:block/magenta_dyed_capillary"
+      }
+    },
+    {
+      "when": {
+        "down": "false",
+        "east": "false",
+        "north": "true",
+        "south": "true",
+        "up": "false",
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/magenta_dyed_capillary_run"
+      }
+    },
+    {
+      "when": {
+        "down": "false",
+        "east": "true",
+        "north": "false",
+        "south": "false",
+        "up": "false",
+        "west": "true"
+      },
+      "apply": {
+        "model": "bloodnet:block/magenta_dyed_capillary_run",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "down": "true",
+        "east": "false",
+        "north": "false",
+        "south": "false",
+        "up": "true",
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/magenta_dyed_capillary_run",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "down": "true"
+      },
+      "apply": {
+        "model": "bloodnet:block/magenta_dyed_capillary_arm",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "east": "true"
+      },
+      "apply": {
+        "model": "bloodnet:block/magenta_dyed_capillary_arm",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "north": "true"
+      },
+      "apply": {
+        "model": "bloodnet:block/magenta_dyed_capillary_arm"
+      }
+    },
+    {
+      "when": {
+        "south": "true"
+      },
+      "apply": {
+        "model": "bloodnet:block/magenta_dyed_capillary_arm",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "up": "true"
+      },
+      "apply": {
+        "model": "bloodnet:block/magenta_dyed_capillary_arm",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "west": "true"
+      },
+      "apply": {
+        "model": "bloodnet:block/magenta_dyed_capillary_arm",
+        "y": 270
+      }
+    }
+  ]
+}

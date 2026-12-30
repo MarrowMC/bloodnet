@@ -1,0 +1,136 @@
+namespace bloodnet
+
+// What the Network Tool and the label beside a block say about lines and Mask Writers.
+
+/// What is wrong with the network of `live`, leaving out that it stores nothing.
+priv fn ft_faults(live: Live) -> Vec<Fault> {
+    [f for f in live.grid.faults(live.grid.graph.nodes[live.grid.graph.find(live.screen_pos) ?? NONE].net) if f.kind != FaultKind.NoStorage]
+}
+
+test "the Network Tool says once for a line what is wrong with it" {
+    // No Deposition Chamber.
+    let live: Live = fs_line(2u64, 0u64)
+    let all: Vec<Fault> = ft_faults(live)
+    assert all.len() == 1u64 && all[0u64].kind == FaultKind.LineLacks && all[0u64].pos == live.screen_pos
+    assert all[0u64].kind.title(all[0u64].block) == "Line needs a Deposition Chamber"
+    assert all[0u64].advice() == "Place a Deposition Chamber in its row."
+
+    // Whole, but with no mask in it; then with one, and full of dies.
+    let live: Live = fs_line(1u64, 1u64)
+    let all: Vec<Fault> = ft_faults(live)
+    assert all.len() == 1u64 && all[0u64].kind == FaultKind.LineNoMask
+    assert live.grid.line_mask(0u64, 0u64, id_of("mask_logic")) == .Some(0u64)
+    assert ft_faults(live).is_empty()
+    for st in live.grid.fabs.book.takes(0u64) {
+        let _: u64 = live.grid.line_put(0u64, st.item, LINE_STOCK, false)
+    }
+    live.grid.fabs.lines[0u64].out = [Stack { item: id_of("die_logic"), count: LINE_OUT }]
+    let all: Vec<Fault> = ft_faults(live)
+    assert live.grid.line_state(0u64) == LineState.Full
+    assert all.len() == 1u64 && all[0u64].kind == FaultKind.LineFull && all[0u64].kind.severity() == Severity.Warning
+
+    // Set to a die that is too fine for its optics, with something in it.
+    let live: Live = fs_line(1u64, 1u64)
+    fs_tiers(mut live)
+    live.grid.fabs.lines[0u64].masks[0u64] = id_of("mask_radio")
+    live.grid.fabs.lines[0u64].masks[1u64] = id_of("mask_power")
+    live.grid.fabs.lines[0u64].only = id_of("die_radio")
+    live.grid.fabs.lines[0u64].stock = [Stack { item: id_of("quartz_wafer"), count: 1u64 }]
+    let all: Vec<Fault> = ft_faults(live)
+    assert all.len() == 1u64 && all[0u64].kind == FaultKind.LineCoarse && all[0u64].reason().contains("Projection optics")
+    assert live.grid.line_optics(0u64, optics_item(1u8)) == .Some(0u64) && ft_faults(live).is_empty()
+
+    // A second Lithography Machine in the row: each of the two is told, and nothing else is.
+    let live: Live = fs_line(1u64, 1u64)
+    let pos: Pos = cw(3i32, 0i32, 0i32)
+    assert live.grid.place(pos, Kind.Litho) && live.grid.set_front(live.grid.graph.find(pos) ?? NONE, FACE_SOUTH)
+    let all: Vec<Fault> = ft_faults(live)
+    assert all.len() == 2u64 && all[0u64].kind == FaultKind.LineDoubled && all[1u64].kind == FaultKind.LineDoubled
+}
+
+test "a machine that is in no line says that it needs a Lithography Machine" {
+    let live: Live = fs_desk()
+    let pos: Pos = cw(2i32, 0i32, 0i32)
+    assert live.grid.place(pos, Kind.Etcher)
+    let all: Vec<Fault> = ft_faults(live)
+    assert all.len() == 1u64 && all[0u64].pos == pos && all[0u64].kind.title(all[0u64].block) == "Line needs a Lithography Machine"
+}
+
+test "a line that stands alone is not told that it stores nothing, a network with a Controller is" {
+    let live: Live = fs_line(1u64, 1u64)
+    let net: u64 = live.grid.graph.nodes[live.grid.graph.find(live.screen_pos) ?? NONE].net
+    assert [f for f in live.grid.faults(net) if f.kind == FaultKind.NoStorage].is_empty()
+    assert live.grid.place(cw(0i32, 0i32, -1i32), Kind.Heart)
+    let net: u64 = live.grid.graph.nodes[live.grid.graph.find(live.screen_pos) ?? NONE].net
+    assert [f for f in live.grid.faults(net) if f.kind == FaultKind.NoStorage].len() == 1u64
+}
+
+test "the energy the Network Tool shows at each machine adds up to what the line uses" {
+    let live: Live = fs_line(1u64, 2u64)
+    assert live.grid.line_mask(0u64, 0u64, id_of("mask_logic")) == .Some(0u64)
+    let busy: u64 = 0u64
+    for _ in 0u64..900u64 {
+        live.grid.begin_tick()
+        for st in live.grid.fabs.book.takes(0u64) {
+            let _: u64 = live.grid.line_put(0u64, st.item, LINE_STOCK, false)
+        }
+        let _: bool = live.grid.run_fabs()
+        let s: Scan = Scan.new()
+        s.anchor = .Some(live.screen_pos)
+        s.run(mut live.grid)
+        let sum: u64 = 0u64
+        for p in s.spots {
+            sum = sum + (if p.line == 0u64 { p.used } else { 0u64 })
+        }
+        assert sum == live.grid.line_draw(0u64)
+        busy = most(busy, sum)
+    }
+    // Exposing takes 200 BU in its time, and that is more than the machines take just to be there.
+    assert busy > live.grid.graph.tuning.used(FabStage.Expose.energy(0u8)) / FabStage.Expose.ticks()
+}
+
+test "the label and the details of a machine say what it does" {
+    let live: Live = fs_line(1u64, 1u64)
+    let etcher: Pos = cw(1i32, 0i32, 0i32)
+    // Every machine of a line speaks for all of it.
+    assert live.grid.fab_text(etcher, live.names) == "Put in a mask to begin." && live.grid.fab_word(etcher) == ("Waiting", INK_SOFT)
+    assert live.grid.line_mask(0u64, 0u64, id_of("mask_logic")) == .Some(0u64)
+    for st in live.grid.fabs.book.takes(0u64) {
+        let _: u64 = live.grid.line_put(0u64, st.item, LINE_STOCK, false)
+    }
+    live.grid.begin_tick()
+    let _: bool = live.grid.run_fabs()
+    assert live.grid.fab_text(etcher, live.names) == "Making Logic Die." && live.grid.fab_word(etcher) == ("Working", LAY_FINE)
+    let rows: Vec<(str, str)> = live.grid.fab_rows(etcher, live.names)
+    assert rows[0u64] == ("Makes", "anything") && rows[1u64] == ("Masks", "1 of 9") && rows[2u64] == ("Optics", "Contact")
+    assert rows[3u64].1 == "up to ${tenths_text(live.grid.line_rate(0u64))}"
+
+    let live: Live = fs_desk()
+    let lone: Pos = cw(2i32, 0i32, 0i32)
+    assert live.grid.place(lone, Kind.Etcher)
+    assert live.grid.fab_text(lone, live.names) == "Needs a Lithography Machine. Place one in this row."
+    assert live.grid.fab_word(lone) == ("In no line", LAY_BAD) && live.grid.fab_rows(lone, live.names).is_empty()
+    assert live.grid.fab_text(live.screen_pos, live.names) == "Choose a design to write."
+    assert live.grid.fab_rows(live.screen_pos, live.names)[0u64] == ("Writes", "nothing")
+}
+
+/// Draws the panel of the Network Tool about the machine whose screen is open, and returns how tall it is.
+priv fn ft_panel(mut live: Live) -> f32 {
+    let at: Pos = live.screen_pos
+    live.scan.anchor = .Some(at)
+    live.scan.run(mut live.grid)
+    live.analyser.picked = .Some(at)
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = fs_new()
+    marrow.sim_advance_frame(s)
+    provide { marrow.SimHost(s) } {
+        draw_details(mut live, marrow.rect(200.0f32, 10.0f32, 110.0f32, 220.0f32), Mouse { x: 0.0f32, y: 0.0f32, down: false, wheel: 0.0f32, late: 0.0f32 })
+    }
+    marrow.sim_close(move s)
+    live.analyser.tall
+}
+
+test "the panel of the Network Tool draws the details of the new machines" {
+    let line: Live = fs_line(1u64, 1u64)
+    let desk: Live = fs_desk()
+    assert ft_panel(mut line) > 60.0f32 && ft_panel(mut desk) > 60.0f32
+}

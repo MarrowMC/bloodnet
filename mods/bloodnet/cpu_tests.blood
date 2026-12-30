@@ -1,0 +1,117 @@
+namespace bloodnet
+
+priv fn cb(x: i32, y: i32, z: i32) -> Pos {
+    Pos.at(0i32, x, 64i32 + y, z)
+}
+
+/// A free network of a Controller at the origin with a cable east of it, so that blocks placed
+/// from x = 2 on join it.
+priv fn cb_grid() -> Grid {
+    let g: Grid = Grid.unmetered()
+    assert g.place(cb(0i32, 0i32, 0i32), Kind.Heart)
+    assert g.place(cb(1i32, 0i32, 0i32), Kind.Vein)
+    g
+}
+
+test "one Crafting Storage is a CPU, and a solid box of blocks is one CPU" {
+    let g: Grid = cb_grid()
+    assert g.place(cb(2i32, 0i32, 0i32), Kind.Memory1k)
+    assert g.crafts.cpus.len() == 1u64
+    assert g.crafts.cpus[0u64].whole && g.crafts.cpus[0u64].memory == 1024u64
+    assert g.place(cb(3i32, 0i32, 0i32), Kind.CoProcessor)
+    assert g.crafts.cpus.len() == 1u64 && g.crafts.cpus[0u64].helpers == 1u64
+    // Three blocks in an L are no box.
+    assert g.place(cb(2i32, 1i32, 0i32), Kind.Memory4k)
+    assert g.crafts.cpus.is_empty()
+    assert g.place(cb(3i32, 1i32, 0i32), Kind.Cortex)
+    assert g.crafts.cpus.len() == 1u64
+    assert g.crafts.cpus[0u64].memory == 5120u64
+    assert g.crafts.cpus[0u64].covers(cb(3i32, 1i32, 0i32)) && !g.crafts.cpus[0u64].covers(cb(4i32, 0i32, 0i32))
+    assert g.crafts.cpus[0u64].home == g.home_of(cb(0i32, 0i32, 0i32))
+}
+
+test "a box without storage, or with a gap, is not a CPU" {
+    let g: Grid = cb_grid()
+    assert g.place(cb(2i32, 0i32, 0i32), Kind.Cortex)
+    assert g.place(cb(3i32, 0i32, 0i32), Kind.Readout)
+    assert g.crafts.cpus.is_empty()
+    let h: Grid = cb_grid()
+    for x in 2i32..5i32 {
+        for y in 0i32..3i32 {
+            for z in 0i32..3i32 {
+                if x != 3i32 || y != 1i32 || z != 1i32 {
+                    assert h.place(cb(x, y, z), Kind.Memory1k)
+                }
+            }
+        }
+    }
+    assert h.crafts.cpus.is_empty()
+    assert h.place(cb(3i32, 1i32, 1i32), Kind.Cortex)
+    assert h.crafts.cpus.len() == 1u64 && h.crafts.cpus[0u64].memory == 26u64 * 1024u64
+}
+
+test "breaking a CPU gives back what it holds, into storage or, without any, onto the ground" {
+    let g: Grid = cb_grid()
+    assert g.place(cb(-1i32, 0i32, 0i32), Kind.Drive)
+    let .Some(drive) = g.graph.find(cb(-1i32, 0i32, 0i32)) else { assert false; return }
+    let cell: u64 = g.new_cell(0u8, Stuff.Items)
+    assert g.slot_put(drive, 0u64, cell) != 0u64
+    assert g.place(cb(2i32, 0i32, 0i32), Kind.Memory1k)
+    g.crafts.cpus[0u64].busy = true
+    g.crafts.cpus[0u64].held.add(5u64, 40u64)
+    let .Some(home) = g.state_at(cb(0i32, 0i32, 0i32)) else { assert false; return }
+    assert g.remove(cb(2i32, 0i32, 0i32)) is .Some(_)
+    assert g.crafts.cpus.is_empty() && g.crafts.spill.is_empty()
+    assert g.states[home].ledger.count(5u64) == 40u64
+    // Away from any storage.
+    assert g.place(cb(9i32, 0i32, 0i32), Kind.Memory1k)
+    g.crafts.cpus[0u64].held.add(5u64, 7u64)
+    assert g.remove(cb(9i32, 0i32, 0i32)) is .Some(_)
+    assert g.crafts.spill.len() == 1u64
+    assert g.crafts.spill[0u64].count == 7u64 && g.crafts.spill[0u64].pos == cb(9i32, 0i32, 0i32)
+}
+
+test "a CPU that grows keeps its job, and waits while it is not a box" {
+    let g: Grid = cb_grid()
+    assert g.place(cb(2i32, 0i32, 0i32), Kind.Memory1k)
+    assert g.place(cb(3i32, 0i32, 0i32), Kind.Memory1k)
+    g.crafts.cpus[0u64].busy = true
+    g.crafts.cpus[0u64].held.add(5u64, 40u64)
+    assert g.place(cb(2i32, 1i32, 0i32), Kind.Cortex)
+    assert g.crafts.cpus.len() == 1u64 && !g.crafts.cpus[0u64].whole
+    assert g.place(cb(3i32, 1i32, 0i32), Kind.Cortex)
+    assert g.crafts.cpus.len() == 1u64 && g.crafts.cpus[0u64].whole && g.crafts.cpus[0u64].busy
+    assert g.crafts.cpus[0u64].held.count(5u64) == 40u64
+    // Joining it with another CPU keeps the one that has a job.
+    assert g.place(cb(5i32, 0i32, 0i32), Kind.Memory1k)
+    assert g.place(cb(5i32, 1i32, 0i32), Kind.Memory1k)
+    assert g.crafts.cpus.len() == 2u64
+    assert g.place(cb(4i32, 0i32, 0i32), Kind.Cortex)
+    assert g.place(cb(4i32, 1i32, 0i32), Kind.Cortex)
+    assert g.crafts.cpus.len() == 1u64 && g.crafts.cpus[0u64].busy
+    assert g.crafts.cpus[0u64].held.count(5u64) == 40u64
+    assert g.crafts.cpus[0u64].memory == 4096u64
+}
+
+test "the frame goes round a finished CPU and round each block of an unfinished one" {
+    let s: Shapes = Shapes.new()
+    let g: Grid = cb_grid()
+    let a: Pos = cb(2i32, 0i32, 0i32)
+    let b: Pos = cb(3i32, 0i32, 0i32)
+    assert g.place(a, Kind.Cortex)
+    assert g.place(b, Kind.Cortex)
+    let .Some(at) = g.graph.find(a) else { assert false; return }
+    assert g.graph.links(at, 63u8) == 0u8
+    g.crafts.restyle.clear()
+    assert g.place(cb(4i32, 0i32, 0i32), Kind.Memory1k)
+    // All three blocks have to be drawn anew.
+    assert g.crafts.restyle.len() == 3u64
+    assert g.graph.links(at, 63u8) == S_EAST
+    let .Some(mid) = g.graph.find(b) else { assert false; return }
+    assert g.graph.links(mid, 63u8) == S_EAST | S_WEST
+    let changes: Vec<Reshape> = g.reshape(s, b, false)
+    assert changes.len() == 3u64
+    assert g.remove(cb(4i32, 0i32, 0i32)) is .Some(_)
+    let .Some(again) = g.graph.find(a) else { assert false; return }
+    assert g.graph.links(again, 63u8) == 0u8
+}

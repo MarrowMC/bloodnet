@@ -1,0 +1,262 @@
+namespace bloodnet
+
+// The list of what a network has and can make, as every screen with a Terminal's list shows it.
+// It asks for a network and a player's choices, never for a block, so whatever can reach a
+// network can show it.
+
+/// Where a list gets its items from.
+@derive(Copy, Eq)
+pub enum PickFrom {
+    /// What the network can craft.
+    Craftable,
+    /// What it has or can craft; with a search text, every item and fluid there is.
+    Anything,
+    /// What it has or can craft.
+    Stored,
+}
+
+/// One line of the list.
+@derive(Copy, Eq)
+pub struct Shown {
+    pub item: u64
+    /// How many are in storage; thousandths of a bucket for a fluid.
+    pub count: u64
+    /// The network can make it.
+    pub craft: bool
+}
+
+/// A search text taken apart. Something is found when every word of the text goes with it.
+pub struct Search {
+    /// Parts of its name.
+    priv names: Vec<str>
+    /// For each word after an `@`, the mods that go with it.
+    priv homes: Vec<Map<u64, bool>>
+    /// For each word after a `#`, what is in the tags that go with it.
+    priv tagged: Vec<Map<u64, bool>>
+}
+
+/// Reads what was typed: words of a name, `@` with a mod, `#` with a tag.
+pub fn Search.new(text: str, c: Catalog) -> Search {
+    let s: Search = Search { names: Vec.new<str>(), homes: Vec.new<Map<u64, bool>>(), tagged: Vec.new<Map<u64, bool>>() }
+    for word in text.lower().split(" ") {
+        let n: u64 = word.len()
+        if n == 0u64 {
+            continue
+        }
+        let mark: u8 = word.byte(0u64)
+        if mark != 64u8 && mark != 35u8 {
+            s.names.push(word.clone())
+            continue
+        }
+        if n == 1u64 {
+            continue
+        }
+        let q: str = word[1u64..n].clone()
+        let found: Map<u64, bool> = Map.new<u64, bool>()
+        if mark == 64u8 {
+            for m in c.mods {
+                if m.contains(q) {
+                    found.insert(marrow.channel_hash(m), true)
+                }
+            }
+            s.homes.push(move found)
+            continue
+        }
+        // A tag whose name the game's list leaves out can still be asked for by its full name.
+        let exact: u64 = marrow.channel_hash(q)
+        for t in c.tags {
+            if t.id == exact || t.name.contains(q) {
+                for item in t.members {
+                    found.insert(item, true)
+                }
+            }
+        }
+        s.tagged.push(move found)
+    }
+    s
+}
+
+/// True when the plain `item`, which goes by `name` in small letters, is asked for.
+pub fn Search.finds(s: Search, c: Catalog, item: u64, name: str) -> bool {
+    for w in s.names {
+        if !name.contains(w) {
+            return false
+        }
+    }
+    for w in s.tagged {
+        if !w.contains(item) {
+            return false
+        }
+    }
+    if s.homes.is_empty() {
+        return true
+    }
+    let .Some(at) = c.thing_at.lookup(item) else { return false }
+    for w in s.homes {
+        if !w.contains(c.things[at].home) {
+            return false
+        }
+    }
+    true
+}
+
+/// One line with what it is sorted by.
+priv struct Sorted {
+    line: Shown
+    key: u64
+    name: str
+}
+
+/// Where each mod comes in the alphabet.
+priv fn mod_ranks(c: Catalog) -> Map<u64, u64> {
+    let names: Vec<str> = c.mods.clone()
+    names.sort_by { (a: str, b: str) -> std.Ordering => a.cmp(b) }
+    let out: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0u64..names.len() {
+        out.insert(marrow.channel_hash(names[i]), i)
+    }
+    out
+}
+
+/// What network `state` has and can make, chosen and sorted the way `h` says and as far as the
+/// View Cells `views` let it through. A `state` of `NONE` is a network that does not run.
+pub fn Grid.list_stock(g: Grid, names: Names, c: Catalog, state: u64, from: PickFrom, query: str, h: Habit, views: Vec<u64>) -> Vec<Shown> {
+    let online: bool = state < g.states.len()
+    let craft: Map<u64, bool> = if online { g.craftables(state) } else { Map.new<u64, bool>() }
+    let raw: Vec<Shown> = Vec.new<Shown>()
+    let show: Show = if from == PickFrom.Craftable { Show.Craftable } else { h.show }
+    if online {
+        for st in g.states[state].ledger.stacks {
+            let can: bool = craft.contains(st.item)
+            if st.count > 0u64 && (show != Show.Craftable || can) {
+                raw.push(Shown { item: st.item, count: st.count, craft: can })
+            }
+        }
+        if show != Show.Stored {
+            craft.for_each { item, _ =>
+                if g.states[state].ledger.count(item) == 0u64 {
+                    raw.push(Shown { item, count: 0u64, craft: true })
+                }
+            }
+        }
+    }
+    if from == PickFrom.Anything && query.len() > 0u64 {
+        // The names also hold blocks that are no items, so those only do until the catalog is there.
+        let all: Vec<u64> = if c.ready() { [t.id for t in c.things] } else { names.labels.keys() }
+        for item in all {
+            if (!online || g.states[state].ledger.count(item) == 0u64) && !craft.contains(item) {
+                raw.push(Shown { item, count: 0u64, craft: false })
+            }
+        }
+    }
+    let search: Search = Search.new(query, c)
+    let ranks: Map<u64, u64> = if h.sort == SortBy.Mod { mod_ranks(c) } else { Map.new<u64, u64>() }
+    let lines: Vec<Sorted> = Vec.with_capacity<Sorted>(raw.len())
+    for line in raw {
+        let fluid: bool = g.fluids.contains(line.item) || c.is_fluid(line.item)
+        if (fluid && h.sorts == Sorts.Items) || (!fluid && h.sorts == Sorts.Fluids) {
+            continue
+        }
+        let name: str = names.label(line.item).lower()
+        if !search.finds(c, g.base(line.item), name) || !g.view_shows(views, line.item) {
+            continue
+        }
+        let key: u64 = match h.sort {
+            .Name => 0u64,
+            // A bucket counts as much as an item.
+            .Amount => if fluid { (line.count + 999u64) / 1000u64 } else { line.count },
+            .Mod => if c.thing_at.lookup(g.base(line.item)) is .Some(at) { ranks.lookup(c.things[at].home) ?? NONE } else { NONE },
+        }
+        lines.push(Sorted { line, key, name })
+    }
+    // Most first, but A to Z, unless it is turned around. Equals always run from A to Z, and those
+    // that go by the same name keep to one order.
+    let low_first: bool = (h.sort == SortBy.Mod) != h.turned
+    let z_first: bool = h.sort == SortBy.Name && h.turned
+    lines.sort_by { (a: Sorted, b: Sorted) -> std.Ordering =>
+        if a.key != b.key {
+            if low_first { a.key.cmp(b.key) } else { b.key.cmp(a.key) }
+        } else {
+            if a.name == b.name { a.line.item.cmp(b.line.item) } else if z_first { b.name.cmp(a.name) } else { a.name.cmp(b.name) }
+        }
+    }
+    [l.line for l in lines]
+}
+
+/// What `who` ordered from network `state` and is there or can be made, the oldest order first.
+/// Neither the search nor any filter goes for it.
+pub fn Grid.list_wanted(g: Grid, state: u64, who: (u64, u64)) -> Vec<Shown> {
+    let items: Vec<u64> = g.wanted_by(who)
+    let out: Vec<Shown> = Vec.new<Shown>()
+    if items.is_empty() || state >= g.states.len() {
+        return out
+    }
+    let craft: Map<u64, bool> = g.craftables(state)
+    for item in items {
+        let count: u64 = g.states[state].ledger.count(item)
+        if count > 0u64 || craft.contains(item) || g.crafts.makes_for(who, item) {
+            out.push(Shown { item, count, craft: craft.contains(item) })
+        }
+    }
+    out
+}
+
+/// Ticks a list is kept before it is built again.
+priv const LIST_TICKS: u64 = 5u64
+
+/// The list on the open screen, and what it was built for.
+pub struct StockList {
+    pub rows: Vec<Shown>
+    /// What the player ordered, in a row of its own above the others.
+    pub pins: Vec<Shown>
+    /// True when the search and the filters leave nothing, neither below nor in the row of orders.
+    pub nothing: bool
+    /// Tick it was built in, or 0 to build it again.
+    pub tick: u64
+    priv state: u64
+    priv from: PickFrom
+    priv query: str
+    priv habit: Habit
+    priv views: Vec<u64>
+}
+
+/// No list yet.
+pub fn StockList.new() -> StockList {
+    StockList {
+        rows: Vec.new<Shown>()
+        pins: Vec.new<Shown>()
+        nothing: true
+        tick: 0u64
+        state: NONE
+        from: PickFrom.Stored
+        query: ""
+        habit: Habit.new((0u64, 0u64))
+        views: Vec.new<u64>()
+    }
+}
+
+/// Brings the list up to date for network `state`, if it is stale. While `hold` is true the lines
+/// stay where they are and only their amounts change, so that nothing moves away under the mouse.
+pub fn StockList.refresh(mut l: StockList, g: Grid, names: Names, c: Catalog, state: u64, from: PickFrom, query: str, h: Habit, views: Vec<u64>, hold: bool) {
+    let same: bool = l.tick != 0u64 && l.state == state && l.from == from && l.query == query && l.habit == h && l.views == views
+    if same && g.tick < l.tick + LIST_TICKS {
+        return
+    }
+    l.tick = most(g.tick, 1u64)
+    l.pins = if h.options.pins && from != PickFrom.Craftable { g.list_wanted(state, h.who) } else { Vec.new<Shown>() }
+    if same && hold {
+        for i in 0u64..l.rows.len() {
+            l.rows[i].count = if state < g.states.len() { g.states[state].ledger.count(l.rows[i].item) } else { 0u64 }
+        }
+        return
+    }
+    let up: Vec<u64> = [p.item for p in l.pins]
+    let all: Vec<Shown> = g.list_stock(names, c, state, from, query, h, views)
+    l.nothing = all.is_empty()
+    l.rows = [s for s in all if !up.contains(s.item)]
+    l.state = state
+    l.from = from
+    l.query = query.clone()
+    l.habit = h
+    l.views = views.clone()
+}

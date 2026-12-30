@@ -1,0 +1,311 @@
+namespace bloodnet
+
+// Facades: thin plates in front of a cable that look like any full block of the game or of another
+// mod, so that a cable can run through a wall unseen.
+//
+// The world shows a cable with facades as one block of its own, the carapace, which has a plain
+// plate on every covered side. The plates are part of the game's own block model, so they are lit
+// and drawn like any block. Which block each of them looks like is told to the game by place.
+
+/// Registry path of the item, and of the recipe that makes it.
+pub const FACADE_PATH: str = "facade"
+/// Registry path of the block the world shows for a cable with facades.
+pub const CARAPACE_PATH: str = "carapace"
+/// How thick a facade is, in sixteenths of a block.
+pub const FACADE_THICK: i16 = 2i16
+/// How many facades one block and four Cable Anchors make.
+priv const FACADES_MADE: i64 = 4i64
+/// Longest name of a block that a facade can look like.
+priv const BLOCK_NAME_MAX: u64 = 256u64
+
+/// What each covered face of a cable looks like.
+pub struct Facades {
+    /// Every block a facade of this world looks like, as `ns:path`.
+    pub names: Vec<str>
+    /// The index in `names` for each facade, by the place a part on that face would have.
+    pub on: Map<Pos, u64>
+    /// Goes up with every change to a facade, or to a part on the same face as one.
+    pub version: u64
+}
+
+pub fn Facades.new() -> Facades {
+    Facades { names: Vec.new<str>(), on: Map.new<Pos, u64>(), version: 1u64 }
+}
+
+/// The index of `name`, which is remembered from now on.
+pub fn Facades.index_of(mut f: Facades, name: str) -> u64 {
+    for i in 0u64..f.names.len() {
+        if f.names[i] == name {
+            return i
+        }
+    }
+    f.names.push(name.clone())
+    f.names.len() - 1u64
+}
+
+/// The plate on `face`, the whole side of the block.
+pub fn facade_box(face: u8) -> Cuboid {
+    Cuboid.of(0i16, 0i16, 0i16, 16i16, 16i16, FACADE_THICK).on(face)
+}
+
+/// What there is of a facade on `face`: the plate, or with `hole` the rim around a part.
+pub fn facade_boxes(face: u8, hole: bool) -> Vec<Cuboid> {
+    if !hole {
+        return [facade_box(face)]
+    }
+    [
+        Cuboid.of(0i16, 0i16, 0i16, 16i16, 2i16, FACADE_THICK).on(face),
+        Cuboid.of(0i16, 14i16, 0i16, 16i16, 16i16, FACADE_THICK).on(face),
+        Cuboid.of(0i16, 2i16, 0i16, 2i16, 14i16, FACADE_THICK).on(face),
+        Cuboid.of(14i16, 2i16, 0i16, 16i16, 14i16, FACADE_THICK).on(face),
+    ]
+}
+
+/// Puts a facade that looks like the block called `name` on the face `seat` of a cable. Returns
+/// false when there is no cable or it has a facade there.
+pub fn Grid.cover(mut g: Grid, seat: Pos, name: str) -> bool {
+    let .Some(at) = g.graph.index.lookup(seat.block()) else { return false }
+    let bit: u8 = 1u8 << seat.side
+    if !seat.is_part() || !g.graph.nodes[at].kind.is_cable() || (g.graph.nodes[at].covers & bit) != 0u8 {
+        return false
+    }
+    g.graph.nodes[at].covers = g.graph.nodes[at].covers | bit
+    let look: u64 = g.facades.index_of(name)
+    g.facades.on.insert(seat, look)
+    g.facades.version += 1u64
+    true
+}
+
+/// Takes the facade off the face `seat` of a cable and returns the index of its block's name.
+pub fn Grid.uncover(mut g: Grid, seat: Pos) -> Option<u64> {
+    let look: u64 = g.facades.on.remove(seat)?
+    if g.graph.index.lookup(seat.block()) is .Some(at) {
+        g.graph.nodes[at].covers = g.graph.nodes[at].covers & ((1u8 << seat.side) ^ 0xFFu8)
+    }
+    g.facades.version += 1u64
+    .Some(look)
+}
+
+/// The parts of the block at node `at` that can be seen and reached: all but the Cable Anchors
+/// behind a facade, which it hides. Other parts show through a hole in theirs.
+pub fn Graph.open_parts(g: Graph, at: u64) -> u8 {
+    let out: u8 = g.nodes[at].parts
+    for face in 0u8..6u8 {
+        let bit: u8 = 1u8 << face
+        if (out & g.nodes[at].covers & bit) != 0u8 && g.nodes[g.part_on(at, face)].kind == Kind.Anchor {
+            out = out ^ bit
+        }
+    }
+    out
+}
+
+/// Where a facade goes when a player clicks `face` of the block at `pos`: on that face of a
+/// cable, or else on the near side of a cable in front of it. The second value tells why not.
+pub fn Graph.facade_seat(g: Graph, pos: Pos, face: u8) -> Result<Pos, str> {
+    for (at, side) in [(pos, face), (pos.step(face), face_opposite(face))] {
+        let .Some(node) = g.index.lookup(at) else { continue }
+        if g.nodes[node].kind.is_cable() && (g.nodes[node].covers & (1u8 << side)) == 0u8 {
+            return .Ok(at.on(side))
+        }
+        if g.nodes[node].kind == Kind.Hub {
+            return .Err("A facade needs a cable behind it. There is none in here yet.")
+        }
+    }
+    .Err("A facade goes on a side of a cable that has none yet.")
+}
+
+/// Saves every facade: the names, and for each place the number of its name.
+pub fn Grid.write_facades(g: Grid) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push_u32_le(g.facades.names.len().to_u32())
+    for name in g.facades.names {
+        out.push_u32_le(name.len().to_u32())
+        for i in 0u64..name.len() {
+            out.push(name.byte(i))
+        }
+    }
+    out.push_u32_le(g.facades.on.len().to_u32())
+    for n in g.graph.nodes {
+        for face in 0u8..6u8 {
+            if g.facades.on.lookup(n.pos.on(face)) is .Some(look) {
+                if !n.pos.is_part() {
+                    put_pos(mut out, n.pos.on(face))
+                    out.push_u32_le(look.to_u32())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reads back what `Grid.write_facades` wrote. The cables have to be there already.
+pub fn Grid.read_facades(mut g: Grid, data: [u8]) -> Option<bool> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    let names: Vec<str> = Vec.new<str>()
+    for _ in 0u32..r.u32_le()? {
+        let b: std.text.Builder = std.text.Builder.with_capacity(32u64)
+        for _ in 0u32..r.u32_le()? {
+            b.push_byte(r.u8()?)
+        }
+        names.push(b.to_str())
+    }
+    for _ in 0u32..r.u32_le()? {
+        let seat: Pos = get_pos(mut r)?
+        let look: u64 = r.u32_le()?.to_u64()
+        if look < names.len() {
+            let _: bool = g.cover(seat, names[look])
+        }
+    }
+    .Some(true)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The item. It keeps the name of its block where the game's item model looks for it.
+
+/// The name of the block's side in the item's data, as `models/item/facade.json` calls it.
+priv const SIDE_KEY: str = "side"
+
+/// The data of a facade item that looks like the block called `name`, as the game's own text form.
+pub fn facade_data(name: str) -> str {
+    // The game names a block's text after its id, with dots.
+    let key: str = "block.${name.replace(":", ".").replace("/", ".")}"
+    "{\"minecraft:custom_data\":{\"${marrow.MATERIAL_OVERRIDES_KEY}\":{\"${SIDE_KEY}\":\"${name}\"}},\"minecraft:item_name\":{\"translate\":\"item.${MOD_ID}.facade.of\",\"with\":[{\"translate\":\"${key}\"}]}}"
+}
+
+/// `count` facades that look like the block called `name`.
+pub fn facade_stack(name: str, count: i64) -> marrow.StackHandle needs { marrow.WorldWrite } {
+    let meta: u32 = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_COMPONENTS, facade_data(name))
+    marrow.StackHandle { key: resource.key_from_bits(id_of(FACADE_PATH)), amount: count, aux_val: meta.to_u64() }
+}
+
+/// The name of the block in the raw data of a facade item: the text that follows the key.
+pub fn name_in_data(data: [u8]) -> Option<str> {
+    let key: [u8] = SIDE_KEY
+    let i: u64 = 0u64
+    while i + key.len() + 2u64 <= data.len() {
+        let here: bool = true
+        for k in 0u64..key.len() {
+            here = here && data[i + k] == key[k]
+        }
+        i += 1u64
+        if !here {
+            continue
+        }
+        let from: u64 = i - 1u64 + key.len() + 2u64
+        let len: u64 = data[from - 2u64].to_u64() * 256u64 + data[from - 1u64].to_u64()
+        if len == 0u64 || len > BLOCK_NAME_MAX || from + len > data.len() {
+            continue
+        }
+        let b: std.text.Builder = std.text.Builder.with_capacity(len)
+        for c in data[from..from + len] {
+            b.push_byte(c)
+        }
+        return .Some(b.to_str())
+    }
+    .None
+}
+
+/// The name of the block that the item with the data number `meta` looks like.
+pub fn facade_name(meta: u32) -> Option<str> needs { marrow.WorldRead } {
+    let data: [u8; 1024] = [0u8; 1024]
+    let got: i64 = marrow.WorldRead.component_read(meta, marrow.channel_hash("minecraft:custom_data"), mut data)
+    if got <= 0i64 || got > 1024i64 {
+        return .None
+    }
+    name_in_data(data[0u64..got.to_u64()])
+}
+
+/// True when a facade can look like the block called `name`: it has to fill its whole space and show
+/// one whole picture on each side, and it must not be a machine of bloodnet's.
+pub fn suits_facade(name: str) -> bool needs { marrow.Data, marrow.WorldRead } {
+    if kind_of_hash(marrow.channel_hash(name)) is .Some {
+        return false
+    }
+    let .Some(state) = marrow.WorldRead.block_state_id(name) else { return false }
+    let facts: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+    marrow.WorldRead.block_facts([state], mut facts) == 1u32 && (facts[0].flags & marrow.BLOCK_FULL_CUBE) != 0u32 && has_plain_sides(name, state)
+}
+
+/// The `ns:path` name of the item with the id hash `item`, out of all the game has.
+pub fn name_of_item(item: u64) -> Option<str> needs { marrow.Data } {
+    let items: u64 = marrow.channel_hash("minecraft:item")
+    let none: [u8; 0] = []
+    let len: i64 = marrow.Data.registry_ids(items, mut none)
+    if len <= 0i64 {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(len.to_u64(), 0u8)
+    if marrow.Data.registry_ids(items, mut buf.view_of_mut()) != len {
+        return .None
+    }
+    for name in std.text.from_utf8_lossy(buf.view_of()).split("\n") {
+        if name.len() > 0u64 && marrow.channel_hash(name) == item {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+/// The item in the middle of four Cable Anchors, in the way they make facades of it.
+pub fn facade_core(input: marrow.CraftInput) -> Option<u64> {
+    if input.recipe_hash != id_of(FACADE_PATH) || input.width != 3u8 || input.height != 3u8 {
+        return .None
+    }
+    let anchor: u64 = id_of(Kind.Anchor.path())
+    for i in 0u64..9u64 {
+        let held: Held = held_of(input.slots[i])
+        let fits: bool = if i == 4u64 { held.count > 0u64 } else if i % 2u64 == 1u64 { held.item == anchor } else { held.count == 0u64 }
+        if !fits {
+            return .None
+        }
+    }
+    .Some(held_of(input.slots[4]).item)
+}
+
+/// `.CraftEval`: any full block with a Cable Anchor on each side of it makes facades. The game asks
+/// this for whatever lies in a crafting grid, so the cheap checks come first.
+pub fn on_craft_eval() needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(input) = marrow.WorldWrite.craft_input() else { return }
+    let .Some(item) = facade_core(input) else { return }
+    let .Some(name) = name_of_item(item) else { return }
+    if suits_facade(name) {
+        let _: bool = marrow.WorldWrite.set_craft_output(facade_stack(name, FACADES_MADE), [])
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Clicks and breaks.
+
+/// Uses the facade in a player's hand on the face they clicked: `tap` tells which, and `meta` is the
+/// number of the item's data.
+pub fn Live.place_facade(mut live: Live, tap: Tap, meta: u32) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(name) = facade_name(meta) else {
+        live.say("This facade does not look like anything. Craft one from a block and four Cable Anchors.")
+        return
+    }
+    match live.grid.graph.facade_seat(tap.pos, tap.face) {
+        .Err(why) => live.say(why),
+        .Ok(seat) => {
+            if take_from_hand(tap.player, id_of(FACADE_PATH), meta) && live.grid.cover(seat, name) {
+                live.dirty = true
+                live.touched.push(seat.block())
+                marrow.Core.cancel_event()
+            }
+        }
+    }
+}
+
+/// Takes the facade off `seat` and, unless `free`, leaves it in the world.
+pub fn Live.strip(mut live: Live, seat: Pos, free: bool) {
+    let .Some(look) = live.grid.uncover(seat) else { return }
+    if !free {
+        live.drops.push(Drop { pos: seat, item: id_of(FACADE_PATH), look: .Some(look) })
+    }
+}
+
+/// Takes every facade off the cable at `pos`.
+pub fn Live.strip_all(mut live: Live, pos: Pos, free: bool) {
+    for face in 0u8..6u8 {
+        live.strip(pos.on(face), free)
+    }
+}

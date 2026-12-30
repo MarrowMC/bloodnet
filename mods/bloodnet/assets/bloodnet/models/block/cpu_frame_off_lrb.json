@@ -1,0 +1,55 @@
+{
+  "parent": "minecraft:block/block",
+  "textures": {
+    "skin": "bloodnet:block/cpu_frame_off",
+    "particle": "bloodnet:block/cpu_frame_off"
+  },
+  "elements": [
+    {
+      "from": [
+        0,
+        14,
+        0
+      ],
+      "to": [
+        16,
+        16,
+        1.75
+      ],
+      "faces": {
+        "north": {
+          "uv": [
+            7.625,
+            0.125,
+            11.625,
+            0.625
+          ],
+          "texture": "#skin"
+        }
+      }
+    },
+    {
+      "from": [
+        0,
+        14,
+        0
+      ],
+      "to": [
+        16,
+        16,
+        1.75
+      ],
+      "faces": {
+        "down": {
+          "uv": [
+            11.875,
+            0.125,
+            15.875,
+            0.5625
+          ],
+          "texture": "#skin"
+        }
+      }
+    }
+  ]
+}

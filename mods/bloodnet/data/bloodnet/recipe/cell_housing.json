@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "IGI",
+    "F F",
+    "III"
+  ],
+  "key": {
+    "I": "minecraft:iron_ingot",
+    "G": "minecraft:glass_pane",
+    "F": "bloodnet:filament"
+  },
+  "result": {
+    "id": "bloodnet:cell_housing",
+    "count": 1
+  }
+}

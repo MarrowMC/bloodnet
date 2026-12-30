@@ -1,0 +1,15 @@
+namespace bloodnet
+
+test "every fault has a name, a reason and something to do about it" {
+    for k in all_faults() {
+        assert FaultKind.from_code(k.code()) == .Some(k)
+        let f: Fault = Fault { kind: k, pos: Pos.at(0i32, 0i32, 0i32, 0i32), block: Kind.Outlet.code(), value: 20u64, extra: 50u64 }
+        let title: str = k.title(f.block)
+        assert title.len() > 4u64 && title.len() <= 32u64
+        assert f.reason().ends_with(".") && f.advice().ends_with(".")
+    }
+    assert FaultKind.from_code(99u64) is .None
+    assert FaultKind.NoChannel.title(Kind.Intake.code()) == "Import Bus has no channel"
+    assert duration(1u64) == "1 second" && duration(90u64) == "90 seconds"
+    assert duration(600u64) == "10 minutes" && duration(7200u64) == "2 hours"
+}

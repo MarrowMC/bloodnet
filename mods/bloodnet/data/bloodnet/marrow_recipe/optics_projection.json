@@ -1,0 +1,19 @@
+{
+  "type": "bloodnet:optics",
+  "optics": "projection",
+  "blank": "minecraft:gold_block",
+  "costs": [
+    {
+      "id": "bloodnet:lattice",
+      "count": 16
+    },
+    {
+      "id": "bloodnet:circuit_sensor",
+      "count": 16
+    }
+  ],
+  "result": {
+    "id": "bloodnet:optics_projection",
+    "count": 1
+  }
+}

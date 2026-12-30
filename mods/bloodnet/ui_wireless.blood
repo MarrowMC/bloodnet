@@ -1,0 +1,46 @@
+namespace bloodnet
+
+/// The Wireless Access Point screen: its boosters, how far it reaches and what that costs, and the
+/// player's inventory to add boosters or link a Wireless Terminal from.
+pub fn draw_access_point(mut live: Live) needs { marrow.Ui } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else {
+        live.want_close = true
+        return
+    }
+    let (ox, oy): (f32, f32) = ui_frame_slots(th, "bloodnet.ap", "Wireless Access Point", 178.0f32, 184.0f32)
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.close", "Done", true, marrow.rect(ox + 132.0f32, oy + 3.0f32, 38.0f32, 13.0f32)) {
+        live.want_close = true
+    }
+    let x: f32 = ox + 8.0f32
+    let boosters: u64 = live.grid.graph.nodes[node].boosters
+    let online: bool = live.grid.graph.online(node)
+    let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "bloodnet.ap.boosters", ui_item(id_of("wireless_booster"), boosters), marrow.SLOT_FLAG_DARK, marrow.rect(x, oy + 20.0f32, 18.0f32, 18.0f32))
+    if boosters > 0u64 && !(act is .None) {
+        live.actions.push(UiAction { kind: ACT_UNBOOST, slot: 0u64, item: 0u64, one: act is .PickupHalf, left: 0u64, age: 0u64 })
+    }
+    let reach: u64 = live.grid.graph.tuning.reach_of(boosters).floor().to_u64()
+    ui_text("bloodnet.ap.reach", "Reaches ${group(reach)} blocks", x + 24.0f32, oy + 20.0f32, if online { UI_TEXT } else { UI_DIM })
+    let draw: u64 = live.grid.own_draw(node)
+    ui_text("bloodnet.ap.draw", "Uses ${bu_rate(draw)} BU a tick", x + 24.0f32, oy + 30.0f32, UI_DIM)
+    ui_bar(marrow.rect(x, oy + 42.0f32, 162.0f32, 4.0f32), boosters, BOOSTERS_MAX, UI_ACCENT)
+    let status: str = if online { "Online: ${boosters} of ${BOOSTERS_MAX} boosters" } else { live.grid.offline_text(node) }
+    let y: f32 = ui_paragraph("bloodnet.ap.status", status, x, oy + 49.0f32, 162.0f32, 3u64, if online { UI_OK } else { UI_BAD })
+    if y < oy + 60.0f32 {
+        let _: f32 = ui_paragraph("bloodnet.ap.hint", "Click boosters to add them, or a Wireless Terminal to link it.", x, oy + 60.0f32, 162.0f32, 2u64, UI_DIM)
+    }
+    let (slot, pick): (i32, marrow.SlotAction) = live.draw_bag(th, x, oy + 88.0f32)
+    if slot < 0i32 || pick is .None {
+        return
+    }
+    let at: u64 = slot.to_u64()
+    if at >= live.inv.len() {
+        return
+    }
+    let item: u64 = live.inv[at].item
+    if item == id_of("wireless_booster") {
+        live.actions.push(UiAction { kind: ACT_BOOST, slot: at, item: 0u64, one: pick is .PickupHalf, left: 0u64, age: 0u64 })
+    } else if is_handset(item) {
+        live.actions.push(UiAction { kind: ACT_LINK, slot: at, item: 0u64, one: false, left: 0u64, age: 0u64 })
+    }
+}

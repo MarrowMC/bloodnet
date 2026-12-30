@@ -1,0 +1,638 @@
+namespace bloodnet
+
+/// First four bytes of a bloodnet save: "BNET".
+pub const SAVE_MAGIC: u32 = 0x54454E42u32
+/// Layout version of the save. Version 1 kept the stock at the Controller; those saves live
+/// under a key of their own and are left as they are.
+pub const SAVE_VERSION: u32 = 3u32
+
+/// Writes a position, with the face for a part.
+pub fn put_pos(mut out: Vec<u8>, p: Pos) {
+    out.push_u32_le(p.dim.to_u32())
+    out.push_u32_le(p.x.to_u32())
+    out.push_u32_le(p.y.to_u32())
+    out.push_u32_le(p.z.to_u32())
+    out.push(p.side)
+}
+
+/// Reads back what `put_pos` wrote.
+pub fn get_pos(mut r: std.bytes.Reader) -> Option<Pos> {
+    let dim: i32 = r.i32_le()?
+    let x: i32 = r.i32_le()?
+    let y: i32 = r.i32_le()?
+    let z: i32 = r.i32_le()?
+    let side: u8 = r.u8()?
+    .Some(Pos { dim, x, y, z, side })
+}
+
+/// Writes a network's storage plan.
+pub fn put_plan(mut out: Vec<u8>, l: Ledger) {
+    out.push_u64_le(l.default_limit)
+    out.push(if l.default_overflow == Overflow.Void { 1u8 } else { 0u8 })
+    out.push_u32_le(l.rules.len().to_u32())
+    for r in l.rules {
+        out.push_u64_le(r.item)
+        out.push_u64_le(r.limit)
+        out.push_u64_le(r.keep)
+        out.push(if r.overflow == Overflow.Void { 1u8 } else { 0u8 })
+    }
+}
+
+priv fn get_overflow(mut r: std.bytes.Reader) -> Option<Overflow> {
+    .Some(if r.u8()? == 1u8 { Overflow.Void } else { Overflow.Refuse })
+}
+
+/// Reads a storage plan back into `l`.
+pub fn get_plan(mut r: std.bytes.Reader, mut l: Ledger) -> Option<bool> {
+    l.default_limit = r.u64_le()?
+    l.default_overflow = get_overflow(mut r)?
+    let rules: u32 = r.u32_le()?
+    for _ in 0u32..rules {
+        let item: u64 = r.u64_le()?
+        let limit: u64 = r.u64_le()?
+        let keep: u64 = r.u64_le()?
+        let overflow: Overflow = get_overflow(mut r)?
+        l.set_rule(Rule { item, limit, keep, overflow })
+    }
+    .Some(true)
+}
+
+// What else a block remembers, saved only when it is not what a new block has. Each entry is
+// one of these numbers, the length of its data and the data, so that an older version can skip
+// what it does not know. Never reuse a number.
+priv const X_TINT: u8 = 1u8
+priv const X_RANK: u8 = 2u8
+priv const X_SLOTS: u8 = 3u8
+priv const X_ENERGY: u8 = 4u8
+priv const X_FUEL: u8 = 5u8
+priv const X_SOURCE: u8 = 6u8
+priv const X_OPEN: u8 = 7u8
+priv const X_BUS: u8 = 20u8
+priv const X_TUNNEL: u8 = 21u8
+/// Section of the data of stacks that wait in tunnels. Only read: they are in the table of all
+/// items with data now.
+priv const S_PINS: u8 = 20u8
+priv const X_FRONT: u8 = 10u8
+priv const X_PORT: u8 = 11u8
+priv const X_WATCH: u8 = 40u8
+priv const X_BOOSTERS: u8 = 50u8
+priv const X_DEPOT: u8 = 80u8
+priv const X_HOLD: u8 = 81u8
+priv const X_SHELF: u8 = 82u8
+priv const X_SPENT: u8 = 83u8
+/// The upgrade cards. They come before a bus's filter, as they decide how many slots it has.
+priv const X_UPGRADES: u8 = 90u8
+priv const X_GATE: u8 = 91u8
+/// How an Export Bus goes through its filter slots, and whether it only crafts.
+priv const X_ROTA: u8 = 92u8
+priv const X_LEVEL: u8 = 93u8
+priv const X_WEAR: u8 = 70u8
+
+priv fn put_extra(mut out: Vec<u8>, code: u8, data: Vec<u8>) {
+    out.push(code)
+    out.push_u32_le(data.len().to_u32())
+    for b in data {
+        out.push(b)
+    }
+}
+
+/// Writes a block or part. `home` is the number of its plan.
+pub fn put_node(mut out: Vec<u8>, n: Node, home: u32, fluids: Map<u64, bool>) {
+    put_pos(mut out, n.pos)
+    out.push(n.kind.code())
+    // Where the one item of a bus was, before it had nine filter slots.
+    out.push_u64_le(0u64)
+    out.push_u32_le(home)
+    let extra: Vec<u8> = Vec.new<u8>()
+    let count: u8 = 0u8
+    if n.tint != TINT_PLAIN {
+        put_extra(mut extra, X_TINT, [n.tint])
+        count = count + 1u8
+    }
+    if n.rank != 0i32 {
+        let d: Vec<u8> = Vec.new<u8>()
+        d.push_u32_le(n.rank.to_u32())
+        put_extra(mut extra, X_RANK, d)
+        count = count + 1u8
+    }
+    if n.slots.len() > 0u64 {
+        let d: Vec<u8> = Vec.new<u8>()
+        for id in n.slots {
+            d.push_u64_le(id)
+        }
+        put_extra(mut extra, X_SLOTS, d)
+        count = count + 1u8
+    }
+    if n.energy > 0u64 {
+        let d: Vec<u8> = Vec.new<u8>()
+        d.push_u64_le(n.energy)
+        put_extra(mut extra, X_ENERGY, d)
+        count = count + 1u8
+    }
+    if n.fuel_count > 0u64 || n.burn > 0u64 {
+        let d: Vec<u8> = Vec.new<u8>()
+        d.push_u64_le(n.fuel_item)
+        d.push_u64_le(n.fuel_count)
+        d.push_u64_le(n.burn)
+        put_extra(mut extra, X_FUEL, d)
+        count = count + 1u8
+    }
+    if n.power_type != 0u8 || n.power_rate != 0u64 {
+        let d: Vec<u8> = Vec.new<u8>()
+        d.push(n.power_type)
+        d.push_u64_le(n.power_rate)
+        put_extra(mut extra, X_SOURCE, d)
+        count = count + 1u8
+    }
+    if n.kind is .Toggle | .ToggleInverted {
+        put_extra(mut extra, X_OPEN, [if n.open { 1u8 } else { 0u8 }])
+        count = count + 1u8
+    }
+    if n.upgrades.total() > 0u64 {
+        put_extra(mut extra, X_UPGRADES, n.upgrades.encode())
+        count = count + 1u8
+    }
+    if n.wear != Wear.Any {
+        put_extra(mut extra, X_WEAR, [n.wear.code()])
+        count = count + 1u8
+    }
+    if n.gate.when != When.Always {
+        put_extra(mut extra, X_GATE, [n.gate.when.code(), if n.gate.pulsed { 1u8 } else { 0u8 }])
+        count = count + 1u8
+    }
+    if !n.bus.is_open() {
+        put_extra(mut extra, X_BUS, n.bus.encode(fluids))
+        count = count + 1u8
+    }
+    if n.bus.order != Rota.First || n.bus.craft_only {
+        let d: Vec<u8> = [n.bus.order.code()]
+        d.push_u64_le(n.bus.next)
+        d.push(if n.bus.craft_only { 1u8 } else { 0u8 })
+        put_extra(mut extra, X_ROTA, d)
+        count = count + 1u8
+    }
+    if n.kind.is_emitter() {
+        put_extra(mut extra, X_LEVEL, n.level.encode(fluids))
+        count = count + 1u8
+    }
+    if n.kind == Kind.Tunnel {
+        put_extra(mut extra, X_TUNNEL, n.end.encode())
+        count = count + 1u8
+    }
+    if n.front != SIDE_WHOLE {
+        put_extra(mut extra, X_FRONT, [n.front])
+        count = count + 1u8
+    }
+    if n.kind == Kind.IoPort {
+        let pass: u8 = match n.port.pass { .Empty => 0u8, .Full => 1u8, .Done => 2u8 }
+        put_extra(mut extra, X_PORT, [if n.port.fill { 1u8 } else { 0u8 }, pass])
+        count = count + 1u8
+    }
+    if n.watch != 0u64 || n.locked {
+        let d: Vec<u8> = Vec.new<u8>()
+        d.push_u64_le(n.watch)
+        d.push((if n.locked { 1u8 } else { 0u8 }) | (if fluids.contains(n.watch) { 2u8 } else { 0u8 }))
+        put_extra(mut extra, X_WATCH, d)
+        count = count + 1u8
+    }
+    if n.boosters != 0u64 {
+        put_extra(mut extra, X_BOOSTERS, [n.boosters.to_u8()])
+        count = count + 1u8
+    }
+    if n.spent {
+        put_extra(mut extra, X_SPENT, [1u8])
+        count = count + 1u8
+    }
+    if !n.depot.is_plain() {
+        put_extra(mut extra, X_DEPOT, [n.depot.flags()])
+        count = count + 1u8
+    }
+    if !n.depot.hold.is_empty() {
+        put_extra(mut extra, X_HOLD, write_stacks(n.depot.hold, fluids))
+        count = count + 1u8
+    }
+    if !n.shelf.is_plain() {
+        put_extra(mut extra, X_SHELF, n.shelf.encode(fluids))
+        count = count + 1u8
+    }
+    out.push(count)
+    for b in extra {
+        out.push(b)
+    }
+}
+
+priv fn get_data(mut r: std.bytes.Reader, len: u32) -> Option<Vec<u8>> {
+    let data: Vec<u8> = Vec.with_capacity<u8>(len.to_u64())
+    for _ in 0u32..len {
+        data.push(r.u8()?)
+    }
+    .Some(move data)
+}
+
+/// Reads what else a block remembers.
+pub fn get_extras(mut r: std.bytes.Reader, mut n: Node, mut fluids: Map<u64, bool>) -> Option<bool> {
+    let count: u8 = r.u8()?
+    for _ in 0u8..count {
+        let code: u8 = r.u8()?
+        let len: u32 = r.u32_le()?
+        match code {
+            1u8 => { n.tint = r.u8()? }
+            2u8 => { n.rank = r.i32_le()? }
+            3u8 => {
+                for i in 0u64..(len.to_u64() / 8u64) {
+                    let id: u64 = r.u64_le()?
+                    if i < n.slots.len() {
+                        n.slots[i] = id
+                    }
+                }
+            }
+            4u8 => { n.energy = r.u64_le()? }
+            5u8 => {
+                n.fuel_item = r.u64_le()?
+                n.fuel_count = r.u64_le()?
+                n.burn = r.u64_le()?
+            }
+            6u8 => {
+                n.power_type = r.u8()?
+                n.power_rate = r.u64_le()?
+            }
+            7u8 => { n.open = r.u8()? == 1u8 }
+            20u8 => {
+                let data: Vec<u8> = get_data(mut r, len)?
+                let _: bool = n.decode_bus(data.view_of(), mut fluids)?
+            }
+            21u8 => {
+                let data: Vec<u8> = get_data(mut r, len)?
+                n.end = End.decode(data.view_of())?
+            }
+            10u8 => { n.front = r.u8()? }
+            11u8 => {
+                let fill: bool = r.u8()? == 1u8
+                let pass: PassWhen = match r.u8()? { 1u8 => PassWhen.Full, 2u8 => PassWhen.Done, _ => PassWhen.Empty }
+                n.port = PortPlan { fill, pass }
+            }
+            40u8 => {
+                n.watch = r.u64_le()?
+                let flags: u8 = r.u8()?
+                n.locked = (flags & 1u8) != 0u8
+                if (flags & 2u8) != 0u8 {
+                    fluids.insert(n.watch, true)
+                }
+            }
+            50u8 => { n.boosters = least(r.u8()?.to_u64(), BOOSTERS_MAX) }
+            83u8 => { n.spent = r.u8()? == 1u8 }
+            80u8 => { n.depot.set_flags(r.u8()?) }
+            81u8 => {
+                let data: Vec<u8> = get_data(mut r, len)?
+                n.depot.hold = read_stacks(data.view_of(), mut fluids)?
+            }
+            82u8 => {
+                let data: Vec<u8> = get_data(mut r, len)?
+                let _: bool = n.shelf.decode(data.view_of(), mut fluids)?
+            }
+            90u8 => {
+                let data: Vec<u8> = get_data(mut r, len)?
+                let _: bool = n.decode_cards(data.view_of())?
+            }
+            70u8 => { n.wear = Wear.from_code(r.u8()?) }
+            91u8 => {
+                n.gate.when = When.from_code(r.u8()?)
+                n.gate.pulsed = r.u8()? == 1u8
+            }
+            92u8 => {
+                n.bus.order = Rota.from_code(r.u8()?)
+                n.bus.next = r.u64_le()?
+                n.bus.craft_only = r.u8()? == 1u8
+            }
+            93u8 => {
+                let data: Vec<u8> = get_data(mut r, len)?
+                n.level = Level.decode(data.view_of(), mut fluids)?
+            }
+            _ => {
+                for _ in 0u32..len {
+                    let _: u8 = r.u8()?
+                }
+            }
+        }
+    }
+    .Some(true)
+}
+
+/// Writes a Dashboard's tiles.
+pub fn put_board(mut out: Vec<u8>, b: Board) {
+    out.push(b.widgets.len().to_u8())
+    for w in b.widgets {
+        out.push(w.gauge.code())
+        out.push(w.look.code())
+        out.push_u64_le(w.item)
+    }
+}
+
+/// Reads a Dashboard's tiles back.
+pub fn get_board(mut r: std.bytes.Reader) -> Option<Board> {
+    let count: u8 = r.u8()?
+    let board: Board = Board { widgets: Vec.new<Widget>() }
+    for _ in 0u8..count {
+        let gauge: Gauge = Gauge.from_code(r.u8()?)?
+        let look: Look = Look.from_code(r.u8()?)?
+        let item: u64 = r.u64_le()?
+        let _: bool = board.add(Widget { gauge, look, item })
+    }
+    .Some(move board)
+}
+
+/// Section with the programs of the storage cells and View Cells.
+priv const SECT_PROGRAMS: u8 = 11u8
+
+priv fn put_programs(g: Grid) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for c in g.cells {
+        if c.program.entries.is_empty() {
+            continue
+        }
+        out.push_u64_le(c.id)
+        out.push(c.program.entries.len().to_u8())
+        for e in c.program.entries {
+            out.push(match e.by { .Item => 0u8, .Tag => 1u8, .Mod => 2u8 })
+            out.push_u64_le(e.key)
+            out.push_u16_le(e.name.len().to_u16())
+            for i in 0u64..e.name.len() {
+                out.push(e.name.byte(i))
+            }
+        }
+    }
+    out
+}
+
+/// Reads the programs back. What their lines cover is worked out later, from the game's lists.
+priv fn get_programs(mut g: Grid, data: Vec<u8>) -> Option<bool> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data.view_of())
+    while r.remaining() > 0u64 {
+        let id: u64 = r.u64_le()?
+        let count: u8 = r.u8()?
+        let p: Program = Program.empty()
+        for _ in 0u8..count {
+            let by: By = match r.u8()? { 1u8 => By.Tag, 2u8 => By.Mod, _ => By.Item }
+            let key: u64 = r.u64_le()?
+            let len: u16 = r.u16_le()?
+            let raw: [u8] = r.take(len.to_u64())?
+            p.entries.push(Entry { by, key, name: std.text.from_utf8_lossy(raw) })
+        }
+        if g.cell_of.lookup(id) is .Some(at) {
+            g.cells[at].program = move p
+        }
+    }
+    .Some(true)
+}
+
+/// The section with the looks of the facades.
+priv const SECTION_FACADES: u8 = 60u8
+
+/// The section with what is behind the numbers of items with data.
+priv const SECTION_SPECIALS: u8 = 70u8
+
+/// Adds one system's data to the save. `code` says whose it is; an older version of bloodnet
+/// skips a section it does not know. Never reuse a code.
+pub fn put_section(mut out: Vec<u8>, code: u8, data: Vec<u8>) {
+    put_extra(mut out, code, data)
+}
+
+/// Everything that must outlive a world reload, as bytes: the blocks and parts with what each
+/// is set to and holds, each network's storage plan, every storage cell, and each Dashboard's
+/// tiles. Histories and per-tick counters are left out; they rebuild themselves.
+pub fn Grid.encode(mut g: Grid) -> Vec<u8> {
+    // Each block takes its share of the energy into the save, so no network needs an entry.
+    let pools: Vec<u64> = [s.energy for s in g.states]
+    g.spread_energy()
+    let out: Vec<u8> = Vec.with_capacity<u8>(64u64 + g.graph.nodes.len() * 36u64)
+    out.push_u32_le(SAVE_MAGIC)
+    out.push_u32_le(SAVE_VERSION)
+    let number: Vec<u32> = Vec.new<u32>()
+    let live: u32 = 0u32
+    for s in g.states {
+        number.push(live)
+        if s.live {
+            live = live + 1u32
+        }
+    }
+    out.push_u32_le(live)
+    for s in g.states {
+        if s.live {
+            out.push(if s.powered { 1u8 } else { 0u8 })
+            put_plan(mut out, s.ledger)
+        }
+    }
+    out.push_u32_le(g.graph.nodes.len().to_u32())
+    // A part is only taken in once its cable is there, so the blocks go first.
+    for pass in 0u64..2u64 {
+        for n in g.graph.nodes {
+            if n.pos.is_part() == (pass == 1u64) {
+                put_node(mut out, n, number[n.home], g.fluids)
+            }
+        }
+    }
+    for i in 0u64..g.graph.nodes.len() {
+        g.graph.nodes[i].energy = 0u64
+    }
+    for i in 0u64..g.states.len() {
+        g.states[i].energy = pools[i]
+    }
+    out.push_u64_le(g.next_cell)
+    out.push_u32_le(g.cells.len().to_u32())
+    for c in g.cells {
+        out.push_u64_le(c.id)
+        out.push(c.tier)
+        out.push(if c.view { 2u8 } else if c.stuff == Stuff.Fluids { 1u8 } else { 0u8 })
+        out.push((if c.deny { 1u8 } else { 0u8 }) | (if c.void { 2u8 } else { 0u8 }) | (if c.even { 4u8 } else { 0u8 }) | (if c.fuzzy { 8u8 } else { 0u8 }) | c.wear.code() << 4u8)
+        // Programs moved to a section of their own when they learned about tags.
+        out.push_u32_le(0u32)
+        out.push_u32_le(c.stacks.len().to_u32())
+        for st in c.stacks {
+            out.push_u64_le(st.item)
+            out.push_u64_le(st.count)
+        }
+    }
+    out.push_u32_le(g.board_of.len().to_u32())
+    for n in g.graph.nodes {
+        if n.kind != Kind.Monitor {
+            continue
+        }
+        let .Some(at) = g.board_of.lookup(n.pos) else { continue }
+        put_pos(mut out, n.pos)
+        put_board(mut out, g.boards[at])
+    }
+    out.push_u32_le(g.sizes.len().to_u32())
+    for st in g.sizes {
+        out.push_u64_le(st.item)
+        out.push(st.count.to_u8())
+    }
+    g.put_sections(mut out)
+    // Last, as it goes by what all the others refer to.
+    let specials: Vec<u8> = g.put_specials(out.view_of())
+    if !specials.is_empty() {
+        put_section(mut out, SECTION_SPECIALS, specials)
+    }
+    out
+}
+
+/// The data of every system that keeps its own.
+priv fn Grid.put_sections(g: Grid, mut out: Vec<u8>) {
+    put_section(mut out, SECT_PROGRAMS, put_programs(g))
+    g.crafts.put_sections(mut out)
+    g.fabs.put_sections(mut out)
+    if g.facades.on.len() > 0u64 {
+        put_section(mut out, SECTION_FACADES, g.write_facades())
+    }
+    if !g.habits.is_empty() {
+        put_section(mut out, SECTION_HABITS, g.put_habits())
+    }
+    if !g.wanted.is_empty() {
+        put_section(mut out, SECTION_WANTED, g.put_wanted())
+    }
+    if g.reach.handsets.len() > 0u64 {
+        let d: Vec<u8> = Vec.new<u8>()
+        g.reach.put_handsets(mut d)
+        put_section(mut out, SECTION_HANDSETS, d)
+        let views: Vec<u8> = g.reach.put_views()
+        if !views.is_empty() {
+            put_section(mut out, SECTION_HANDSET_VIEWS, views)
+        }
+        let cards: Vec<u8> = g.reach.put_cards()
+        if !cards.is_empty() {
+            put_section(mut out, SECTION_HANDSET_CARDS, cards)
+        }
+    }
+    if g.reach.spatial.touched() {
+        let d: Vec<u8> = Vec.new<u8>()
+        g.reach.spatial.put(mut d, g.fluids)
+        put_section(mut out, SECTION_SPATIAL, d)
+        put_section(mut out, SECTION_PIECES, g.reach.spatial.put_works())
+        let fabs: Vec<u8> = g.reach.spatial.put_fabs()
+        if fabs.len() > 1u64 {
+            put_section(mut out, SECTION_PIECE_FABS, fabs)
+        }
+    }
+}
+
+/// Reads one section back. A section with an unknown code is left alone.
+priv fn Grid.get_section(mut g: Grid, code: u8, data: Vec<u8>) -> Option<bool> {
+    if code == S_PINS {
+        return g.decode_pins(data)
+    }
+    if code == SECT_PROGRAMS {
+        return get_programs(mut g, data)
+    }
+    let _: bool = g.crafts.get_section(code, data)?
+    let _: bool = g.fabs.get_section(code, data)?
+    if code == SECTION_FACADES {
+        return g.read_facades(data)
+    }
+    if code == SECTION_SPECIALS {
+        return g.get_specials(data)
+    }
+    match code {
+        40u8 => g.get_habits(data),
+        SECTION_WANTED => g.get_wanted(data),
+        41u8 => g.reach.get_views(data),
+        50u8 => g.reach.get_handsets(data),
+        51u8 => g.reach.spatial.get(data, mut g.fluids),
+        52u8 => g.reach.spatial.get_works(data),
+        SECTION_PIECE_FABS => g.reach.spatial.get_fabs(data),
+        SECTION_HANDSET_CARDS => g.reach.get_cards(data),
+        _ => .Some(true),
+    }
+}
+
+/// Rebuilds a world from `Grid.encode` bytes. `.None` means the bytes are not a save this
+/// version understands; the caller must then leave the stored save alone.
+pub fn Grid.decode(bytes: [u8]) -> Option<Grid> {
+    Grid.decode_with(bytes, Tuning.usual())
+}
+
+/// The same with the numbers of the settings file.
+pub fn Grid.decode_with(bytes: [u8], tuning: Tuning) -> Option<Grid> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    if r.u32_le()? != SAVE_MAGIC || r.u32_le()? != SAVE_VERSION {
+        return .None
+    }
+    let g: Grid = Grid.new()
+    g.graph.tuning = tuning
+    let origin: Pos = Pos.at(0i32, 0i32, 0i32, 0i32)
+    let states: u32 = r.u32_le()?
+    for _ in 0u32..states {
+        let s: NetState = NetState.new(origin)
+        s.powered = r.u8()? == 1u8
+        // The network was up when it was saved, if it could be: no need to log it again.
+        s.was_online = s.powered
+        let _: bool = get_plan(mut r, mut s.ledger)?
+        g.states.push(move s)
+    }
+    let nodes: u32 = r.u32_le()?
+    for _ in 0u32..nodes {
+        let pos: Pos = get_pos(mut r)?
+        let kind: Kind = Kind.from_code(r.u8()?)?
+        let filter: u64 = r.u64_le()?
+        let home: u32 = r.u32_le()?
+        if !g.graph.add(pos, kind) {
+            return .None
+        }
+        let at: u64 = g.graph.nodes.len() - 1u64
+        let _: u64 = g.graph.nodes[at].bus.set(0u64, filter)
+        g.graph.nodes[at].home = if home < states { home.to_u64() } else { NONE }
+        let _: bool = get_extras(mut r, mut g.graph.nodes[at], mut g.fluids)?
+    }
+    g.next_cell = r.u64_le()?
+    let cells: u32 = r.u32_le()?
+    for _ in 0u32..cells {
+        let id: u64 = r.u64_le()?
+        let tier: u8 = r.u8()?
+        let made_for: u8 = r.u8()?
+        let stuff: Stuff = if made_for == 1u8 { Stuff.Fluids } else { Stuff.Items }
+        let flags: u8 = r.u8()?
+        let c: Cell = if made_for == 2u8 { Cell.new_view(id) } else { Cell.new(id, tier, stuff) }
+        c.deny = (flags & 1u8) != 0u8
+        c.void = (flags & 2u8) != 0u8
+        c.even = (flags & 4u8) != 0u8
+        c.fuzzy = (flags & 8u8) != 0u8
+        c.wear = Wear.from_code(flags >> 4u8 & 7u8)
+        let only: u32 = r.u32_le()?
+        for _ in 0u32..only {
+            c.program.entries.push(Entry.item(r.u64_le()?))
+        }
+        let stacks: u32 = r.u32_le()?
+        for _ in 0u32..stacks {
+            let item: u64 = r.u64_le()?
+            let count: u64 = r.u64_le()?
+            c.force(item, count)
+            if stuff == Stuff.Fluids {
+                g.fluids.insert(item, true)
+            }
+        }
+        g.cell_of.insert(id, g.cells.len())
+        g.cells.push(move c)
+    }
+    let boards: u32 = r.u32_le()?
+    for _ in 0u32..boards {
+        let pos: Pos = get_pos(mut r)?
+        let board: Board = get_board(mut r)?
+        g.board_of.insert(pos, g.boards.len())
+        g.boards.push(move board)
+    }
+    let sizes: u32 = r.u32_le()?
+    for _ in 0u32..sizes {
+        let item: u64 = r.u64_le()?
+        let size: u8 = r.u8()?
+        g.note_stack(item, size.to_u64())
+    }
+    while r.remaining() > 0u64 {
+        let code: u8 = r.u8()?
+        let len: u32 = r.u32_le()?
+        let data: Vec<u8> = get_data(mut r, len)?
+        let _: bool = g.get_section(code, data)?
+    }
+    g.adopt_pins()
+    // Lines for single items work at once; the rest waits for the game's lists.
+    g.resolve_programs(Catalog.empty())
+    g.relink()
+    .Some(move g)
+}

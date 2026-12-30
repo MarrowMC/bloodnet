@@ -1,0 +1,124 @@
+namespace bloodnet
+
+/// One line on a network's energy: what it holds and what it makes and uses.
+pub fn energy_line(s: Summary) -> str {
+    if s.endless {
+        return "Energy never runs out here"
+    }
+    "Energy ${bu(s.energy)} / ${bu(s.energy_cap)} BU, using ${bu_rate(s.spent)}, getting ${bu_rate(s.made)} a tick"
+}
+/// The Generator screen: its fuel, what it is making, and the player's inventory to feed it from.
+pub fn draw_burner(mut live: Live) needs { marrow.Ui } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else {
+        live.want_close = true
+        return
+    }
+    let (ox, oy): (f32, f32) = ui_slim(th, "bloodnet.burner", "Generator", 170.0f32)
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.close", "Done", true, marrow.rect(ox + GAME_W - 46.0f32, oy + 3.0f32, 38.0f32, 13.0f32)) {
+        live.want_close = true
+    }
+    let x: f32 = ox + GAME_SLOTS
+    let fuel_item: u64 = live.grid.graph.nodes[node].fuel_item
+    let fuel_count: u64 = live.grid.graph.nodes[node].fuel_count
+    let burn: u64 = live.grid.graph.nodes[node].burn
+    let out: u64 = live.grid.graph.nodes[node].out
+    let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "bloodnet.burner.fuel", live.grid.show(fuel_item, fuel_count), marrow.SLOT_FLAG_DARK, marrow.rect(x, oy + 20.0f32, 18.0f32, 18.0f32))
+    if fuel_count > 0u64 && !(act is .None) {
+        live.actions.push(UiAction { kind: ACT_UNFUEL, slot: 0u64, item: 0u64, one: false, left: 0u64, age: 0u64 })
+    }
+    let waiting: u64 = live.grid.fuel_waiting(node)
+    let what: str = "${fuel_count} ${live.names.label(fuel_item)}"
+    let long: str = "${what} ${if waiting == 0u64 { "left over" } else { "waiting" }}"
+    let fuel: str = if fuel_count == 0u64 { "No fuel waiting" } else if ui_text_w(long) <= 138.0f32 { long } else { what }
+    ui_text("bloodnet.burner.fuel.t", ui_fit(fuel, 138.0f32), x + 24.0f32, oy + 21.0f32, if waiting == 0u64 && burn == 0u64 { UI_WARN } else { UI_TEXT })
+    let net: u64 = live.grid.graph.nodes[node].net
+    let joined: bool = live.grid.graph.nets[net].fault == HeartFault.None
+    let making: str = if !joined {
+        "The Controller is built wrong"
+    } else if burn > 0u64 {
+        // A piece burns at the rate it is burning now; that gives the seconds it has left.
+        let secs: u64 = if out > 0u64 { live.grid.graph.nodes[node].burn_worth(burn) / out / TICKS_PER_SECOND } else { 0u64 }
+        "${bu_rate(out)} BU a tick, ${secs} s left"
+    } else if waiting > 0u64 {
+        "Waiting: the network is full"
+    } else {
+        "Not burning"
+    }
+    ui_text("bloodnet.burner.out", ui_fit(making, 138.0f32), x + 24.0f32, oy + 31.0f32, if !joined { UI_BAD } else if burn > 0u64 { UI_OK } else { UI_DIM })
+    if joined {
+        let s: Summary = live.grid.summary(net)
+        ui_bar(marrow.rect(x, oy + 44.0f32, 162.0f32, 5.0f32), if s.endless { 1u64 } else { s.energy }, if s.endless { 1u64 } else { s.energy_cap }, UI_ACCENT)
+        let much: str = "${bu(s.energy)} / ${bu(s.energy_cap)} BU"
+        let stored: str = if s.endless { "Energy never runs out here" } else if ui_text_w("Stored ${much}") <= LIST_W { "Stored ${much}" } else { much }
+        ui_text("bloodnet.burner.energy", ui_fit(stored, LIST_W), x, oy + 52.0f32, UI_DIM)
+        if marrow.Ui.hit_test(marrow.rect(x, oy + 42.0f32, LIST_W, 20.0f32)) && !s.endless {
+            ui_tip("bloodnet.burner.energy.tip", "Energy of the network\n${much}")
+        }
+    }
+    draw_side_cards(mut live, node, ox, oy)
+    ui_text("bloodnet.burner.hint", "Click fuel below to add it", x, oy + 64.0f32, UI_DIM)
+    let (slot, pick): (i32, marrow.SlotAction) = live.draw_bag(th, x, oy + 75.0f32)
+    if slot >= 0i32 && pick is .PickupAll | .PickupHalf | .QuickMove && !live.offer_cards(node, slot.to_u64(), pick is .PickupHalf) {
+        if pick is .PickupAll | .QuickMove {
+            live.actions.push(UiAction { kind: ACT_FUEL, slot: slot.to_u64(), item: 0u64, one: false, left: 0u64, age: 0u64 })
+        } else if pick is .PickupHalf {
+            live.actions.push(UiAction { kind: ACT_FUEL, slot: slot.to_u64(), item: 0u64, one: true, left: 0u64, age: 0u64 })
+        }
+    }
+}
+
+/// The Creative Energy Source screen: which type of power it gives out, and how much a tick.
+pub fn draw_source(mut live: Live) needs { marrow.Ui } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else {
+        live.want_close = true
+        return
+    }
+    let (ox, oy): (f32, f32) = ui_frame(th, "bloodnet.source", "Creative Energy Source", 214.0f32, 132.0f32)
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.close", "Done", true, marrow.rect(ox + 168.0f32, oy + 3.0f32, 38.0f32, 13.0f32)) {
+        live.want_close = true
+    }
+    let x: f32 = ox + 8.0f32
+    let kinds: Vec<PowerType> = power_types(live.grid.graph.tuning)
+    let picked: u64 = live.grid.graph.nodes[node].power_type.to_u64()
+    ui_text("bloodnet.source.type", "Type of power", x, oy + 21.0f32, UI_DIM)
+    for i in 0u64..kinds.len() {
+        let r: marrow.Rect = marrow.rect(x + i.to_f32() * 33.0f32, oy + 31.0f32, 31.0f32, 15.0f32)
+        marrow.Ui.surface(r, ui_fill(UI_WELL, if i == picked { UI_ACCENT } else { UI_LINE }))
+        ui_text("bloodnet.source.type.${i}", kinds[i].unit, r.x + 5.0f32, r.y + 4.0f32, if i == picked { UI_TEXT } else { UI_DIM })
+        if marrow.Ui.sense("bloodnet.source.pick.${i}", marrow.UiRole.Button, kinds[i].from, r).clicked {
+            live.grid.graph.nodes[node].power_type = i.to_u8()
+            live.dirty = true
+        }
+    }
+    let t: PowerType = power_type(picked.to_u8(), live.grid.graph.tuning)
+    let rate: u64 = live.grid.graph.nodes[node].power_rate
+    ui_text("bloodnet.source.rate", "Amount, in ${t.unit} a tick", x, oy + 54.0f32, UI_DIM)
+    let now: u64 = rate
+    let steps: Vec<u64> = [1000u64, 100u64, 10u64, 1u64]
+    let scale: u64 = if live.shift { 1000u64 } else { 1u64 }
+    for i in 0u64..4u64 {
+        let bx: f32 = x + i.to_f32() * 17.0f32
+        if kit_vanilla.mc_button_sdk(th, "bloodnet.source.less.${i}", "-", rate > 0u64, marrow.rect(bx, oy + 64.0f32, 15.0f32, 15.0f32)) {
+            now = minus(rate, steps[i] * scale)
+        }
+        if kit_vanilla.mc_button_sdk(th, "bloodnet.source.more.${i}", "+", rate < POWER_RATE_MAX, marrow.rect(ox + 191.0f32 - i.to_f32() * 17.0f32, oy + 64.0f32, 15.0f32, 15.0f32)) {
+            now = least(rate + steps[i] * scale, POWER_RATE_MAX)
+        }
+    }
+    let shown: str = group(rate)
+    ui_text("bloodnet.source.value", shown, (ox + 107.0f32 - ui_text_w(shown) * 0.5f32).floor(), oy + 68.0f32, UI_TEXT)
+    if now != rate {
+        live.grid.graph.nodes[node].power_rate = now
+        live.dirty = true
+    }
+    let ports: u32 = live.grid.graph.nodes[node].ports
+    let line: str = if ports == 0u32 {
+        "Nothing beside it takes power. Put an Energy Acceptor or Controller there."
+    } else {
+        "${ports} blocks beside it take power. Sending ${group(live.grid.graph.nodes[node].out)} FE a tick."
+    }
+    let y: f32 = ui_paragraph("bloodnet.source.line", line, x, oy + 86.0f32, 198.0f32, 2u64, if ports == 0u32 { UI_WARN } else { UI_TEXT })
+    ui_text("bloodnet.source.shift", "Buttons: 1,000, 100, 10, 1. Shift: x1,000.", x, y + 3.0f32, UI_DIM)
+}

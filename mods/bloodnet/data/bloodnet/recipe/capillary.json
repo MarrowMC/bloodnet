@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "FFF",
+    "GGG",
+    "FFF"
+  ],
+  "key": {
+    "F": "bloodnet:filament",
+    "G": "minecraft:glass"
+  },
+  "result": {
+    "id": "bloodnet:capillary",
+    "count": 8
+  }
+}

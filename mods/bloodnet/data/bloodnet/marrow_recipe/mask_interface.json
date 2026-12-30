@@ -1,0 +1,20 @@
+{
+  "type": "bloodnet:mask",
+  "design": "bloodnet:interface",
+  "blank": "bloodnet:blank_mask",
+  "lays": "minecraft:glowstone_dust",
+  "costs": [
+    {
+      "id": "bloodnet:circuit_memory",
+      "count": 8
+    },
+    {
+      "id": "bloodnet:circuit_power",
+      "count": 8
+    }
+  ],
+  "result": {
+    "id": "bloodnet:mask_interface",
+    "count": 1
+  }
+}

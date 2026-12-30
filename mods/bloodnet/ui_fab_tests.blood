@@ -1,0 +1,357 @@
+namespace bloodnet
+
+// The screens of a line and of a Mask Writer, drawn at the smallest size a screen can have.
+
+/// The smallest screen, in the game's own pixels.
+priv const FS_W: i32 = 320i32
+priv const FS_H: i32 = 240i32
+
+pub fn fs_new() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.viewport_w = FS_W
+        st.viewport_h = FS_H
+        st.pointer_x = -50.0f32
+        st.pointer_y = -50.0f32
+    })
+    s
+}
+
+/// A line with its Lithography Machine at the left, `etchers` and `chambers` beside it, and power.
+pub fn fs_line(etchers: u64, chambers: u64) -> Live {
+    let live: Live = live_fresh()
+    live.names = Names.build()
+    live.grid = Grid.unmetered()
+    live.grid.fabs.book = FabBook.sample()
+    live.names.labels.insert(id_of("die_memory_array"), "Memory Array Die")
+    assert live.grid.place(cw(0i32, 0i32, 5i32), Kind.Heart)
+    let blocks: Vec<Pos> = Vec.new<Pos>()
+    for i in 0u64..1u64 + etchers + chambers {
+        let pos: Pos = cw(i.to_i32(), 0i32, 0i32)
+        assert live.grid.place(pos, if i == 0u64 { Kind.Litho } else if i <= etchers { Kind.Etcher } else { Kind.Deposition })
+        let _: bool = live.grid.set_front(live.grid.graph.find(pos) ?? NONE, FACE_SOUTH)
+        blocks.push(pos)
+    }
+    assert live.grid.fabs.lines.len() == 1u64 && live.grid.fabs.lines[0u64].blocks == blocks
+    live.screen_pos = blocks[0u64]
+    live.screen = Screen.Line
+    live
+}
+
+/// A wafer that becomes the die `die`, in machine `at`.
+pub fn fs_wafer(mut live: Live, die: str, layer: u64, stage: FabStage, at: u64, work: u64) {
+    live.grid.fabs.lines[0u64].wafers.push(Wafer { die: id_of(die), wafer: id_of("silicon_wafer"), layer, stage, from: at, at, work, ran: live.grid.tick })
+}
+
+/// Gives `live` the book with what masks cost, the optics and a die of two layers for them, and their names.
+pub fn fs_tiers(mut live: Live) {
+    live.grid.fabs.book = FabBook.sample_tiers()
+    for (path, label) in [("mask_radio", "Radio Mask"), ("die_radio", "Radio Die"), ("quartz_wafer", "Quartz Wafer"), ("optics_projection", "Projection Optics")] {
+        live.names.labels.insert(id_of(path), label.clone())
+    }
+    live.names.labels.insert(marrow.channel_hash("minecraft:gold_block"), "Block of Gold")
+}
+
+/// Fills the player's inventory with things of a chip maker.
+pub fn fs_fill_bag(mut live: Live) {
+    live.inv = Vec.filled<Held>(36u64, Held { item: 0u64, count: 0u64, aux: 0u64 })
+    for (slot, path, n) in [(0u64, "mask_logic", 1u64), (1u64, "mask_memory", 1u64), (4u64, "blank_mask", 12u64), (9u64, "silicon_wafer", 40u64), (12u64, "etchant", 17u64), (30u64, "circuit_memory", 5u64)] {
+        live.inv[slot] = Held { item: id_of(path), count: n, aux: 0u64 }
+    }
+}
+
+/// Draws the open screen once.
+pub fn fs_draw(mut live: Live, s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    marrow.sim_advance_frame(s)
+    provide { marrow.SimHost(s) } {
+        if live.screen == Screen.Writer { draw_mask_writer(mut live) } else { draw_fab_line(mut live) }
+    }
+}
+
+/// A Mask Writer with power, and its screen open.
+pub fn fs_desk() -> Live {
+    let live: Live = live_fresh()
+    live.names = Names.build()
+    live.grid = Grid.unmetered()
+    live.grid.fabs.book = FabBook.sample()
+    live.names.labels.insert(id_of("die_memory_array"), "Memory Array Die")
+    let pos: Pos = cw(1i32, 0i32, 0i32)
+    assert live.grid.place(cw(0i32, 0i32, 0i32), Kind.Heart) && live.grid.place(pos, Kind.MaskWriter)
+    live.screen_pos = pos
+    live.screen = Screen.Writer
+    live
+}
+
+/// What was drawn that must not cover each other: words, items, and the boxes that take clicks, each with the
+/// name it goes by in a failed test.
+priv fn fs_boxes(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Vec<(str, marrow.Rect)> {
+    std.sync.Shared.with_mutex<marrow.SimState, Vec<(str, marrow.Rect)>>(s, |mut st: marrow.SimState| {
+        let out: Vec<(str, marrow.Rect)> = Vec.new<(str, marrow.Rect)>()
+        for g in st.glyphs {
+            if g.layer == marrow.UiLayer.Base && g.content.len() > 0u64 {
+                // The simulated screen takes every letter for as wide as the widest there is.
+                out.push(("'${g.content}'", marrow.rect(g.x, g.y, g.content.len().to_f32() * 6.0f32 * g.scale - 1.0f32, 8.0f32)))
+            }
+        }
+        for i in st.item_draws {
+            if i.layer == marrow.UiLayer.Base {
+                out.push((i.id.clone(), i.bounds))
+            }
+        }
+        out
+    })
+}
+
+/// Nothing sticks out of the panel, and no two things lie over each other, except where `close` allows it: the many
+/// ingredients of a tall chip move closer together. What belongs in an empty slot is drawn into it.
+priv fn fs_check(mut live: Live, w: f32, h: f32, close: str) -> u64 {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = fs_new()
+    fs_draw(mut live, s)
+    let all: Vec<(str, marrow.Rect)> = fs_boxes(s)
+    let left: f32 = (320.0f32 - w) * 0.5f32
+    let top: f32 = (240.0f32 - h) * 0.5f32 - 0.5f32
+    for i in 0u64..all.len() {
+        let (name, a): (str, marrow.Rect) = (all[i].0.clone(), all[i].1)
+        if a.x < left + 4.0f32 || a.y < top + 3.0f32 || a.x + a.w > left + w - 4.0f32 || a.y + a.h > top + h - 3.0f32 {
+            let _: str = dbg("${name} sticks out: ${a.x} ${a.y} ${a.w} ${a.h}")
+            assert false
+        }
+        for k in 0u64..i {
+            let b: marrow.Rect = all[k].1
+            if a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h && !(close.len() > 0u64 && name.starts_with(close) && all[k].0.starts_with(close)) && name != "${all[k].0}.ghost" {
+                let _: str = dbg("${name} lies over ${all[k].0}: ${a.x} ${a.y} ${a.w} ${a.h}, ${b.x} ${b.y} ${b.w} ${b.h}")
+                assert false
+            }
+        }
+    }
+    marrow.sim_close(move s)
+    all.len()
+}
+
+/// A chip of sixteen layers with a name as long as they come, and nine masks for it.
+priv fn fs_tall(mut live: Live) {
+    let die: u64 = id_of("die_tall")
+    live.names.labels.insert(die, "Extreme Ultraviolet Neural Processing Unit Die")
+    let layers: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..FAB_MASKS {
+        let (design, mask): (u64, u64) = (id_of("tall_${i}"), id_of("mask_tall_${i}"))
+        live.names.labels.insert(mask, "Neural Processing Unit Interconnect Mask ${i}")
+        live.grid.fabs.book.masks.push(FabMask { design, mask, blank: id_of("blank_mask"), lays: id_of("lays_${i}"), costs: no_costs(), fits: 0u8 })
+        live.grid.fabs.lines[0u64].masks[i] = mask
+        live.grid.fabs.lines[0u64].stock.push(Stack { item: id_of("lays_${i}"), count: 64u64 })
+        live.grid.fabs.lines[0u64].out.push(Stack { item: id_of("made_${i}"), count: 1u64 })
+    }
+    for i in 0u64..16u64 {
+        layers.push(id_of("tall_${i % FAB_MASKS}"))
+    }
+    live.grid.fabs.book.recipes.push(FabRecipe { wafer: id_of("silicon_wafer"), optics: 3u8, metal: id_of("etchant"), layers, gives: Stack { item: die, count: 2u64 } })
+    live.grid.fabs.lines[0u64].optics = 3u8
+    live.grid.fabs.lines[0u64].only = die
+    for path in ["silicon_wafer", "etchant", "chip_carrier", "silicon"] {
+        live.grid.fabs.lines[0u64].stock.push(Stack { item: id_of(path), count: 64u64 })
+        live.grid.fabs.lines[0u64].out.push(Stack { item: id_of(path), count: 64u64 })
+    }
+    for i in 0u64..live.grid.fabs.lines[0u64].blocks.len() {
+        let stage: FabStage = match live.grid.kind_at(live.grid.fabs.lines[0u64].blocks[i]) ?? Kind.Litho {
+            .Etcher => FabStage.Etch,
+            .Deposition => FabStage.Deposit,
+            _ => FabStage.Expose,
+        }
+        fs_wafer(mut live, "die_tall", 15u64 - i % 3u64, stage, i, stage.ticks() - i)
+    }
+}
+
+test "the screen of a line fits the smallest screen, from three machines to sixteen" {
+    for (etchers, chambers) in [(1u64, 1u64), (1u64, 0u64), (0u64, 0u64), (2u64, 3u64), (4u64, 4u64), (6u64, 9u64), (14u64, 1u64), (1u64, 14u64)] {
+        let live: Live = fs_line(etchers, chambers)
+        fs_fill_bag(mut live)
+        assert fs_check(mut live, 312.0f32, 232.0f32, "") > 10u64
+        fs_tall(mut live)
+        // Without the circuits for its further machines, with some and with all, and without a wafer in any.
+        let wafers: Vec<Wafer> = live.grid.fabs.lines[0u64].wafers.clone()
+        for parts in [0u64, 12u64, 128u64] {
+            live.grid.fabs.lines[0u64].parts = least(parts, live.grid.fabs.lines[0u64].wants_parts())
+            for full in [false, true] {
+                live.grid.fabs.lines[0u64].wafers = if full { wafers.clone() } else { Vec.new<Wafer>() }
+                for page in [PAGE_LIST, PAGE_PICK] {
+                    live.tab = page
+                    assert fs_check(mut live, 312.0f32, 232.0f32, "bloodnet.line.more.") > 20u64
+                }
+            }
+        }
+        live.grid.fabs.lines[0u64].only = id_of("die_logic")
+        assert fs_check(mut live, 312.0f32, 232.0f32, "") > 20u64
+    }
+}
+
+test "the screen of a Mask Writer fits the smallest screen, with six designs and with sixty" {
+    let live: Live = fs_desk()
+    fs_fill_bag(mut live)
+    assert fs_check(mut live, 176.0f32, 239.0f32, "") > 10u64
+    live.names.labels.insert(id_of("mask_logic"), "Neural Processing Unit Interconnect Mask")
+    live.names.labels.insert(id_of("die_logic"), "Extreme Ultraviolet Neural Processing Unit Die")
+    live.grid.fabs.desks[0u64].want = id_of("mask_logic")
+    live.grid.fabs.desks[0u64].work = 1u64
+    live.grid.fabs.desks[0u64].out = [Stack { item: id_of("mask_logic"), count: 16u64 }, Stack { item: id_of("mask_power"), count: 1u64 }]
+    assert fs_check(mut live, 176.0f32, 239.0f32, "") > 15u64
+    for i in 0u64..54u64 {
+        live.grid.fabs.book.masks.push(FabMask { design: id_of("more_${i}"), mask: id_of("mask_more_${i}"), blank: id_of("blank_mask"), lays: 0u64, costs: no_costs(), fits: 0u8 })
+    }
+    assert fs_check(mut live, 176.0f32, 239.0f32, "") > 25u64
+}
+
+test "the circuits a mask costs fit beside the blank, however many, and so do those that are of no use" {
+    let live: Live = fs_desk()
+    fs_tiers(mut live)
+    fs_fill_bag(mut live)
+    for path in ["lattice", "circuit_memory", "circuit_power", "circuit_sensor", "optics_projection", "mask_radio", "blank_mask"] {
+        live.names.labels.insert(id_of(path), "Extreme Ultraviolet Neural Processing Unit")
+    }
+    let kinds: Vec<u64> = [m.mask for m in live.grid.fabs.book.masks]
+    for most_cost in [false, true] {
+        if most_cost {
+            for i in 0u64..live.grid.fabs.book.masks.len() {
+                live.grid.fabs.book.masks[i].costs = [Stack { item: id_of("lattice"), count: 64u64 }, Stack { item: id_of("circuit_sensor"), count: 64u64 }]
+            }
+        }
+        for mask in kinds {
+            live.grid.desk_want(0u64, mask)
+            for n in [0u64, 7u64, 64u64] {
+                live.grid.fabs.desks[0u64].parts = [Stack { item: id_of(p), count: n } for p in ["lattice", "circuit_sensor", "circuit_power", "circuit_memory"] if n > 0u64]
+                live.grid.fabs.desks[0u64].out = [Stack { item: mask, count: 1u64 }, Stack { item: id_of("mask_logic"), count: 1u64 }]
+                assert fs_check(mut live, 176.0f32, 239.0f32, "") > 10u64
+            }
+        }
+    }
+}
+
+/// What the open screen asks for after `id` was clicked, or a slot of it with `act`.
+priv fn fs_clicks(mut live: Live, id: str, act: marrow.SlotAction) -> Vec<UiAction> {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = fs_new()
+    marrow.sim_advance_frame(s)
+    if act is .None { marrow.sim_click(s, id) } else { marrow.sim_set_slot_action(s, id, act) }
+    live.actions.clear()
+    provide { marrow.SimHost(s) } {
+        if live.screen == Screen.Writer { draw_mask_writer(mut live) } else { draw_fab_line(mut live) }
+    }
+    marrow.sim_close(move s)
+    live.actions.clone()
+}
+
+/// The same where it asks for one thing.
+priv fn fs_click(mut live: Live, id: str, act: marrow.SlotAction) -> UiAction {
+    let all: Vec<UiAction> = fs_clicks(mut live, id, act)
+    assert all.len() == 1u64
+    all[0u64]
+}
+
+test "clicks on the screen of a line ask for masks, ingredients and dies" {
+    let live: Live = fs_line(1u64, 1u64)
+    fs_fill_bag(mut live)
+    let (all, half, quick): (marrow.SlotAction, marrow.SlotAction, marrow.SlotAction) = (marrow.SlotAction.PickupAll, marrow.SlotAction.PickupHalf, marrow.SlotAction.QuickMove)
+    live.grid.fabs.lines[0u64].masks[3u64] = id_of("mask_logic")
+    live.grid.fabs.lines[0u64].stock = [Stack { item: id_of("etchant"), count: 8u64 }, Stack { item: id_of("silicon_wafer"), count: 8u64 }]
+    live.grid.fabs.lines[0u64].out = [Stack { item: id_of("die_logic"), count: 8u64 }]
+    for act in [all, quick] {
+        let a: UiAction = fs_click(mut live, "inv_9", act)
+        assert a.kind == ACT_FAB_IN && a.slot == 9u64 && a.item == id_of("silicon_wafer") && !a.one
+        let a: UiAction = fs_click(mut live, "bloodnet.line.mask.3", act)
+        assert a.kind == ACT_FAB_OUT && a.left == FAB_MASK && a.slot == 3u64 && a.item == id_of("mask_logic")
+        let a: UiAction = fs_click(mut live, "bloodnet.line.stock.1", act)
+        assert a.kind == ACT_FAB_OUT && a.left == FAB_STOCK && a.item == id_of("silicon_wafer") && !a.one
+        let a: UiAction = fs_click(mut live, "bloodnet.line.done.0", act)
+        assert a.kind == ACT_FAB_OUT && a.left == FAB_DONE && a.item == id_of("die_logic") && !a.one
+    }
+    assert fs_click(mut live, "inv_9", half).one && fs_click(mut live, "bloodnet.line.done.0", half).one
+    // The page to choose from: what it is set to is in the list even when it cannot be made, but not to choose again.
+    live.grid.fabs.lines[0u64].only = id_of("die_memory_array")
+    live.tab = PAGE_PICK
+    let a: UiAction = fs_click(mut live, "bloodnet.line.pick.0", marrow.SlotAction.None)
+    assert a.kind == ACT_FAB_ONLY && a.item == 0u64 && live.tab == PAGE_LIST
+    live.tab = PAGE_PICK
+    let picks: Vec<u64> = live.grid.line_picks(0u64)
+    assert live.grid.fabs.book.recipes[picks[picks.len() - 1u64]].gives.item == id_of("die_memory_array")
+    assert fs_clicks(mut live, "bloodnet.line.pick.${picks.len()}", marrow.SlotAction.None).is_empty()
+    let a: UiAction = fs_click(mut live, "bloodnet.line.pick.1", marrow.SlotAction.None)
+    assert a.kind == ACT_FAB_ONLY && a.item == id_of("die_logic") && live.tab == PAGE_LIST
+}
+
+test "clicks fit optics into a line and take them out again" {
+    let live: Live = fs_line(1u64, 1u64)
+    fs_tiers(mut live)
+    fs_fill_bag(mut live)
+    live.inv[5u64] = Held { item: optics_item(1u8), count: 1u64, aux: 0u64 }
+    let a: UiAction = fs_click(mut live, "inv_5", marrow.SlotAction.PickupAll)
+    assert a.kind == ACT_FAB_IN && a.slot == 5u64 && a.item == optics_item(1u8)
+    // Contact optics are built in: a click on their place does nothing.
+    assert fs_clicks(mut live, "bloodnet.line.optics.slot", marrow.SlotAction.PickupAll).is_empty()
+    assert live.grid.line_optics(0u64, optics_item(1u8)) == .Some(0u64)
+    for act in [marrow.SlotAction.PickupAll, marrow.SlotAction.PickupHalf, marrow.SlotAction.QuickMove] {
+        let a: UiAction = fs_click(mut live, "bloodnet.line.optics.slot", act)
+        assert a.kind == ACT_FAB_OUT && a.left == FAB_OPTICS && a.item == optics_item(1u8) && a.one
+    }
+}
+
+test "clicks take the Power Circuits out of a line, which has a place for them only when it needs some" {
+    let small: Live = fs_line(1u64, 1u64)
+    assert small.grid.fabs.lines[0u64].wants_parts() == 0u64
+    let live: Live = fs_line(2u64, 3u64)
+    fs_fill_bag(mut live)
+    assert fs_clicks(mut live, "bloodnet.line.parts", marrow.SlotAction.PickupAll).is_empty()
+    assert live.grid.fabs.lines[0u64].hint(live.names).starts_with("3 machines wait for 24 ")
+    assert live.grid.line_fit(0u64, 16u64, false) == 16u64 && live.grid.fabs.lines[0u64].hint(live.names).starts_with("1 machine waits for 8 ")
+    for (act, one) in [(marrow.SlotAction.PickupAll, false), (marrow.SlotAction.PickupHalf, true)] {
+        let a: UiAction = fs_click(mut live, "bloodnet.line.parts", act)
+        assert a.kind == ACT_FAB_OUT && a.left == FAB_PARTS && a.item == machine_part() && a.one == one
+    }
+    assert live.grid.line_fit(0u64, 8u64, false) == 8u64 && live.grid.fabs.lines[0u64].hint(live.names) == pace_hint([1u64, 2u64, 3u64])
+}
+
+test "a die that needs better optics is in the list but not to be chosen" {
+    let live: Live = fs_line(1u64, 1u64)
+    fs_tiers(mut live)
+    live.grid.fabs.lines[0u64].masks[0u64] = id_of("mask_power")
+    live.grid.fabs.lines[0u64].masks[1u64] = id_of("mask_radio")
+    live.tab = PAGE_PICK
+    assert fs_clicks(mut live, "bloodnet.line.pick.2", marrow.SlotAction.None).is_empty() && live.tab == PAGE_PICK
+    assert live.grid.line_optics(0u64, optics_item(1u8)) == .Some(0u64)
+    assert fs_click(mut live, "bloodnet.line.pick.2", marrow.SlotAction.None).item == id_of("die_radio")
+}
+
+test "clicks on the circuits of a Mask Writer hand them out, those of no use too" {
+    let live: Live = fs_desk()
+    fs_tiers(mut live)
+    fs_fill_bag(mut live)
+    live.grid.desk_want(0u64, id_of("mask_routing"))
+    // Nothing to take where there is nothing yet.
+    assert fs_clicks(mut live, "bloodnet.writer.part.1", marrow.SlotAction.PickupAll).is_empty()
+    live.grid.fabs.desks[0u64].parts = [Stack { item: id_of("lattice"), count: 4u64 }, Stack { item: id_of("circuit_power"), count: 8u64 }]
+    let a: UiAction = fs_click(mut live, "bloodnet.writer.part.1", marrow.SlotAction.PickupAll)
+    assert a.kind == ACT_FAB_OUT && a.left == FAB_STOCK && a.item == id_of("circuit_power") && !a.one
+    let a: UiAction = fs_click(mut live, "bloodnet.writer.done.0", marrow.SlotAction.PickupHalf)
+    assert a.kind == ACT_FAB_OUT && a.left == FAB_STOCK && a.item == id_of("lattice") && a.one
+    // The mask in the way comes first, then other masks, then the circuits.
+    live.grid.fabs.desks[0u64].out = [Stack { item: id_of("mask_logic"), count: 1u64 }, Stack { item: id_of("mask_routing"), count: 1u64 }]
+    assert [g.0.item for g in live.grid.desk_gives(0u64)] == [id_of("mask_routing"), id_of("mask_logic"), id_of("lattice")]
+    // The optics have a place of their own, behind all masks.
+    let a: UiAction = fs_click(mut live, "bloodnet.writer.optics.0", marrow.SlotAction.None)
+    assert a.kind == ACT_FAB_ONLY && a.item == optics_item(1u8)
+    assert fs_click(mut live, "bloodnet.writer.design.6", marrow.SlotAction.None).item == id_of("mask_radio")
+}
+
+test "clicks on the screen of a Mask Writer choose a design and hand out masks" {
+    let live: Live = fs_desk()
+    fs_fill_bag(mut live)
+    let a: UiAction = fs_click(mut live, "bloodnet.writer.design.2", marrow.SlotAction.None)
+    assert a.kind == ACT_FAB_ONLY && a.item == id_of("mask_routing")
+    live.grid.fabs.desks[0u64].want = id_of("mask_routing")
+    assert fs_click(mut live, "bloodnet.writer.design.2", marrow.SlotAction.None).item == 0u64
+    live.grid.fabs.desks[0u64].blank = Stack { item: id_of("blank_mask"), count: 5u64 }
+    live.grid.fabs.desks[0u64].out = [Stack { item: id_of("mask_routing"), count: 1u64 }]
+    let a: UiAction = fs_click(mut live, "bloodnet.writer.blank", marrow.SlotAction.PickupAll)
+    assert a.kind == ACT_FAB_OUT && a.left == FAB_STOCK && a.item == id_of("blank_mask")
+    let a: UiAction = fs_click(mut live, "bloodnet.writer.done.0", marrow.SlotAction.QuickMove)
+    assert a.kind == ACT_FAB_OUT && a.left == FAB_DONE && a.item == id_of("mask_routing")
+    let a: UiAction = fs_click(mut live, "inv_4", marrow.SlotAction.QuickMove)
+    assert a.kind == ACT_FAB_IN && a.slot == 4u64
+}

@@ -1,0 +1,232 @@
+namespace bloodnet
+
+// What spatial storage shows in the world: the jar in a Spatial IO Port with a small model of
+// what is in it, and the place where that would land.
+
+/// How far away a jar is drawn, in blocks.
+priv const JAR_REACH: f64 = 48.0f64
+/// The room for the model inside the jar, in blocks: its width and height, and its floor below
+/// the middle of the block.
+priv const JAR_WIDTH: f64 = 0.4375f64
+priv const JAR_HEIGHT: f64 = 0.5625f64
+priv const JAR_FLOOR: f64 = -0.28125f64
+priv const LINE_WIDTH: f32 = 2.0f32
+/// Drawn see-through.
+priv const DRAW_SEEN: u16 = marrow.MESH_FLAG_TRANSLUCENT
+
+/// Colours of the landing place: free, blocked, and not looked at yet. `RRGGBBAA`.
+priv const SPOT_FREE: u32 = 0x5FCB7FFFu32
+priv const SPOT_BAD: u32 = 0xF2595FFFu32
+priv const SPOT_WAIT: u32 = 0x9AA0ACFFu32
+
+/// The model and the picture of a piece, worked out once for each way it is turned.
+pub struct JarView {
+    pub piece: u64
+    pub turn: u8
+    /// The size after turning, in cubes, and the blocks to a cube.
+    pub size: Bounds
+    pub scale: i32
+    pub bars: Vec<Bar>
+    pub sketch: Sketch
+    /// When it was last asked for.
+    used: u64
+}
+
+/// The number of the view of `piece` after `turn` quarter turns in `views`; `NONE` when there is
+/// no such piece.
+pub fn Live.view_of(mut live: Live, piece: u64, turn: u8) -> u64 {
+    let tick: u64 = live.grid.tick
+    let oldest: u64 = 0u64
+    for i in 0u64..live.reach.jar.views.len() {
+        if live.reach.jar.views[i].piece == piece && live.reach.jar.views[i].turn == turn {
+            live.reach.jar.views[i].used = tick
+            return i
+        }
+        if live.reach.jar.views[i].used < live.reach.jar.views[oldest].used {
+            oldest = i
+        }
+    }
+    let at: u64 = live.grid.reach.spatial.piece_at(piece)
+    if at == NONE {
+        return NONE
+    }
+    let m: Mini = live.grid.reach.spatial.pieces[at].mini.clone()
+    let v: JarView = JarView { piece, turn, size: m.size.turned(turn), scale: m.scale, bars: m.bars(turn), sketch: m.sketch(turn), used: tick }
+    if live.reach.jar.views.len() < 16u64 {
+        live.reach.jar.views.push(move v)
+        return live.reach.jar.views.len() - 1u64
+    }
+    live.reach.jar.views[oldest] = move v
+    oldest
+}
+
+/// A white cube, one block large, that is darker on some sides, so that a model made of it can
+/// be read without light from the side.
+priv fn load_cube() -> u32 needs { marrow.Gpu } {
+    let b: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    let dot: mesh.SpriteUv = mesh.SpriteUv.new(0.05f32, 0.05f32, 0.2f32, 0.2f32)
+    let sides: [mesh.SpriteUv; 6] = [dot; 6]
+    // Down, up, north, south, west, east.
+    let tone: [u64; 6] = [0u64, 3u64, 2u64, 2u64, 1u64, 1u64]
+    for i in 0u64..6u64 {
+        let u: f32 = tone[i].to_f32() * 0.25f32
+        sides[i] = mesh.SpriteUv.new(u + 0.05f32, 0.05f32, u + 0.2f32, 0.2f32)
+    }
+    let _: u32 = b.emit_box_px(-8.0f32, -8.0f32, -8.0f32, 8.0f32, 8.0f32, 8.0f32, mesh.FaceUvs { faces: sides }, 63u8, 0u8, 0u8)
+    let pixels: Vec<u8> = Vec.new<u8>()
+    for _ in 0u64..4u64 {
+        for t in [112u8, 166u8, 208u8, 255u8] {
+            pixels.push(t)
+            pixels.push(t)
+            pixels.push(t)
+            pixels.push(255u8)
+        }
+    }
+    let made: u32 = marrow.Gpu.mesh_upload_v32(marrow.channel_hash("bloodnet:model_cube"), b.verts, b.indices, 0u32)
+    let tex: u32 = marrow.Gpu.texture_upload_rgba8(4u32, 4u32, pixels, marrow.TEX_FLAG_NEAREST)
+    if made == 0u32 || tex == 0u32 || !marrow.Gpu.mesh_set_texture(made, tex) { 0u32 } else { made }
+}
+
+/// The part of its cube that a block of this shape fills: width and height, in hundredths.
+priv fn bulk_size(b: Bulk) -> (f64, f64) {
+    match b {
+        .Half => (1.0f64, 0.5f64),
+        .Flat => (1.0f64, 0.12f64),
+        .Thin => (0.35f64, 1.0f64),
+        .Small => (0.5f64, 0.6f64),
+        .Liquid => (1.0f64, 0.88f64),
+        _ => (1.0f64, 1.0f64),
+    }
+}
+
+/// Lists the cubes of a view with its lowest corner at `(x, y, z)`, seen from the camera, and
+/// `unit` blocks to a cube.
+priv fn list_bars(v: JarView, x: f64, y: f64, z: f64, unit: f64, light: [u8; 4], alpha: u32, flags: u16, mut out: Vec<marrow.MeshInstance>) {
+    for b in v.bars {
+        let (wide, high): (f64, f64) = bulk_size(b.bulk)
+        let long: f64 = if b.len > 1i32 { b.len.to_f64() } else { wide }
+        let rgb: u32 = b.rgb
+        out.push(marrow.MeshInstance {
+            rel_pos_sx: [
+                (x + (b.x.to_f64() + b.len.to_f64() * 0.5f64) * unit).to_f32(),
+                (y + (b.y.to_f64() + high * 0.5f64) * unit).to_f32(),
+                (z + (b.z.to_f64() + 0.5f64) * unit).to_f32(),
+                (long * unit).to_f32(),
+            ]
+            quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            scale_yz: [(high * unit).to_f32(), (wide * unit).to_f32()]
+            uv_rect: [0u16, 0u16, 65535u16, 65535u16]
+            rgba_le: alpha << 24u32 | (rgb & 255u32) << 16u32 | (rgb & 0xFF00u32) | rgb >> 16u32
+            light_mat: light
+            meta: [0u16, 0u16, flags, 0u16]
+        })
+    }
+}
+
+/// Adds the edges of a box, `grow` blocks larger than it on every side, as seen from the camera.
+priv fn box_lines(mut lines: Vec<marrow.BeamSegment>, cam: marrow.CameraPose, s: Bounds, grow: f64, rgba: u32) {
+    let x: [f32; 2] = [(s.x.to_f64() - grow - cam.x).to_f32(), ((s.x + s.w).to_f64() + grow - cam.x).to_f32()]
+    let y: [f32; 2] = [(s.y.to_f64() - grow - cam.y).to_f32(), ((s.y + s.h).to_f64() + grow - cam.y).to_f32()]
+    let z: [f32; 2] = [(s.z.to_f64() - grow - cam.z).to_f32(), ((s.z + s.d).to_f64() + grow - cam.z).to_f32()]
+    for a in 0u64..2u64 {
+        for b in 0u64..2u64 {
+            for (from, to) in [
+                ([x[0u64], y[a], z[b]], [x[1u64], y[a], z[b]]),
+                ([x[a], y[0u64], z[b]], [x[a], y[1u64], z[b]]),
+                ([x[a], y[b], z[0u64]], [x[a], y[b], z[1u64]]),
+            ] {
+                lines.push(marrow.BeamSegment {
+                    rel_start: from
+                    width: LINE_WIDTH
+                    rel_end: to
+                    glow_or_dash: 0.0f32
+                    rgba_start: marrow.pack_rgba_le(rgba)
+                    rgba_end: marrow.pack_rgba_le(rgba)
+                    uv_flags: [marrow.BEAM_PIXEL_WIDTH, 0u16, 0u16, 0u16]
+                })
+            }
+        }
+    }
+}
+
+/// Draws the jars near the camera, the landing place, and the box that is being moved.
+pub fn Live.draw_jars(mut live: Live) needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.Assets } {
+    if live.grid.reach.spatial.berths.is_empty() {
+        return
+    }
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    let cubes: Vec<marrow.MeshInstance> = Vec.new<marrow.MeshInstance>()
+    let ghosts: Vec<marrow.MeshInstance> = Vec.new<marrow.MeshInstance>()
+    let jars: Vec<marrow.MeshInstance> = Vec.new<marrow.MeshInstance>()
+    let lines: Vec<marrow.BeamSegment> = Vec.new<marrow.BeamSegment>()
+    for i in 0u64..live.grid.reach.spatial.berths.len() {
+        let b: Berth = live.grid.reach.spatial.berths[i]
+        let x: f64 = b.pos.x.to_f64() + 0.5f64 - cam.x
+        let y: f64 = b.pos.y.to_f64() + 0.5f64 - cam.y
+        let z: f64 = b.pos.z.to_f64() + 0.5f64 - cam.z
+        if b.tier == 0u8 || b.pos.dim != cam.dim {
+            continue
+        }
+        let near: bool = x * x + y * y + z * z < JAR_REACH * JAR_REACH
+        if near {
+            let (block, sky): (u8, u8) = marrow.WorldRead.light_at(b.pos.dim, b.pos.x, b.pos.y, b.pos.z)
+            let light: [u8; 4] = [block * 16u8 + 8u8, sky * 16u8 + 8u8, 0u8, 255u8]
+            jars.push(marrow.MeshInstance {
+                rel_pos_sx: [x.to_f32(), y.to_f32(), z.to_f32(), 1.0f32]
+                quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                scale_yz: [1.0f32, 1.0f32]
+                uv_rect: [0u16, 0u16, 65535u16, 65535u16]
+                rgba_le: 0xFFFFFFFFu32
+                light_mat: light
+                meta: [0u16, 0u16, DRAW_SEEN, 0u16]
+            })
+            let at: u64 = if b.piece == 0u64 { NONE } else { live.view_of(b.piece, b.turn) }
+            if at != NONE {
+                let size: Bounds = live.reach.jar.views[at].size
+                let wide: f64 = size.w.to_f64().max(size.d.to_f64())
+                let unit: f64 = (JAR_WIDTH / wide).min(JAR_HEIGHT / size.h.to_f64())
+                list_bars(live.reach.jar.views[at], x - size.w.to_f64() * unit * 0.5f64, y + JAR_FLOOR, z - size.d.to_f64() * unit * 0.5f64, unit, light, 255u32, 0u16, mut cubes)
+            }
+        }
+        if b.pos == live.reach.jar.show && live.grid.tick < live.reach.jar.until && b.piece != 0u64 && b.aimed && live.grid.reach.spatial.haul is .None {
+            let to: Bounds = live.grid.reach.spatial.landing(b)
+            let known: bool = live.reach.jar.spot.done && live.reach.jar.spot.at == to
+            let free: bool = known && live.reach.jar.spot.count == 0u64 && !live.reach.jar.spot.unloaded
+            box_lines(mut lines, cam, to, 0.02f64, if free { SPOT_FREE } else if known { SPOT_BAD } else { SPOT_WAIT })
+            let at: u64 = live.view_of(b.piece, b.turn)
+            if at != NONE {
+                let unit: f64 = live.reach.jar.views[at].scale.to_f64()
+                list_bars(live.reach.jar.views[at], to.x.to_f64() - cam.x, to.y.to_f64() - cam.y, to.z.to_f64() - cam.z, unit, [240u8, 240u8, 0u8, 255u8], 120u32, DRAW_SEEN, mut ghosts)
+            }
+            if known {
+                for p in live.reach.jar.spot.bad {
+                    box_lines(mut lines, cam, Bounds { dim: p.dim, x: p.x, y: p.y, z: p.z, w: 1i32, h: 1i32, d: 1i32 }, 0.03f64, SPOT_BAD)
+                }
+            }
+        }
+    }
+    if live.grid.reach.spatial.haul is .Some(j) {
+        if j.place.dim == cam.dim {
+            box_lines(mut lines, cam, j.place, 0.02f64, UI_ACCENT)
+        }
+    }
+    if !(cubes.is_empty() && ghosts.is_empty()) {
+        if !live.skins.cube_tried {
+            live.skins.cube_tried = true
+            live.skins.cube = load_cube()
+        }
+        if live.skins.cube != 0u32 && !cubes.is_empty() {
+            marrow.Gpu.mesh_draw_instanced(live.skins.cube, cubes)
+        }
+        if live.skins.cube != 0u32 && !ghosts.is_empty() {
+            marrow.Gpu.mesh_draw_instanced(live.skins.cube, ghosts)
+        }
+    }
+    let jar: u32 = if jars.is_empty() { 0u32 } else { live.skins.jar_mesh() }
+    if jar != 0u32 {
+        marrow.Gpu.mesh_draw_instanced(jar, jars)
+    }
+    if !lines.is_empty() {
+        marrow.Gpu.line_draw(lines, false)
+    }
+}

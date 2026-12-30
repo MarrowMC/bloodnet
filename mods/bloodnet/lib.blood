@@ -1,0 +1,659 @@
+namespace bloodnet
+
+/// One line about the block at `pos`: what it is and how its network is doing.
+pub fn Grid.describe(g: Grid, pos: Pos) -> str {
+    let .Some(node) = g.graph.find(pos) else { return "Not a bloodnet block." }
+    if g.block_fault(pos) is .Some(f) {
+        return f.text()
+    }
+    let label: str = g.graph.nodes[node].kind.label()
+    let s: Summary = g.summary(g.graph.nodes[node].net)
+    "${label}: network of ${s.blocks} blocks, ${g.stored_text(g.graph.nets[g.graph.nodes[node].net].state)} in ${s.cells} cells, ${s.faults} faults"
+}
+
+/// `.Init`: nothing to set up before a world exists.
+pub fn on_init() needs { marrow.Core } {
+    marrow.Core.log(marrow.LogLevel.Info, "bloodnet 0.1.0 ready")
+}
+
+/// `.Shutdown`: lets go of the in-memory state.
+pub fn on_shutdown() needs { marrow.Core } {
+    live_drop()
+}
+
+/// `.WorldLoad`: forgets the previous world and reads this one's save.
+pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.WorldWrite } {
+    match live_acquire_wait() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let live: Live = move slot
+            defer live_release(handle, persisted, move live)
+            live.grid = Grid.new()
+            live.hydrated = false
+            live.mending = Mending.new()
+            live.cladding = Cladding.new()
+            live.save_broken = false
+            live.dirty = false
+            live.last_save_tick = 0u64
+            live.want_open = false
+            live.pinned = false
+            live.scan = Scan.new()
+            live.analyser = Analyser.new()
+            live.overlay = Overlay.new()
+            live.unwire.clear()
+            live.replaced = Replaced.new()
+            live.reach = ReachLive.new()
+            live.cookbook = Cookbook.new()
+            live.craft = CraftUi.new()
+            live.stock = StockList.new()
+            live.hand = Hand.empty()
+            live.notices.clear()
+            live.cards.clear()
+            live.close_local()
+            live.hydrate()
+            live.ready_names()
+            live.grid.resolve_programs(live.catalog)
+            live.grid.teach_all()
+        }
+    }
+}
+
+/// `.WorldSave`: writes the world if it changed.
+pub fn on_world_save() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+    match live_acquire_wait() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let live: Live = move slot
+            defer live_release(handle, persisted, move live)
+            let _: bool = live.grid.collect_tunnels()
+            // Energy moves every tick without marking the world changed; it is written here.
+            if live.grid.graph.nodes.len() > 0u64 {
+                live.dirty = true
+            }
+            live.grid.hear_save(live.grid.tick)
+            live.persist(true)
+        }
+    }
+}
+
+/// `.BlockPlace`: a bloodnet block joins the world. Any block placed by a click also calls off
+/// the screen that click would have opened.
+pub fn on_block_place() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    match live_acquire_wait() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let live: Live = move slot
+            defer live_release(handle, persisted, move live)
+            if live.want_open && live.want_player == ev.player_id {
+                live.want_open = false
+            }
+            let pos: Pos = Pos.at(ev.dim, ev.x, ev.y, ev.z)
+            // What stands in the strip is a mark, or waits for a move back.
+            if in_strip(pos) {
+                return
+            }
+            let .Some(ware) = ware_of_hash(ev.block_hash) else {
+                live.hydrate()
+                live.hear_stand_in(pos)
+                return
+            }
+            let kind: Kind = ware.kind
+            live.hydrate()
+            if live.thread_placed(ev.player_id, pos, ware) {
+                return
+            }
+            if live.hear_block(ev.item_hash != 0u64, pos, ware) {
+                live.dirty = true
+                live.touched.push(pos)
+                // The game turns a new block towards the player. A screen instead looks out
+                // from the face it was placed against, so its plug meets the block behind it.
+                if live.shapes.mounted(kind, ev.face) is .Some(state) {
+                    live.hung.push(Reshape { pos, state })
+                }
+                if live.shapes.has_front(kind) {
+                    let pose: Option<(marrow.Vec3d, f32, f32)> = if ev.item_hash != 0u64 { marrow.WorldRead.player_pose(ev.player_id) } else { .None }
+                    if pose is .Some((_, yaw, _)) {
+                        live.turn_placed(pos, face_toward(yaw), ev.face)
+                    } else {
+                        // Put there by a command, which may have said which way it looks.
+                        live.fronts.push(Reshape { pos, state: 0u32 })
+                    }
+                }
+                // Not over a message about the click itself, such as why a cable went elsewhere.
+                if !kind.stands_alone() && !live.just_said() {
+                    if live.grid.block_fault(pos) is .Some(f) {
+                        live.say(f.text())
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `.BlockBreak`: a bloodnet block leaves the world.
+pub fn on_block_break() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    match live_acquire_wait() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let live: Live = move slot
+            defer live_release(handle, persisted, move live)
+            live.hydrate()
+            let pos: Pos = Pos.at(ev.dim, ev.x, ev.y, ev.z)
+            if live.hear_break(pos) {
+                return
+            }
+            if live.being_moved(pos) {
+                if (ev.flags & BREAK_DONE) == 0u32 {
+                    marrow.Core.cancel_event()
+                    live.say(BEING_MOVED)
+                }
+                return
+            }
+            if !live.grid.graph.index.contains(pos) {
+                return
+            }
+            if (ev.flags & BREAK_DONE) != 0u32 {
+                live.hear_gone(pos, ware_of_hash(ev.block_hash), (ev.flags & BREAK_CREATIVE) != 0u32)
+                return
+            }
+            let at: u64 = live.grid.graph.find(pos) ?? NONE
+            if live.grid.graph.nodes[at].is_dressed() {
+                live.break_parts(ev, at)
+                return
+            }
+            if live.grid.graph.nodes[at].fuel_count > 0u64 {
+                marrow.Core.cancel_event()
+                live.say("This Generator is not empty. Right-click it and take out what is in its slot first.")
+                return
+            }
+            live.uproot(pos, false)
+        }
+    }
+}
+
+/// Sneaking with an item of a mod in hand, the game asks the item and not the block. So the click
+/// that makes a tunnel's input arrives here. A use in the air comes without a block.
+priv fn card_action(ev: marrow.EventContext) needs { marrow.Core, marrow.Save, marrow.WorldRead } {
+    if (ev.flags & 1u32) == 0u32 || ev.block_state_id == 0u32 {
+        return
+    }
+    match live_acquire_wait() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let live: Live = move slot
+            defer live_release(handle, persisted, move live)
+            live.hydrate()
+            let _: bool = live.tunnel_click(ev, Pos.at(ev.dim, ev.x, ev.y, ev.z))
+        }
+    }
+}
+
+/// Takes the storage cell in a sneaking player's hand apart.
+priv fn cell_used(ev: marrow.EventContext) needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+    if (ev.flags & 1u32) == 0u32 || ev.hand != 0u8 {
+        return
+    }
+    match live_acquire_wait() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let live: Live = move slot
+            defer live_release(handle, persisted, move live)
+            live.hydrate()
+            live.take_cell_apart(ev.player_id)
+            marrow.Core.cancel_event()
+        }
+    }
+}
+
+/// `.ItemAction`: a player uses one of bloodnet's items. A part or a facade goes on the face they
+/// clicked, and the Network Tool opens the analyser. The game gets here only when the block itself,
+/// a chest say, did not take the click.
+pub fn on_item_action() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.item_hash == id_of(MEMORY_CARD) {
+        card_action(ev)
+        return
+    }
+    if is_handset(ev.item_hash) {
+        handset_used(ev.player_id, ev.item_hash)
+        return
+    }
+    if cell_kind_of(ev.item_hash) is .Some(_) {
+        cell_used(ev)
+        return
+    }
+    let tool: bool = ev.item_hash == id_of("stethoscope")
+    let facade: bool = ev.item_hash == id_of(FACADE_PATH)
+    let kind: Kind = kind_of_hash(ev.item_hash) ?? Kind.Hub
+    if !tool && !facade && !kind.is_part() {
+        return
+    }
+    match live_acquire_wait() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let live: Live = move slot
+            defer live_release(handle, persisted, move live)
+            live.hydrate()
+            if tool {
+                live.use_tool(ev)
+                return
+            }
+            // Using an item in the air is reported in the same way, but no click comes before it.
+            let .Some(tap) = live.tap else { return }
+            live.tap = .None
+            if tap.tick != live.grid.tick {
+                return
+            }
+            if facade {
+                live.place_facade(tap, ev.meta_id)
+            } else {
+                live.place_part(tap, ev.item_hash, kind, ev.meta_id)
+            }
+        }
+    }
+}
+
+priv const BEING_MOVED: str = "This is being moved into or out of a spatial cell. It takes a moment."
+
+/// `.BlockInteract`: a right-click on a bloodnet block or part asks for its screen. Sneaking
+/// leaves the click to the game, so blocks can still be placed against the network.
+pub fn on_block_interact() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let hit: Option<Ware> = ware_of_hash(ev.block_hash)
+    match live_acquire_wait() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let live: Live = move slot
+            defer live_release(handle, persisted, move live)
+            live.hydrate()
+            let pos: Pos = Pos.at(ev.dim, ev.x, ev.y, ev.z)
+            // Neither used nor built on while it is being moved. The port only shows its screen.
+            let own: bool = kind_of_hash(ev.block_hash) == .Some(Kind.SpatialPort) && (ev.flags & 1u32) == 0u32
+            if (live.being_moved(pos) && !own) || live.being_moved(pos.step(ev.face)) {
+                marrow.Core.cancel_event()
+                live.say(BEING_MOVED)
+                return
+            }
+            // A block that got here without a place event (a command, a piston) is taken in now.
+            if hit is .Some(ware) {
+                if live.grid.place_dyed(pos, ware) {
+                    live.dirty = true
+                }
+                // Its parts are written again here: this is how a block that was not placed
+                // by hand, or was placed by an older version, comes to look right.
+                live.repaint.push(pos)
+                // The game does not turn a machine of a line, bloodnet does, one tick after it was placed.
+                let known: bool = if live.grid.graph.find(pos) is .Some(at) { live.grid.graph.nodes[at].front != SIDE_WHOLE } else { false }
+                if live.shapes.has_front(ware.kind) && !(ware.kind.in_line() && known) {
+                    live.fronts.push(Reshape { pos, state: 0u32 })
+                }
+            }
+            // The game reports one click twice, once for each hand. The first says it all.
+            if ev.hand != 0u8 {
+                return
+            }
+            live.tap = .None
+            if live.tunnel_click(ev, pos) || live.dial_click(ev, pos) {
+                return
+            }
+            let held: Option<Ware> = ware_of_hash(ev.item_hash)
+            let facade: bool = ev.item_hash == id_of(FACADE_PATH)
+            if facade || held is .Some {
+                live.tap = .Some(Tap { pos, face: ev.face, player: ev.player_id, tick: live.grid.tick })
+            }
+            if facade {
+                return
+            }
+            if held is .Some(ware) {
+                if ware.kind.is_part() {
+                    return
+                }
+                // A cable goes into a Hub, whether the wall behind it is clicked or the Hub
+                // itself; `on_block_place` sees to the second.
+                if live.thread_hub(ev.player_id, pos.step(ev.face), ev.item_hash, ware, held_data(ev)) {
+                    return
+                }
+            }
+            if live.mend(pos, marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)) {
+                return
+            }
+            let .Some(node) = live.grid.graph.find(pos) else { return }
+            if (ev.flags & 1u32) != 0u32 || live.screen != Screen.Closed {
+                return
+            }
+            if is_handset(ev.item_hash) && live.grid.graph.nodes[node].kind.takes_handset() {
+                live.tap_handset(ev.player_id, ev.item_hash, .Some(pos))
+                return
+            }
+            live.want_pos = live.clicked_part(ev.player_id, node)
+            if live.grid.graph.find(live.want_pos) is .Some(part) {
+                // These open whatever the player holds, like a chest does.
+                if live.grid.graph.nodes[part].kind.is_screen() || live.grid.graph.nodes[part].kind is .Intake | .Outlet | .FlatProvider | .StorageBus | .FlatInterface | .LevelEmitter | .EnergyEmitter {
+                    marrow.Core.cancel_event()
+                }
+            }
+            live.want_open = true
+            live.want_craft = 0u64
+            live.want_player = ev.player_id
+            live.want_tick = live.grid.tick
+            live.want_item = ev.item_hash
+            live.want_info = ev.item_hash == id_of("stethoscope")
+            if live.want_info {
+                live.point_analyser(live.want_pos)
+                live.analyser.show(live.want_pos)
+            }
+        }
+    }
+}
+
+/// `.BlockAttack`: a left-click on a Conversion Monitor takes out of storage instead of breaking it.
+pub fn on_block_attack() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    match live_acquire_wait() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let live: Live = move slot
+            defer live_release(handle, persisted, move live)
+            live.hydrate()
+            live.till_attack(ev, Pos.at(ev.dim, ev.x, ev.y, ev.z))
+        }
+    }
+}
+
+/// A right-click with the Wireless Terminal `item` in hand, on nothing that takes it.
+priv fn handset_used(player: u32, item: u64) needs { marrow.Core } {
+    match live_acquire_wait() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let live: Live = move slot
+            defer live_release(handle, persisted, move live)
+            live.tap_handset(player, item, .None)
+        }
+    }
+}
+
+/// `.PortIo`: a hopper, a dropper or a pipe looks into one of bloodnet's blocks, or moves something
+/// into it or out of it.
+pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(q) = marrow.WorldWrite.port_io_request() else { return }
+    match live_acquire_wait() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let live: Live = move slot
+            defer live_release(handle, persisted, move live)
+            if live.hydrated && live.grid.answer(q) {
+                live.dirty = true
+            }
+        }
+    }
+}
+
+/// `.ServerTick`: one step of every network, and whatever the open screen asked for.
+pub fn on_server_tick() needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Admin } {
+    match live_acquire_wait() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let live: Live = move slot
+            defer live_release(handle, persisted, move live)
+            live.hydrate()
+            live.grid.begin_tick()
+            live.replaced.begin_tick()
+            live.seek_missing()
+            live.run_toggles()
+            live.run_gates()
+            live.run_mending()
+            live.run_analyser()
+            live.run_fronts()
+            live.run_shapes()
+            live.run_drops()
+            live.grid.still = live.stands_still()
+            live.grid.run_wharves()
+            live.grid.run_annexes(live.catalog)
+            live.run_open()
+            live.run_actions()
+            live.watch_hand()
+            live.run_catalog()
+            live.run_tap()
+            live.run_key()
+            live.run_handset()
+            live.run_spills()
+            live.run_spatial()
+            live.grid.still = live.stands_still()
+            // While the world stands still for a move, nothing may change a chest that is copied.
+            if !live.stands_still() {
+                live.run_power()
+                if live.grid.run_ports() {
+                    live.dirty = true
+                }
+                if live.grid.run_valves(live.catalog) > 0u64 {
+                    live.dirty = true
+                }
+                if live.grid.run_shelves(live.catalog) {
+                    live.dirty = true
+                }
+                live.run_autocraft()
+                live.run_tunnels()
+            }
+            live.run_news()
+            live.grid.rest_annexes()
+            live.run_emitters()
+            live.step_plan()
+            live.name_specials()
+            live.grid.tell_specials()
+            live.persist(false)
+        }
+    }
+}
+
+/// `.NetC2s`: a message to the server came in. The only ones for us are those of a recipe viewer.
+pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.WorldRead } {
+    match live_acquire_wait() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let live: Live = move slot
+            defer live_release(handle, persisted, move live)
+            live.hear_viewer()
+        }
+    }
+}
+
+/// `.ChunkUnload`: a chunk was written to disk. Spatial storage waits for that.
+pub fn on_chunk_unload() needs { marrow.Core } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.cx < STRIP_START >> 4i32 || ev.cz < STRIP_START >> 4i32 {
+        return
+    }
+    match live_acquire_wait() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let live: Live = move slot
+            defer live_release(handle, persisted, move live)
+            live.hear_unload(ev.dim, ev.cx, ev.cz)
+        }
+    }
+}
+
+/// Whether the key that opens the inventory was just pressed. The game answers for its own keys only
+/// while no screen is open, so this looks up which key it is and then for that key.
+priv fn inventory_key() -> bool needs { marrow.Input } {
+    let down: [marrow.RawInputEvent; 16] = [marrow.raw_input_event_empty(); 16]
+    let n: u32 = marrow.Input.raw_events(mut down)
+    let any: bool = false
+    for i in 0u64..least(n.to_u64(), 16u64) {
+        any = any || (down[i].action == marrow.RAW_INPUT_ACTION_PRESS && down[i].kind != marrow.RAW_INPUT_CHAR)
+    }
+    if !any {
+        return false
+    }
+    let want: u64 = marrow.channel_hash("key.inventory")
+    let keys: [marrow.KeybindInfo; 32] = [marrow.keybind_info_empty(); 32]
+    let start: u32 = 0u32
+    while start < marrow.Input.keybind_count() {
+        let got: u32 = marrow.Input.keybinds(start, mut keys)
+        if got == 0u32 {
+            return false
+        }
+        for k in 0u64..got.to_u64() {
+            if keys[k].id_hash != want {
+                continue
+            }
+            let kind: u8 = if keys[k].key_type == marrow.KEY_TYPE_MOUSE { marrow.RAW_INPUT_MOUSE_BTN } else { marrow.RAW_INPUT_KEY }
+            for i in 0u64..least(n.to_u64(), 16u64) {
+                if down[i].action == marrow.RAW_INPUT_ACTION_PRESS && down[i].kind == kind && down[i].native_code == keys[k].key_code && keys[k].key_code != 0i32 {
+                    return true
+                }
+            }
+            return false
+        }
+        start = start + got
+    }
+    false
+}
+
+/// `.Input`: Escape and the inventory key close the open screen; Shift widens the steps of the storage plan; the wheel
+/// is kept for the next frame.
+pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui } {
+    match live_acquire_wait() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let live: Live = move slot
+            defer live_release(handle, persisted, move live)
+            live.shift = marrow.Input.key_down(marrow.KEY_LEFT_SHIFT)
+            // This grows over all the events of one frame, so the last one says it all.
+            live.wheel = marrow.Input.scroll_delta()
+            let esc: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+            // The key that opens the inventory closes a screen too, unless it is typed into a field.
+            let pressed: bool = (esc && !live.prev_esc) || (live.screen != Screen.Closed && !live.writing && inventory_key())
+            live.prev_esc = esc
+            if pressed && live.screen != Screen.Closed {
+                live.close_local()
+                let _: bool = marrow.Ui.close_local_screen()
+                marrow.Core.cancel_event()
+            }
+        }
+    }
+}
+
+priv fn draw_toast(live: Live) needs { marrow.Ui } {
+    if live.grid.tick >= live.toast_until || live.toast.len() == 0u64 {
+        return
+    }
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    let lines: Vec<str> = ui_wrap(live.toast, if vw < 332.0f32 { vw - 20.0f32 } else { 312.0f32 })
+    let tw: f32 = 0.0f32
+    for line in lines {
+        tw = tw.max(ui_text_w(line))
+    }
+    let h: f32 = lines.len().to_f32() * UI_ROW + 4.0f32
+    let x: f32 = ((vw - tw - 12.0f32) * 0.5f32).floor()
+    // Screens have their title at the top, and most of what is clicked in the middle.
+    let y: f32 = match live.screen {
+        .Closed => vh - 63.0f32 - h,
+        .Analyser => 2.0f32,
+        _ => vh - 2.0f32 - h,
+    }
+    marrow.Ui.surface(marrow.rect(x, y.floor(), tw + 12.0f32, h), ui_fill(0x100A12E6u32, UI_ACCENT))
+    for i in 0u64..lines.len() {
+        ui_text("bloodnet.toast.${i}", lines[i], x + 6.0f32, y.floor() + 3.0f32 + i.to_f32() * UI_ROW, UI_TEXT)
+    }
+}
+
+/// `.WorldRenderInstanced`: the parts on cables, what monitors show, the cells in Drives, what
+/// Assemblers make, and over them what the Network Tool shows. This runs on the render thread with every
+/// frame. It waits its turn for the state, since a skipped frame would make them blink.
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.Data, marrow.Gpu, marrow.WorldRead, marrow.Assets } {
+    match live_acquire_wait() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let live: Live = move slot
+            defer live_release(handle, persisted, move live)
+            live.draw_parts()
+            live.draw_dials()
+            live.draw_job_screens()
+            live.draw_drives()
+            live.draw_benches()
+            live.draw_fabs()
+            live.draw_overlay()
+            live.draw_jars()
+        }
+    }
+}
+
+/// `.VesselEntityCull`: nothing to do. See marrow.blood for why bloodnet asks for it.
+pub fn on_vessel_entity_cull() {}
+
+/// `.ItemTooltip`: the game shows what an item is. Cells say what is in them.
+pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui } {
+    add_tip()
+}
+
+/// `.Hud2d`: the open screen, or the pinned dashboard, and the message line.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Gpu, marrow.Ui, marrow.Input, marrow.WorldRead } {
+    match live_acquire() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let live: Live = move slot
+            defer live_release(handle, persisted, move live)
+            if live.screen != Screen.Closed {
+                // The game closes screens on its own too; notice once it has shown ours.
+                if marrow.Ui.gui_screen_open() {
+                    live.host_open = true
+                    live.host_id = marrow.Ui.gui_screen_id()
+                } else if live.host_open {
+                    live.close_local()
+                }
+            }
+            live.watch_keys()
+            live.writing = false
+            match live.screen {
+                .Closed => {
+                    if live.pinned {
+                        draw_pinned(live)
+                    }
+                    // Not over the player's inventory, or any other screen of the game.
+                    if !marrow.Ui.gui_screen_open() {
+                        draw_look(live)
+                        draw_hand_cell(live)
+                        draw_tool_hud(mut live)
+                    }
+                }
+                .Console => draw_console(mut live),
+                .Monitor => draw_monitor(mut live),
+                .Valve => draw_bus(mut live),
+                .Depot => draw_depot(mut live),
+                .Shelf => draw_interface(mut live),
+                .Info => draw_info(mut live),
+                .Burner => draw_burner(mut live),
+                .Source => draw_source(mut live),
+                .Cpu => draw_cpu(mut live),
+                .Provider => draw_provider(mut live),
+                .Request => draw_request(mut live),
+                .PatternDesk => draw_encoder(mut live),
+                .PatternIndex => draw_index(mut live),
+                .CraftDesk => draw_crafter(mut live),
+                .Analyser => draw_analyser(mut live),
+                .AccessPoint => draw_access_point(mut live),
+                .SpatialPort => draw_spatial_port(mut live),
+                .Drive => draw_drive(mut live),
+                .Port => draw_port(mut live),
+                .Bench => draw_workbench(mut live),
+                .Options => draw_options(mut live),
+                .Emitter => draw_emitter(mut live),
+                .Assembler => draw_assembler(mut live),
+                .Line => draw_fab_line(mut live),
+                .Writer => draw_mask_writer(mut live),
+            }
+            if live.want_close {
+                live.close_local()
+                let _: bool = marrow.Ui.close_local_screen()
+            }
+            live.wheel = 0.0f32
+            if (live.tab != PAGE_LIST && live.screen != Screen.Line) || !live.screen.has_note_line() {
+                draw_toast(live)
+            }
+            draw_notices(live)
+        }
+    }
+}

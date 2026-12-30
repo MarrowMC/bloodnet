@@ -1,0 +1,7 @@
+{
+  "parent": "bloodnet:block/vein",
+  "textures": {
+    "skin": "bloodnet:block/lime_dyed_vein",
+    "particle": "bloodnet:block/lime_dyed_vein"
+  }
+}

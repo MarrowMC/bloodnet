@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "group": "bloodnet:dyed_capillary",
+  "pattern": [
+    "CCC",
+    "CDC",
+    "CCC"
+  ],
+  "key": {
+    "C": "#bloodnet:capillary",
+    "D": "minecraft:light_gray_dye"
+  },
+  "result": {
+    "id": "bloodnet:light_gray_dyed_capillary",
+    "count": 8
+  }
+}

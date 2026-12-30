@@ -1,0 +1,399 @@
+namespace bloodnet
+
+priv const HD_STONE: u64 = 5001u64
+priv const HD_EGG: u64 = 5002u64
+
+priv fn hd(x: i32) -> Pos {
+    Pos.at(0i32, x, 64i32, 0i32)
+}
+
+priv fn water() -> u64 {
+    marrow.channel_hash("minecraft:water")
+}
+
+priv fn water_bucket() -> u64 {
+    marrow.channel_hash("minecraft:water_bucket")
+}
+
+priv fn buckets() -> Catalog {
+    let c: Catalog = Catalog.empty()
+    c.add_thing("minecraft:water", "Water", true)
+    c.add_thing("minecraft:bucket", "Bucket", false)
+    c.add_thing("minecraft:water_bucket", "Water Bucket", false)
+    c.add_thing("tech:gas", "Gas", true)
+    c
+}
+
+/// A Drive with an item cell and a fluid cell of the smallest size, and a Terminal's cable.
+priv fn hand_world() -> Grid {
+    let g: Grid = Grid.unmetered()
+    assert g.place(hd(0i32), Kind.Drive)
+    assert g.place(hd(1i32), Kind.Capillary)
+    assert g.place(hd(1i32).on(FACE_UP), Kind.Console)
+    let drive: u64 = g.graph.find(hd(0i32)) ?? NONE
+    let items: u64 = g.new_cell(0u8, Stuff.Items)
+    let tank: u64 = g.new_cell(0u8, Stuff.Fluids)
+    assert g.slot_put(drive, 0u64, items) == items && g.slot_put(drive, 1u64, tank) == tank
+    for st in [(HD_STONE, 64u64), (HD_EGG, 16u64), (empty_bucket(), 16u64), (water_bucket(), 1u64)] {
+        g.note_stack(st.0, st.1)
+    }
+    g
+}
+
+priv fn hand_node(g: Grid) -> u64 {
+    g.graph.find(hd(1i32).on(FACE_UP)) ?? NONE
+}
+
+priv fn hand_state(g: Grid) -> u64 {
+    g.state_at(hd(0i32)) ?? NONE
+}
+
+priv fn bare() -> Vec<Held> {
+    Vec.filled<Held>(INV_SLOTS, Held { item: 0u64, count: 0u64, aux: 0u64 })
+}
+
+/// Everything there is of `item`: what the player carries and what the network has.
+priv fn in_all(g: Grid, d: Desk, item: u64) -> u64 {
+    let n: u64 = g.states[hand_state(g)].ledger.count(item)
+    for h in d.inv {
+        if h.item == item {
+            n = n + h.count
+        }
+    }
+    n
+}
+
+test "left takes a stack in hand and right takes half, and nothing has moved yet" {
+    let g: Grid = hand_world()
+    let c: Catalog = buckets()
+    let node: u64 = hand_node(g)
+    assert g.store(hand_state(g), HD_STONE, 500u64).stored == 500u64
+    assert g.store(hand_state(g), HD_EGG, 5u64).stored == 5u64
+    let d: Desk = Desk.new(bare(), Hand.empty())
+    d.click_list(mut g, c, node, HD_STONE, false, false)
+    assert d.hand == Hand { from: Source.Network, item: HD_STONE, count: 64u64, aux: 0u64 }
+    assert g.states[hand_state(g)].ledger.count(HD_STONE) == 500u64
+    // Putting it back is letting go of it: all, or one with the right button.
+    d.click_list(mut g, c, node, HD_EGG, true, false)
+    assert d.hand.count == 63u64
+    d.click_list(mut g, c, node, 0u64, false, false)
+    assert d.hand.is_empty()
+    d.click_list(mut g, c, node, HD_STONE, true, false)
+    assert d.hand.count == 32u64
+    d.hand = Hand.empty()
+    // Half of five eggs is three, as in a chest. Shift and right takes one after the other.
+    d.click_list(mut g, c, node, HD_EGG, true, false)
+    assert d.hand.count == 3u64
+    d.hand = Hand.empty()
+    for n in 1u64..8u64 {
+        d.click_list(mut g, c, node, HD_EGG, true, true)
+        assert d.hand.count == least(n, 5u64)
+    }
+}
+
+test "a stack goes into a slot, onto a stack, and changes places with another" {
+    let g: Grid = hand_world()
+    let c: Catalog = buckets()
+    let node: u64 = hand_node(g)
+    assert g.store(hand_state(g), HD_STONE, 200u64).stored == 200u64
+    let inv: Vec<Held> = bare()
+    inv[3u64] = Held { item: HD_STONE, count: 60u64, aux: 0u64 }
+    inv[4u64] = Held { item: HD_EGG, count: 7u64, aux: 0u64 }
+    let d: Desk = Desk.new(inv, Hand.empty())
+    d.click_list(mut g, c, node, HD_STONE, false, false)
+    d.click_slot(mut g, node, 0u64, true)
+    assert d.inv[0u64].count == 1u64 && d.hand.count == 63u64
+    // A stack of sixty takes four more; the rest stays in hand.
+    d.click_slot(mut g, node, 3u64, false)
+    assert d.inv[3u64].count == 64u64 && d.hand.count == 59u64
+    assert g.states[hand_state(g)].ledger.count(HD_STONE) == 195u64
+    // On the eggs it takes their place, and they are in hand.
+    d.click_slot(mut g, node, 4u64, false)
+    assert d.inv[4u64] == Held { item: HD_STONE, count: 59u64, aux: 0u64 }
+    assert d.hand.item == HD_EGG && d.hand.count == 7u64
+    d.click_slot(mut g, node, 9u64, false)
+    assert d.inv[9u64] == Held { item: HD_EGG, count: 7u64, aux: 0u64 } && d.hand.is_empty()
+    // From slot to slot, with an enchanted item in the way.
+    d.inv[10u64] = Held { item: 77u64, count: 1u64, aux: 1234u64 }
+    d.click_slot(mut g, node, 9u64, false)
+    d.click_slot(mut g, node, 10u64, false)
+    assert d.inv[10u64].item == HD_EGG && d.inv[9u64] == Held { item: 77u64, count: 1u64, aux: 1234u64 }
+    assert d.hand == Hand { from: Source.Slot { ui: 9u64 }, item: 77u64, count: 1u64, aux: 1234u64 }
+    // It cannot be stored, and stays where it is.
+    d.click_list(mut g, c, node, 0u64, false, false)
+    assert d.note.len() > 0u64 && d.inv[9u64].item == 77u64 && d.hand.item == 77u64
+    assert in_all(g, d, HD_STONE) == 260u64 && in_all(g, d, HD_EGG) == 7u64
+}
+
+test "what is in hand goes into storage as far as there is room" {
+    let g: Grid = hand_world()
+    let c: Catalog = buckets()
+    let node: u64 = hand_node(g)
+    let state: u64 = hand_state(g)
+    // The cell holds 1,024 bytes: one kind costs eight, the rest is eight items to a byte.
+    let room: u64 = g.room_for(state, HD_STONE)
+    assert g.store(state, HD_STONE, room - 10u64).stored == room - 10u64
+    let inv: Vec<Held> = bare()
+    inv[0u64] = Held { item: HD_STONE, count: 64u64, aux: 0u64 }
+    let d: Desk = Desk.new(inv, Hand.empty())
+    d.click_slot(mut g, node, 0u64, false)
+    d.click_list(mut g, c, node, 0u64, true, false)
+    assert d.inv[0u64].count == 63u64 && d.hand.count == 63u64
+    d.click_list(mut g, c, node, 0u64, false, false)
+    assert d.inv[0u64].count == 54u64 && d.hand.count == 54u64 && d.note.len() == 0u64
+    d.click_list(mut g, c, node, 0u64, false, false)
+    assert d.inv[0u64].count == 54u64 && d.hand.count == 54u64 && d.note.starts_with("No room")
+    assert in_all(g, d, HD_STONE) == room + 54u64
+}
+
+test "a bucket pours its fluid out and fills up again" {
+    let g: Grid = hand_world()
+    let c: Catalog = buckets()
+    let node: u64 = hand_node(g)
+    let state: u64 = hand_state(g)
+    let inv: Vec<Held> = bare()
+    inv[0u64] = Held { item: water_bucket(), count: 1u64, aux: 0u64 }
+    inv[1u64] = Held { item: empty_bucket(), count: 3u64, aux: 0u64 }
+    let d: Desk = Desk.new(inv, Hand.empty())
+    d.click_slot(mut g, node, 0u64, false)
+    // Beside the items the right button pours it out; the network never saw water before.
+    d.click_list(mut g, c, node, 0u64, true, false)
+    assert g.states[state].ledger.count(water()) == 1000u64 && g.fluids.contains(water())
+    assert d.inv[0u64] == Held { item: empty_bucket(), count: 1u64, aux: 0u64 }
+    assert d.hand == Hand { from: Source.Slot { ui: 0u64 }, item: empty_bucket(), count: 1u64, aux: 0u64 }
+    // The empty one, still in hand, fills up on the water.
+    d.click_list(mut g, c, node, water(), false, false)
+    assert g.states[state].ledger.count(water()) == 0u64 && d.inv[0u64].item == water_bucket() && d.hand.item == water_bucket()
+    // On the water the left button pours as well.
+    d.click_list(mut g, c, node, water(), false, false)
+    assert g.states[state].ledger.count(water()) == 1000u64 && d.inv[0u64].item == empty_bucket()
+    // One out of a stack of empty ones: the full one goes elsewhere, the others stay in hand.
+    d.hand = Hand.empty()
+    d.click_slot(mut g, node, 1u64, false)
+    d.click_list(mut g, c, node, water(), false, false)
+    assert d.inv[1u64].count == 2u64 && d.hand.count == 2u64 && in_all(g, d, water_bucket()) == 1u64
+    d.click_list(mut g, c, node, water(), false, false)
+    assert d.note.starts_with("There is less than a bucket") && in_all(g, d, water_bucket()) == 1u64
+    // A full bucket can also be stored as it is.
+    d.hand = Hand.empty()
+    let at: u64 = NONE
+    for i in 0u64..INV_SLOTS {
+        if d.inv[i].item == water_bucket() {
+            at = i
+        }
+    }
+    d.click_slot(mut g, node, at, false)
+    d.click_list(mut g, c, node, 0u64, false, false)
+    assert g.states[state].ledger.count(water_bucket()) == 1u64 && g.states[state].ledger.count(water()) == 0u64
+    // And poured out from there.
+    d.click_list(mut g, c, node, water_bucket(), false, false)
+    d.click_list(mut g, c, node, 0u64, true, false)
+    assert g.states[state].ledger.count(water_bucket()) == 0u64 && g.states[state].ledger.count(water()) == 1000u64
+    assert in_all(g, d, empty_bucket()) == 4u64
+}
+
+test "with nothing in hand a fluid comes in a bucket from storage or from the player" {
+    let g: Grid = hand_world()
+    let c: Catalog = buckets()
+    let node: u64 = hand_node(g)
+    let state: u64 = hand_state(g)
+    g.fluids.insert(water(), true)
+    g.fluids.insert(marrow.channel_hash("tech:gas"), true)
+    assert g.store(state, water(), 5500u64).stored == 5500u64
+    let d: Desk = Desk.new(bare(), Hand.empty())
+    d.click_list(mut g, c, node, water(), false, false)
+    assert d.note.starts_with("That takes an empty bucket") && d.hand.is_empty()
+    assert g.store(state, empty_bucket(), 1u64).stored == 1u64
+    d.click_list(mut g, c, node, water(), false, false)
+    assert d.hand.item == water_bucket() && g.states[state].ledger.count(empty_bucket()) == 0u64
+    d.hand = Hand.empty()
+    // Shift puts it straight into the inventory.
+    d.inv[30u64] = Held { item: empty_bucket(), count: 2u64, aux: 0u64 }
+    d.click_list(mut g, c, node, water(), false, true)
+    assert d.hand.is_empty() && d.inv[30u64].count == 1u64 && in_all(g, d, water_bucket()) == 2u64
+    assert g.states[state].ledger.count(water()) == 3500u64
+    // No slot is free and the empty ones are in a stack.
+    for i in 0u64..INV_SLOTS {
+        if d.inv[i].count == 0u64 {
+            d.inv[i] = Held { item: HD_STONE, count: 64u64, aux: 0u64 }
+        }
+    }
+    d.inv[30u64].count = 2u64
+    d.note = ""
+    d.click_list(mut g, c, node, water(), false, false)
+    assert d.note == NO_ROOM && g.states[state].ledger.count(water()) == 3500u64 && d.inv[30u64].count == 2u64
+    d.note = ""
+    d.click_list(mut g, c, node, marrow.channel_hash("tech:gas"), false, false)
+    assert d.note.starts_with("There is no bucket")
+}
+
+test "a bucket goes in whole or not at all" {
+    let g: Grid = hand_world()
+    let c: Catalog = buckets()
+    let node: u64 = hand_node(g)
+    let state: u64 = hand_state(g)
+    g.fluids.insert(water(), true)
+    let room: u64 = g.room_for(state, water())
+    assert g.store(state, water(), room - 700u64).stored == room - 700u64
+    let inv: Vec<Held> = bare()
+    inv[0u64] = Held { item: water_bucket(), count: 1u64, aux: 0u64 }
+    let d: Desk = Desk.new(inv, Hand.empty())
+    d.click_slot(mut g, node, 0u64, false)
+    d.click_list(mut g, c, node, water(), true, false)
+    assert g.states[state].ledger.count(water()) == room - 700u64 && d.inv[0u64].item == water_bucket() && d.note.starts_with("No room for a bucket")
+    // Four BU move half a bucket: that is no bucket.
+    let _: u64 = g.take(state, water(), 5000u64, false)
+    let have: u64 = g.states[state].ledger.count(water())
+    g.free_power = false
+    g.rebuild()
+    g.states[state].energy = 4u64 * MILLI
+    g.states[state].powered = true
+    d.click_list(mut g, c, node, water(), true, false)
+    assert g.states[state].ledger.count(water()) == have && d.inv[0u64].item == water_bucket()
+}
+
+test "a stack in hand that somebody else takes is no longer there" {
+    let g: Grid = hand_world()
+    let c: Catalog = buckets()
+    let node: u64 = hand_node(g)
+    let state: u64 = hand_state(g)
+    assert g.store(state, HD_STONE, 64u64).stored == 64u64
+    let d: Desk = Desk.new(bare(), Hand.empty())
+    d.click_list(mut g, c, node, HD_STONE, false, false)
+    assert g.take(state, HD_STONE, 50u64, false) == 50u64
+    d.check_hand(g, state)
+    assert d.hand.count == 14u64
+    assert g.take(state, HD_STONE, 14u64, false) == 14u64
+    d.check_hand(g, state)
+    assert d.hand.is_empty()
+    d.inv[2u64] = Held { item: HD_EGG, count: 4u64, aux: 0u64 }
+    d.click_slot(mut g, node, 2u64, false)
+    d.inv[2u64] = Held { item: HD_EGG, count: 1u64, aux: 0u64 }
+    d.check_hand(g, state)
+    assert d.hand.count == 1u64
+    d.inv[2u64] = Held { item: HD_STONE, count: 1u64, aux: 0u64 }
+    d.check_hand(g, state)
+    assert d.hand.is_empty()
+}
+
+test "what is in hand when the screen closes is the player's, as far as it fits" {
+    let g: Grid = hand_world()
+    let c: Catalog = buckets()
+    let node: u64 = hand_node(g)
+    let state: u64 = hand_state(g)
+    assert g.store(state, HD_STONE, 100u64).stored == 100u64
+    let inv: Vec<Held> = Vec.filled<Held>(INV_SLOTS, Held { item: HD_EGG, count: 16u64, aux: 0u64 })
+    inv[5u64] = Held { item: HD_STONE, count: 44u64, aux: 0u64 }
+    let d: Desk = Desk.new(inv, Hand.empty())
+    d.click_list(mut g, c, node, HD_STONE, false, false)
+    d.settle(mut g, node)
+    assert d.hand.is_empty() && d.inv[5u64].count == 64u64 && g.states[state].ledger.count(HD_STONE) == 80u64
+    d.click_list(mut g, c, node, HD_STONE, false, false)
+    d.settle(mut g, node)
+    assert g.states[state].ledger.count(HD_STONE) == 80u64
+    d.inv[6u64] = free_slot()
+    d.click_list(mut g, c, node, HD_STONE, false, false)
+    d.settle(mut g, node)
+    assert d.inv[6u64].count == 64u64 && g.states[state].ledger.count(HD_STONE) == 16u64
+    assert in_all(g, d, HD_STONE) == 144u64
+}
+
+test "undoing the clicks on a desk puts the network back" {
+    let g: Grid = hand_world()
+    let c: Catalog = buckets()
+    let node: u64 = hand_node(g)
+    let state: u64 = hand_state(g)
+    assert g.store(state, HD_STONE, 100u64).stored == 100u64
+    let inv: Vec<Held> = bare()
+    inv[0u64] = Held { item: HD_EGG, count: 16u64, aux: 0u64 }
+    let d: Desk = Desk.new(inv, Hand.empty())
+    d.click_list(mut g, c, node, HD_STONE, false, false)
+    d.click_slot(mut g, node, 1u64, false)
+    d.click_slot(mut g, node, 0u64, false)
+    d.click_list(mut g, c, node, 0u64, false, false)
+    assert g.states[state].ledger.count(HD_STONE) == 36u64 && g.states[state].ledger.count(HD_EGG) == 16u64
+    assert d.undo(mut g, state).is_empty()
+    assert g.states[state].ledger.count(HD_STONE) == 100u64 && g.states[state].ledger.count(HD_EGG) == 0u64
+}
+
+/// Three hundred clicks at random, on a network and an inventory with little room.
+priv fn click_about(seed: u64) {
+    let g: Grid = hand_world()
+    let c: Catalog = buckets()
+    let node: u64 = hand_node(g)
+    let state: u64 = hand_state(g)
+    g.fluids.insert(water(), true)
+    // Little room is left in both cells.
+    let filler: u64 = g.room_for(state, 6000u64) - 300u64
+    assert g.store(state, 6000u64, filler).stored == filler
+    assert g.store(state, water(), g.room_for(state, water()) - 2500u64).stored > 0u64
+    let inv: Vec<Held> = Vec.filled<Held>(INV_SLOTS, Held { item: 6001u64, count: 1u64, aux: 9u64 })
+    for st in [(0u64, HD_STONE, 64u64), (1u64, HD_STONE, 20u64), (2u64, HD_EGG, 9u64), (3u64, empty_bucket(), 5u64), (4u64, water_bucket(), 1u64), (5u64, 0u64, 0u64), (6u64, 0u64, 0u64)] {
+        inv[st.0] = Held { item: st.1, count: st.2, aux: 0u64 }
+    }
+    let d: Desk = Desk.new(inv, Hand.empty())
+    let stone: u64 = in_all(g, d, HD_STONE)
+    let eggs: u64 = in_all(g, d, HD_EGG)
+    let pails: u64 = in_all(g, d, empty_bucket()) + in_all(g, d, water_bucket())
+    let wet: u64 = in_all(g, d, water()) + in_all(g, d, water_bucket()) * 1000u64
+    let odd: u64 = in_all(g, d, 6001u64)
+    let targets: Vec<u64> = [0u64, HD_STONE, HD_EGG, empty_bucket(), water_bucket(), water(), 6000u64]
+    let n: u64 = seed.wrapping_mul(0x9E3779B97F4A7C15u64) | 1u64
+    for _ in 0u64..300u64 {
+        n = n ^ (n << 13u64)
+        n = n ^ (n >> 7u64)
+        n = n ^ (n << 17u64)
+        let one: bool = n % 2u64 == 0u64
+        let what: u64 = n >> 8u64 & 7u64
+        if what < 4u64 {
+            d.click_slot(mut g, node, (n >> 16u64) % 8u64, one)
+        } else if what < 7u64 {
+            d.click_list(mut g, c, node, targets[(n >> 16u64) % 7u64], one, (n >> 24u64) % 4u64 == 0u64)
+        } else {
+            d.settle(mut g, node)
+        }
+        d.check_hand(g, state)
+        assert in_all(g, d, HD_STONE) == stone && in_all(g, d, HD_EGG) == eggs && in_all(g, d, 6001u64) == odd
+        assert in_all(g, d, empty_bucket()) + in_all(g, d, water_bucket()) == pails
+        assert in_all(g, d, water()) + in_all(g, d, water_bucket()) * 1000u64 == wet
+        for h in d.inv {
+            assert h.item == 6001u64 || h.count <= g.stack_size(h.item)
+        }
+    }
+}
+
+test "whatever is clicked, nothing is lost and nothing doubled" {
+    for seed in 1u64..60u64 {
+        click_about(seed)
+    }
+}
+
+test "what is in hand is shared out over the slots it is drawn over" {
+    let g: Grid = hand_world()
+    let c: Catalog = buckets()
+    let node: u64 = hand_node(g)
+    assert g.store(hand_state(g), HD_STONE, 200u64).stored == 200u64
+    let inv: Vec<Held> = bare()
+    inv[3u64] = Held { item: HD_STONE, count: 60u64, aux: 0u64 }
+    inv[4u64] = Held { item: HD_EGG, count: 7u64, aux: 0u64 }
+    let d: Desk = Desk.new(inv, Hand.empty())
+    d.click_list(mut g, c, node, HD_STONE, false, false)
+    // Of 64 over five slots each gets twelve: one has room for four, and the eggs are left alone.
+    d.spread(mut g, node, 0b100011011u64, false)
+    assert d.inv[0u64].count == 12u64 && d.inv[1u64].count == 12u64 && d.inv[8u64].count == 12u64
+    assert d.inv[3u64].count == 64u64 && d.inv[4u64] == Held { item: HD_EGG, count: 7u64, aux: 0u64 }
+    assert d.hand.count == 24u64 && in_all(g, d, HD_STONE) == 260u64
+    // The right button leaves one in each, until none is left.
+    d.click_list(mut g, c, node, 0u64, false, false)
+    d.click_slot(mut g, node, 0u64, false)
+    d.click_slot(mut g, node, 1u64, false)
+    d.click_slot(mut g, node, 1u64, false)
+    d.click_slot(mut g, node, 1u64, true)
+    assert d.hand.count == 23u64
+    // The slot it comes from counts like any other: two of its 22 lie there, and twenty are in hand.
+    d.spread(mut g, node, 0b111u64, true)
+    assert d.inv[0u64].count == 1u64 && d.inv[1u64].count == 22u64 && d.inv[2u64].count == 1u64 && d.hand.count == 20u64
+    d.spread(mut g, node, 0b1u64, false)
+    assert d.hand.is_empty() && d.inv[0u64].count == 21u64 && d.inv[1u64].count == 2u64
+    assert in_all(g, d, HD_STONE) == 260u64 && in_all(g, d, HD_EGG) == 7u64
+}

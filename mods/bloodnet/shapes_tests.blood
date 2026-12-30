@@ -1,0 +1,337 @@
+namespace bloodnet
+
+priv fn sp(x: i32, y: i32, z: i32) -> Pos {
+    Pos.at(0i32, x, y, z)
+}
+
+// Sides as bits, in the order of `link_props()`.
+priv const S_DOWN: u8 = 1u8
+priv const S_EAST: u8 = 2u8
+priv const S_NORTH: u8 = 4u8
+priv const S_SOUTH: u8 = 8u8
+priv const S_UP: u8 = 16u8
+priv const S_WEST: u8 = 32u8
+
+test "a block's states run from every side shown to none, with the last property fastest" {
+    // These numbers were read back from a running game with `/execute if block`.
+    let cable: ShapeBase = ShapeBase { first: 26816u32, sides: 63u8 }
+    assert cable.state(63u8) == 26816u32
+    assert cable.state(63u8 & ~S_WEST) == 26817u32
+    assert cable.state(S_DOWN | S_NORTH) == 26839u32
+    assert cable.state(0u8) == 26879u32
+    // A machine links on its four walls only, so it has sixteen states and ignores up and down.
+    let machine: ShapeBase = ShapeBase { first: 100u32, sides: S_EAST | S_NORTH | S_SOUTH | S_WEST }
+    assert machine.state(0u8) == 115u32
+    assert machine.state(S_UP | S_DOWN) == 115u32
+    assert machine.state(S_EAST) == 107u32
+    assert machine.state(S_WEST) == 114u32
+    // A Controller has the states of a cable four times, and a new one is the last of them all.
+    let core: ShapeBase = ShapeBase { first: 100u32, sides: 63u8, runs: MOODS }
+    assert core.span() == 64u32 && core.fresh() == 355u32
+    assert core.holds(355u32) && !core.holds(356u32)
+}
+
+test "every block that changes shape has states of its own" {
+    let s: Shapes = Shapes.new()
+    assert !s.off
+    let .Some(vein) = s.base(Kind.Vein, TINT_PLAIN) else { assert false; return }
+    let .Some(heart) = s.base(Kind.Heart, TINT_PLAIN) else { assert false; return }
+    assert vein.sides == 63u8
+    assert heart.sides == 63u8 && heart.runs == MOODS
+    assert vein.first > ASSUMED_START
+    assert heart.first >= vein.first + 64u32 || vein.first >= heart.first + 256u32
+    // A machine that stands on a foot grows a hookup on its four walls, a full cube on all its sides.
+    let .Some(machine) = s.base(Kind.Shunt, TINT_PLAIN) else { assert false; return }
+    assert machine.sides == S_EAST | S_NORTH | S_SOUTH | S_WEST
+    let .Some(cube) = s.base(Kind.Workcell, TINT_PLAIN) else { assert false; return }
+    assert cube.sides == 63u8
+    // A part is no block, so it has no entry here.
+    assert s.base(Kind.Monitor, TINT_PLAIN) is .None
+}
+
+test "a block starts where the game says, and the ones after it follow" {
+    assert Shapes.unasked().off
+    let assumed: Shapes = Shapes.new()
+    let starts: Map<u64, u32> = Map.new<u64, u32>()
+    starts.insert(id_of("vein"), 700u32)
+    let told: Shapes = Shapes.starting_at(starts)
+    assert !told.off
+    let .Some(vein) = told.base(Kind.Vein, TINT_PLAIN) else { assert false; return }
+    assert vein.first == 700u32
+    assert vein.state(0u8) == 763u32
+    assert vein.holds(763u32) && !vein.holds(764u32)
+    let .Some(before) = assumed.base(Kind.Vein, TINT_PLAIN) else { assert false; return }
+    assert before.first >= ASSUMED_START
+}
+
+test "placing and breaking blocks reshapes them and their neighbours" {
+    let s: Shapes = Shapes.new()
+    let g: Grid = Grid.new()
+    assert g.place(sp(0i32, 64i32, 0i32), Kind.Shunt)
+    // Alone, a block already looks right: nothing to change.
+    assert g.reshape(s, sp(0i32, 64i32, 0i32), false).len() == 0u64
+    assert g.place(sp(1i32, 64i32, 0i32), Kind.Vein)
+    let first: Vec<Reshape> = g.reshape(s, sp(1i32, 64i32, 0i32), false)
+    assert first.len() == 2u64
+    let .Some(vein) = s.base(Kind.Vein, TINT_PLAIN) else { assert false; return }
+    let .Some(machine) = s.base(Kind.Shunt, TINT_PLAIN) else { assert false; return }
+    assert first[0u64].pos == sp(1i32, 64i32, 0i32)
+    assert first[0u64].state == vein.state(S_WEST)
+    assert first[1u64].pos == sp(0i32, 64i32, 0i32)
+    assert first[1u64].state == machine.state(S_EAST)
+    // Asking again changes nothing, unless forced.
+    assert g.reshape(s, sp(1i32, 64i32, 0i32), false).len() == 0u64
+    assert g.reshape(s, sp(1i32, 64i32, 0i32), true).len() == 2u64
+    // A cable above the machine links to it, but it grows no hookup on its lid.
+    assert g.place(sp(0i32, 65i32, 0i32), Kind.Capillary)
+    let above: Vec<Reshape> = g.reshape(s, sp(0i32, 65i32, 0i32), false)
+    assert above.len() == 1u64
+    assert above[0u64].pos == sp(0i32, 65i32, 0i32)
+    // Breaking the cable beside it takes the machine's hookup away again.
+    assert g.remove(sp(1i32, 64i32, 0i32)) is .Some(_)
+    let after: Vec<Reshape> = g.reshape(s, sp(1i32, 64i32, 0i32), false)
+    assert after.len() == 1u64
+    assert after[0u64].pos == sp(0i32, 64i32, 0i32)
+    assert after[0u64].state == machine.state(0u8)
+}
+
+test "Controllers that touch join, and show how their network does" {
+    let s: Shapes = Shapes.new()
+    let g: Grid = Grid.new()
+    let a: Pos = sp(0i32, 64i32, 0i32)
+    let b: Pos = sp(0i32, 65i32, 0i32)
+    let .Some(core) = s.base(Kind.Heart, TINT_PLAIN) else { assert false; return }
+    assert g.place(a, Kind.Heart) && g.place(b, Kind.Heart) && g.place(sp(1i32, 64i32, 0i32), Kind.Vein)
+    let .Some(at) = g.graph.find(a) else { assert false; return }
+    // The cable at its side changes nothing, the Controller above does.
+    assert g.graph.links(at, 63u8) == S_UP
+    let net: u64 = g.graph.nodes[at].net
+    g.graph.nets[net].powered = false
+    let _: Vec<Reshape> = g.reshape(s, a, true)
+    assert g.graph.nodes[at].shown == core.state(S_UP) + 3u32 * 64u32
+    assert g.stale_moods(s).is_empty()
+    g.graph.nets[net].powered = true
+    assert g.stale_moods(s).len() == 2u64
+    let on: Vec<Reshape> = g.reshape(s, a, false)
+    assert on.len() == 2u64
+    assert on[0u64].state == core.state(S_UP) + 64u32
+    assert on[1u64].state == core.state(S_DOWN) + 64u32
+    assert g.stale_moods(s).is_empty()
+    // A second Controller on the same cable is a fault, whatever power there is.
+    assert g.place(sp(2i32, 64i32, 0i32), Kind.Heart)
+    let .Some(now) = g.graph.find(a) else { assert false; return }
+    assert g.graph.mood(now) == MOOD_FAULT
+}
+
+test "a Provider shows which side it sends to, and the default comes first" {
+    let s: Shapes = Shapes.new()
+    let g: Grid = Grid.new()
+    let pos: Pos = sp(0i32, 64i32, 0i32)
+    assert g.place(pos, Kind.Provider)
+    let .Some(base) = s.base(Kind.Provider, TINT_PLAIN) else { assert false; return }
+    // `aim` is all, down, up, north, south, west, east, and changes slower than the sides with parts.
+    assert base.runs == AIMS && base.sides == 63u8 && base.fresh() == base.first + 63u32
+    assert base.holds(base.first + 447u32) && !base.holds(base.first + 448u32)
+    // A new one looks right as the game puts it down, and so does one from a world without the property.
+    assert g.reshape(s, pos, false).is_empty()
+    let .Some(node) = g.graph.find(pos) else { assert false; return }
+    for face in 0u8..6u8 {
+        assert g.set_front(node, face)
+        let one: Vec<Reshape> = g.reshape(s, pos, false)
+        assert one.len() == 1u64 && one[0u64].state == base.first + 63u32 + (face.to_u32() + 1u32) * 64u32
+        assert !g.just_swapped(pos)
+    }
+    assert g.set_front(node, SIDE_WHOLE) && g.reshape(s, pos, false)[0u64].state == base.fresh()
+    // A cable on another side adds its hookup and leaves the choice alone.
+    assert g.place(pos.step(FACE_WEST), Kind.Vein) && g.set_front(node, FACE_SOUTH)
+    let _: Vec<Reshape> = g.reshape(s, pos, false)
+    assert g.graph.nodes[node].shown == base.state(S_WEST) + 4u32 * 64u32
+}
+
+test "a finished CPU is lit, and dark without energy; a loose block of one is dark" {
+    let s: Shapes = Shapes.new()
+    let g: Grid = Grid.unmetered()
+    let a: Pos = sp(0i32, 64i32, 0i32)
+    let b: Pos = sp(1i32, 64i32, 0i32)
+    let .Some(unit) = s.base(Kind.Cortex, TINT_PLAIN) else { assert false; return }
+    let .Some(bank) = s.base(Kind.Memory1k, TINT_PLAIN) else { assert false; return }
+    assert unit.sides == 63u8 && unit.runs == CPU_RUNS && unit.fresh() == unit.first + 127u32
+    // One Crafting Unit is no CPU: it looks as it did when it was placed.
+    assert g.place(a, Kind.Cortex)
+    g.refit_crafts()
+    assert g.stale_moods(s).is_empty() && g.reshape(s, a, false).is_empty()
+    assert g.place(b, Kind.Memory1k)
+    g.refit_crafts()
+    let lit: Vec<Reshape> = g.reshape(s, a, false)
+    assert lit.len() == 2u64
+    assert lit[0u64].state == unit.state(S_EAST) + CPU_LIT * 64u32
+    assert lit[1u64].state == bank.state(S_WEST) + CPU_LIT * 64u32
+    assert g.stale_moods(s).is_empty()
+    let .Some(at) = g.graph.find(a) else { assert false; return }
+    g.graph.nets[g.graph.nodes[at].net].powered = false
+    assert g.stale_moods(s).len() == 2u64
+    let dark: Vec<Reshape> = g.reshape(s, a, false)
+    // It keeps its shape in the dark.
+    assert dark.len() == 2u64 && dark[0u64].state == unit.state(S_EAST) + CPU_DARK * 64u32
+    assert g.stale_moods(s).is_empty()
+}
+
+test "a loaded world is taken to show its parts already" {
+    let s: Shapes = Shapes.new()
+    let g: Grid = Grid.new()
+    assert g.place(sp(0i32, 64i32, 0i32), Kind.Vein)
+    assert g.place(sp(0i32, 64i32, 1i32), Kind.Vein)
+    g.settle_shapes(s)
+    assert g.reshape(s, sp(0i32, 64i32, 0i32), false).len() == 0u64
+    assert g.reshape(s, sp(0i32, 64i32, 0i32), true).len() == 2u64
+}
+
+test "the look-at line finds the first bloodnet block within reach" {
+    let g: Graph = Graph.new()
+    assert g.looked_at(0i32, 0.5f64, 65.6f64, 0.5f64, 0.0f32, 0.0f32) is .None
+    assert g.add(sp(0i32, 65i32, 3i32), Kind.Vein)
+    assert g.add(sp(0i32, 65i32, 4i32), Kind.Heart)
+    assert g.add(sp(0i32, 60i32, 0i32), Kind.Cortex)
+    // Yaw 0 looks south (+z), as in the game.
+    assert g.looked_at(0i32, 0.5f64, 65.6f64, 0.5f64, 0.0f32, 0.0f32) == .Some(sp(0i32, 65i32, 3i32))
+    // Yaw 180 looks north: nothing there.
+    assert g.looked_at(0i32, 0.5f64, 65.6f64, 0.5f64, 180.0f32, 0.0f32) is .None
+    // Pitch 90 looks straight down, but the machine is more than five blocks below.
+    assert g.looked_at(0i32, 0.5f64, 66.6f64, 0.5f64, 0.0f32, 90.0f32) is .None
+    assert g.looked_at(0i32, 0.5f64, 63.6f64, 0.5f64, 0.0f32, 90.0f32) == .Some(sp(0i32, 60i32, 0i32))
+    // Negative coordinates round down, not towards zero.
+    assert g.add(sp(-1i32, 65i32, -3i32), Kind.Workcell)
+    assert g.looked_at(0i32, -0.5f64, 65.6f64, -0.5f64, 180.0f32, 0.0f32) == .Some(sp(-1i32, 65i32, -3i32))
+}
+
+test "loading repaints the blocks near the player and leaves far ones alone" {
+    let s: Shapes = Shapes.new()
+    let g: Grid = Grid.new()
+    assert g.place(sp(0i32, 64i32, 0i32), Kind.Vein)
+    assert g.place(sp(1i32, 64i32, 0i32), Kind.Workcell)
+    assert g.place(sp(500i32, 64i32, 0i32), Kind.Vein)
+    let near: Vec<Reshape> = g.repaint_near(s, 0i32, 3i32, 3i32, 64i64)
+    // The cable and the machine it touches; the far cable is out of reach.
+    assert near.len() == 2u64
+    assert near[0u64].pos == sp(0i32, 64i32, 0i32)
+    let .Some(vein) = s.base(Kind.Vein, TINT_PLAIN) else { assert false; return }
+    assert near[0u64].state == vein.state(S_EAST)
+    assert near[1u64].pos == sp(1i32, 64i32, 0i32)
+    let .Some(machine) = s.base(Kind.Workcell, TINT_PLAIN) else { assert false; return }
+    assert near[1u64].state == machine.state(S_WEST)
+    assert g.repaint_near(s, 1i32, 3i32, 3i32, 64i64).len() == 0u64
+}
+
+test "a cable grows no arm on a side that carries a part" {
+    let s: Shapes = Shapes.new()
+    let g: Grid = Grid.new()
+    assert g.place(sp(0i32, 64i32, 0i32), Kind.Workcell)
+    assert g.place(sp(1i32, 64i32, 0i32), Kind.Vein)
+    assert g.reshape(s, sp(1i32, 64i32, 0i32), false).len() == 2u64
+    // A Terminal on the cable's north side changes the cable's own look and nobody else's.
+    assert g.place(sp(1i32, 64i32, 0i32).on(FACE_NORTH), Kind.Console)
+    let own: Vec<Reshape> = g.reshape(s, sp(1i32, 64i32, 0i32), false)
+    assert own.len() == 1u64
+    assert own[0u64].state == s.stand_in(1u8 << FACE_NORTH, 1u8 << FACE_NORTH, true)
+    // An anchor on the machine's side takes both arms away.
+    assert g.place(sp(1i32, 64i32, 0i32).on(FACE_WEST), Kind.Anchor)
+    assert g.reshape(s, sp(1i32, 64i32, 0i32), false).len() == 2u64
+    let .Some(at) = g.graph.index.lookup(sp(1i32, 64i32, 0i32)) else { assert false; return }
+    assert g.graph.links(at, 63u8) == 0u8
+}
+
+test "a cable turns into the stand-in for its set of parts and back" {
+    let s: Shapes = Shapes.new()
+    let g: Grid = Grid.new()
+    let pos: Pos = sp(0i32, 64i32, 0i32)
+    let north: u8 = 1u8 << FACE_NORTH
+    let east: u8 = 1u8 << FACE_EAST
+    g.begin_tick()
+    assert g.place(pos, Kind.Vein)
+    assert g.place(sp(1i32, 64i32, 0i32), Kind.Vein)
+    let _: Vec<Reshape> = g.reshape(s, pos, false)
+    // Growing an arm leaves it the same block.
+    assert !g.just_swapped(pos)
+    assert g.place(pos.on(FACE_NORTH), Kind.Intake)
+    let on: Vec<Reshape> = g.reshape(s, pos, false)
+    assert on.len() == 1u64
+    assert on[0u64].state == s.stand_in(north, 0u8, true)
+    assert g.just_swapped(pos)
+    assert !g.just_swapped(sp(1i32, 64i32, 0i32))
+    // A part on the shared face also takes the neighbour's arm away.
+    assert g.place(pos.on(FACE_EAST), Kind.Outlet)
+    let cut: Vec<Reshape> = g.reshape(s, pos, false)
+    assert cut.len() == 2u64
+    assert cut[0u64].state == s.stand_in(north | east, 0u8, true)
+    let .Some(vein) = s.base(Kind.Vein, TINT_PLAIN) else { assert false; return }
+    assert cut[1u64].state == vein.state(0u8)
+    // Without its cable the same parts sit on a Hub.
+    assert g.recast(pos, Kind.Hub, TINT_PLAIN)
+    let bare: Vec<Reshape> = g.reshape(s, pos, false)
+    assert bare.len() == 1u64 && bare[0u64].state == s.stand_in(north | east, 0u8, false)
+    assert g.recast(pos, Kind.Vein, TINT_PLAIN)
+    assert g.remove(pos.on(FACE_NORTH)) == .Some(Kind.Intake)
+    assert g.remove(pos.on(FACE_EAST)) == .Some(Kind.Outlet)
+    let off: Vec<Reshape> = g.reshape(s, pos, false)
+    assert off[0u64].pos == pos && off[0u64].state == vein.state(S_EAST)
+}
+
+test "every stand-in has a state of its own" {
+    let s: Shapes = Shapes.new()
+    let seen: Map<u32, bool> = Map.new<u32, bool>()
+    for i in 1u64..=PARTS_ALL.to_u64() {
+        for state in [s.cabled[i], s.held[i]] {
+            assert state > ASSUMED_START
+            assert !seen.contains(state)
+            seen.insert(state, true)
+        }
+    }
+    // Counted from the ids by a separate script.
+    assert s.cabled[1u64] == ASSUMED_START + 9640u32
+    assert s.cabled[3u64] == ASSUMED_START + 865u32
+    assert s.held[63u64] == ASSUMED_START + 267u32
+    // Parts below and above, of which the upper one is a screen, then both, then neither.
+    assert s.stand_in(3u8, 1u8 << FACE_UP, true) == s.cabled[3u64] + 2u32
+    assert s.stand_in(3u8, 3u8, true) == s.cabled[3u64]
+    assert s.stand_in(3u8, 0u8, true) == s.cabled[3u64] + 3u32
+}
+
+test "a part is drawn where its outline is, on every face" {
+    // A lopsided box, so that a mirrored or half-turned face would be noticed.
+    let c: Cuboid = Cuboid.of(1i16, 2i16, 0i16, 13i16, 15i16, 3i16)
+    for face in 0u8..6u8 {
+        let a: [f32; 3] = turned(face_turn(face), c.x0.to_f32() - 8.0f32, c.y0.to_f32() - 8.0f32, c.z0.to_f32() - 8.0f32)
+        let b: [f32; 3] = turned(face_turn(face), c.x1.to_f32() - 8.0f32, c.y1.to_f32() - 8.0f32, c.z1.to_f32() - 8.0f32)
+        let on: Cuboid = c.on(face)
+        let lo: [i16; 3] = [on.x0, on.y0, on.z0]
+        let hi: [i16; 3] = [on.x1, on.y1, on.z1]
+        for i in 0u64..3u64 {
+            let low: f32 = (if a[i] < b[i] { a[i] } else { b[i] }) + 8.0f32 - lo[i].to_f32()
+            let high: f32 = (if a[i] < b[i] { b[i] } else { a[i] }) + 8.0f32 - hi[i].to_f32()
+            assert low < 0.001f32 && low > -0.001f32
+            assert high < 0.001f32 && high > -0.001f32
+        }
+    }
+}
+
+test "a stand-in without anything behind it becomes a cable or air" {
+    let live: Live = live_fresh()
+    live.shapes = Shapes.new()
+    live.grid.begin_tick()
+    let a: Pos = Pos.at(0i32, 0i32, 64i32, 0i32)
+    let cabled: u32 = live.shapes.stand_in(9u8, 1u8, true)
+    let held: u32 = live.shapes.stand_in(2u8, 0u8, false)
+    assert live.shapes.stands_for(cabled) == .Some(true)
+    assert live.shapes.stands_for(held) == .Some(false)
+    let .Some(vein) = live.shapes.base(Kind.Vein, TINT_PLAIN) else { assert false; return }
+    assert live.shapes.stands_for(vein.first) is .None && live.shapes.stands_for(1u32) is .None
+    assert live.shapes.first <= held && live.shapes.first <= vein.first
+
+    assert live.mend(a, cabled) && !live.mend(a, cabled)
+    assert live.grid.graph.nodes[0u64].kind == Kind.Capillary
+    // It is shown as such, and the stand-in that goes is no break of the cable.
+    let shown: Vec<Reshape> = live.grid.reshape(live.shapes, a, false)
+    assert shown.len() == 1u64 && live.grid.just_swapped(a)
+    assert live.mend(a.step(FACE_UP), held)
+    assert live.hung.len() == 1u64 && live.hung[0u64].state == 0u32
+}

@@ -1,0 +1,13 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "misc",
+  "ingredients": [
+    "minecraft:quartz",
+    "minecraft:glass",
+    "bloodnet:filament"
+  ],
+  "result": {
+    "id": "bloodnet:fiber",
+    "count": 2
+  }
+}

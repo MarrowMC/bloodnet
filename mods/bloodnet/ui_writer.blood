@@ -1,0 +1,174 @@
+namespace bloodnet
+
+// The screen of a Mask Writer. From top to bottom: what it does or waits for, the blank and the circuits
+// that go in and what is finished with the progress between them, everything it can write, and what the
+// chosen one is for.
+
+/// It just fits the smallest screen.
+priv const WR_H: f32 = 239.0f32
+/// Where the rows start, from the top of the panel.
+priv const WR_STATE_Y: f32 = 18.0f32
+priv const WR_WORK_Y: f32 = 45.0f32
+priv const WR_BOOK_Y: f32 = 74.0f32
+priv const WR_ABOUT_Y: f32 = 113.0f32
+priv const WR_BAG_Y: f32 = 144.0f32
+/// Masks side by side, and rows of them that show at a time. The last column is for optics.
+priv const WR_COLS: u64 = 8u64
+priv const WR_ROWS: u64 = 2u64
+/// Places for what can be taken out, at the end of the row.
+priv const WR_DONE: u64 = 2u64
+/// Laid over what is not there, or cannot be written yet.
+pub const FAB_VEIL: u32 = 0x14161CA8u32
+
+/// A slot with `count` of `item` in it, or with a faint `ghost` of what belongs there. `odd` marks one that holds the
+/// wrong thing. Returns true when the player wants what is in it, and whether only one.
+priv fn draw_desk_slot(live: Live, th: kit_vanilla.VanillaTheme, id: str, st: Stack, ghost: u64, odd: bool, tip: str, r: marrow.Rect) -> Option<bool> needs { marrow.Ui } {
+    let has: bool = st.item != 0u64 && st.count > 0u64
+    let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, id, if has { live.grid.show(st.item, st.count) } else { marrow.item_view_empty() }, marrow.SLOT_FLAG_DARK, r)
+    if !has && ghost != 0u64 {
+        marrow.Ui.item("${id}.ghost", live.grid.show(ghost, 1u64), marrow.rect(r.x + 1.0f32, r.y + 1.0f32, 16.0f32, 16.0f32))
+        ui_rect(r.x + 1.0f32, r.y + 1.0f32, r.w - 2.0f32, r.h - 2.0f32, FAB_VEIL)
+    }
+    if odd {
+        marrow.Ui.surface(r, ui_fill(0u32, UI_WARN))
+    }
+    if marrow.Ui.hit_test(r) {
+        ui_tip("${id}.tip", "${tip}\n${if has { "Click to take it out" } else { "Click some in your inventory to put them in" }}")
+    }
+    if has && act is .PickupAll | .PickupHalf | .QuickMove { .Some(act is .PickupHalf) } else { .None }
+}
+
+/// What can be taken out of Mask Writer `d`, and where it lies: finished masks, first the one that is in the way of
+/// the next, and then circuits that the design does not cost.
+pub fn Grid.desk_gives(g: Grid, d: u64) -> Vec<(Stack, u64)> {
+    let want: u64 = g.fabs.desks[d].want
+    let out: Vec<(Stack, u64)> = [(st, FAB_DONE) for st in g.fabs.desks[d].out if st.item == want]
+    for st in g.fabs.desks[d].out {
+        if st.item != want {
+            out.push((st, FAB_DONE))
+        }
+    }
+    for st in g.desk_spare(d) {
+        out.push((st, FAB_STOCK))
+    }
+    out
+}
+
+/// What goes in, how far the mask is that is being written, and what can be taken out.
+priv fn draw_desk_work(mut live: Live, th: kit_vanilla.VanillaTheme, d: u64, x: f32, y: f32) needs { marrow.Ui } {
+    let made: Option<FabMask> = live.grid.fabs.book.mask_item(live.grid.fabs.desks[d].want)
+    let blank: Stack = live.grid.fabs.desks[d].blank
+    let needs: Vec<Stack> = if made is .Some(m) { m.needs() } else { [Stack { item: 0u64, count: 1u64 }] }
+    let wrong: bool = blank.count > 0u64 && needs[0u64].item != 0u64 && blank.item != needs[0u64].item
+    let name: str = if blank.count > 0u64 { live.names.label(blank.item) } else if needs[0u64].item != 0u64 { live.names.label(needs[0u64].item) } else { "Blank masks" }
+    if draw_desk_slot(live, th, "bloodnet.writer.blank", blank, needs[0u64].item, wrong, if wrong { "${name}\nThis design needs ${with_article(live.names.label(needs[0u64].item))}" } else { name }, marrow.rect(x, y, CELL, CELL)) is .Some(one) {
+        live.actions.push(UiAction { kind: ACT_FAB_OUT, slot: 0u64, item: blank.item, one, left: FAB_STOCK, age: 0u64 })
+    }
+    // The circuits stand in every second column, to have room for the numbers under them.
+    for i in 1u64..needs.len() {
+        let (item, need): (u64, u64) = (needs[i].item, needs[i].count)
+        let have: u64 = count_in(live.grid.fabs.desks[d].parts, item)
+        let left: f32 = x + (i * 2u64).to_f32() * CELL
+        let id: str = "bloodnet.writer.part.${i - 1u64}"
+        let amount: str = "${have}/${need}"
+        // How many there are stands under the slot, with how many it takes.
+        if draw_desk_slot(live, th, id, Stack { item, count: least(have, 1u64) }, item, false, "${live.names.label(item)}: ${have} of ${need}", marrow.rect(left, y, CELL, CELL)) is .Some(one) {
+            live.actions.push(UiAction { kind: ACT_FAB_OUT, slot: i - 1u64, item, one, left: FAB_STOCK, age: 0u64 })
+        }
+        ui_text("${id}.count", amount, left + ((CELL + 1.0f32 - ui_text_w(amount)) * 0.5f32).floor(), y + CELL + 1.0f32, if have < need { UI_WARN } else { UI_TEXT })
+    }
+    let done_x: f32 = x + LIST_W - WR_DONE.to_f32() * CELL
+    let bar_x: f32 = x + (if needs.len() < 2u64 { CELL } else { ((needs.len() - 1u64) * 2u64 + 1u64).to_f32() * CELL + 6.0f32 }) + 6.0f32
+    ui_bar(marrow.rect(bar_x, y + 8.0f32, done_x - 6.0f32 - bar_x, 3.0f32), live.grid.fabs.desks[d].work, DESK_TICKS, UI_ACCENT)
+    let gives: Vec<(Stack, u64)> = live.grid.desk_gives(d)
+    for i in 0u64..WR_DONE {
+        let (st, from): (Stack, u64) = if i < gives.len() { gives[i] } else { (Stack { item: 0u64, count: 0u64 }, FAB_DONE) }
+        let id: str = "bloodnet.writer.done.${i}"
+        let r: marrow.Rect = marrow.rect(done_x + i.to_f32() * CELL, y, CELL, CELL)
+        let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, id, live.grid.show(st.item, st.count), marrow.SLOT_FLAG_DARK, r)
+        if from == FAB_STOCK {
+            marrow.Ui.surface(r, ui_fill(0u32, UI_WARN))
+        }
+        if marrow.Ui.hit_test(r) {
+            let more: str = if i + 1u64 == WR_DONE && gives.len() > WR_DONE { "\n${gives.len() - WR_DONE} more behind it" } else { "" }
+            ui_tip("${id}.tip", if st.item == 0u64 { "Finished masks" } else { "${live.names.label(st.item)}${if from == FAB_STOCK { "\nThis design does not need it" } else { "" }}\nClick to take it out${more}" })
+        }
+        if st.item != 0u64 && act is .PickupAll | .PickupHalf | .QuickMove {
+            live.actions.push(UiAction { kind: ACT_FAB_OUT, slot: i, item: st.item, one: act is .PickupHalf, left: from, age: 0u64 })
+        }
+    }
+}
+
+/// One thing the Mask Writer can write. It is faint while the player lacks something for it, and lit when it is the
+/// chosen one.
+priv fn draw_design(mut live: Live, d: u64, m: FabMask, id: str, r: marrow.Rect) needs { marrow.Ui } {
+    let lit: bool = live.grid.fabs.desks[d].want == m.mask
+    if lit {
+        marrow.Ui.surface(r, ui_fill(UI_LINE, UI_ACCENT))
+    }
+    marrow.Ui.item("${id}.item", live.grid.show(m.mask, 1u64), marrow.rect(r.x + 1.0f32, r.y + 1.0f32, 16.0f32, 16.0f32))
+    if !live.can_write(d, m) {
+        ui_rect(r.x + 1.0f32, r.y + 1.0f32, r.w - 2.0f32, r.h - 2.0f32, FAB_VEIL)
+    }
+    let it: marrow.Interaction = marrow.Ui.sense(id, marrow.UiRole.Button, live.names.label(m.mask), r)
+    if it.hovered {
+        marrow.Ui.capture_mouse()
+        ui_rect(r.x + 1.0f32, r.y + 1.0f32, r.w - 2.0f32, r.h - 2.0f32, 0xFFFFFF28u32)
+        ui_tip("${id}.tip", live.design_tip(d, m))
+    }
+    if it.clicked {
+        // A click on the chosen one takes the choice back.
+        live.actions.push(UiAction { kind: ACT_FAB_ONLY, slot: 0u64, item: if lit { 0u64 } else { m.mask }, one: false, left: 0u64, age: 0u64 })
+    }
+}
+
+/// Every mask there is, and behind a line the optics, which are none.
+priv fn draw_designs(mut live: Live, th: kit_vanilla.VanillaTheme, d: u64, x: f32, y: f32) needs { marrow.Ui, marrow.Input } {
+    let masks: Vec<FabMask> = [m for m in live.grid.fabs.book.masks if m.fits == 0u8]
+    let optics: Vec<FabMask> = [m for m in live.grid.fabs.book.masks if m.fits != 0u8]
+    let rows: u64 = (masks.len() + WR_COLS - 1u64) / WR_COLS
+    let view: marrow.Rect = marrow.rect(x, y, LIST_W, WR_ROWS.to_f32() * CELL)
+    marrow.Ui.surface(view, ui_fill(UI_WELL, UI_LINE))
+    let first: u64 = 0u64
+    if rows > WR_ROWS {
+        // On the edge of the panel, like the bar of a bus with many filter slots.
+        first = least(ui_scroll(live, th, "bloodnet.writer.designs", view, marrow.rect(x + LIST_W + 1.0f32, y, 5.0f32, view.h), rows.to_f32() * CELL, CELL), rows - WR_ROWS)
+    }
+    for k in 0u64..WR_ROWS * WR_COLS {
+        let i: u64 = first * WR_COLS + k
+        if i < masks.len() {
+            draw_design(mut live, d, masks[i], "bloodnet.writer.design.${k}", marrow.rect(x + (k % WR_COLS).to_f32() * CELL, y + (k / WR_COLS).to_f32() * CELL, CELL, CELL))
+        }
+    }
+    let side: f32 = x + WR_COLS.to_f32() * CELL
+    ui_rect(side - 0.5f32, y, 1.0f32, view.h, UI_LINE)
+    for i in 0u64..least(optics.len(), WR_ROWS) {
+        draw_design(mut live, d, optics[i], "bloodnet.writer.optics.${i}", marrow.rect(side, y + i.to_f32() * CELL, CELL, CELL))
+    }
+}
+
+/// The screen of a Mask Writer.
+pub fn draw_mask_writer(mut live: Live) needs { marrow.Ui, marrow.Input } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let .Some(d) = live.grid.fabs.desk_of.lookup(live.screen_pos) else {
+        live.want_close = true
+        return
+    }
+    let (ox, oy): (f32, f32) = ui_slim(th, "bloodnet.writer", Kind.MaskWriter.label(), WR_H)
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.close", "Done", true, marrow.rect(ox + GAME_W - 46.0f32, oy + 3.0f32, 38.0f32, 13.0f32)) {
+        live.want_close = true
+    }
+    let x: f32 = ox + GAME_SLOTS
+    let state: DeskState = live.grid.desk_state(d)
+    draw_state("bloodnet.writer.state", live.grid.desk_text(d, state, live.names), state.color(), x, oy + WR_STATE_Y, LIST_W, 2u64)
+    draw_desk_work(mut live, th, d, x, oy + WR_WORK_Y)
+    draw_designs(mut live, th, d, x, oy + WR_BOOK_Y)
+    let want: u64 = live.grid.fabs.desks[d].want
+    if want != 0u64 {
+        ui_text("bloodnet.writer.name", ui_fit(live.names.label(want), LIST_W), x, oy + WR_ABOUT_Y, UI_TEXT)
+        let _: f32 = ui_paragraph("bloodnet.writer.for", live.grid.fabs.book.used_for(want, live.names), x, oy + WR_ABOUT_Y + UI_ROW, LIST_W, 2u64, UI_DIM)
+    } else {
+        let _: f32 = ui_paragraph("bloodnet.writer.none", if live.grid.fabs.book.masks.is_empty() { "No recipe file has a design." } else { "Point at one to see what it is for and what it costs." }, x, oy + WR_ABOUT_Y, LIST_W, 2u64, UI_DIM)
+    }
+    live.draw_fab_bag(th, x, oy + WR_BAG_Y)
+}

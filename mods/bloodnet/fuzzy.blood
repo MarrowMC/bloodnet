@@ -1,0 +1,158 @@
+namespace bloodnet
+
+// Which items stand for each other with a Fuzzy Card. There is one rule wherever the card is, and
+// all of it goes for an item whatever data it has. One that wears out, like a tool, stands for its
+// own kind alone, and when the card goes by wear only for those on its own side of the split. One
+// that does not, like wool, also stands for all of that sort that have the same tags.
+//
+// `Specials.kin` works out once what an entry of a filter stands for, or several together, and
+// `Specials.covers` then says whether that includes some item, with two lookups.
+
+/// Where a Fuzzy Card splits items by how worn they are.
+@derive(Copy, Eq)
+pub enum Wear {
+    /// Nowhere.
+    Any,
+    /// Between those that were never used and the rest.
+    Used,
+    /// Above a quarter, half and three quarters of the damage they break at.
+    Quarter,
+    Half,
+    Most,
+}
+
+/// In the order a player goes through them. Their place here is their number in the save.
+pub fn all_wears() -> Vec<Wear> {
+    [Wear.Any, Wear.Used, Wear.Quarter, Wear.Half, Wear.Most]
+}
+
+/// Number of it in the save.
+pub fn Wear.code(w: Wear) -> u8 {
+    match w {
+        .Any => 0u8,
+        .Used => 1u8,
+        .Quarter => 2u8,
+        .Half => 3u8,
+        .Most => 4u8,
+    }
+}
+
+/// The one saved as `code`; `Any` for a number that is none.
+pub fn Wear.from_code(code: u8) -> Wear {
+    for w in all_wears() {
+        if w.code() == code {
+            return w
+        }
+    }
+    Wear.Any
+}
+
+/// The one that a click on its button goes on to.
+pub fn Wear.next(w: Wear) -> Wear {
+    Wear.from_code(w.code() + 1u8)
+}
+
+/// The word on its button.
+pub fn Wear.word(w: Wear) -> str {
+    match w {
+        .Any => "Any wear",
+        .Used => "New, used",
+        .Quarter => "Worn 25%",
+        .Half => "Worn 50%",
+        .Most => "Worn 75%",
+    }
+}
+
+/// The same in a sentence, for the button's tip.
+pub fn Wear.text(w: Wear) -> str {
+    match w {
+        .Any => "It does not matter how worn an item is",
+        .Used => "New items stand for new ones, used ones for used ones",
+        .Quarter => "Items worn more than 25% stand for each other, and so do the rest",
+        .Half => "Items worn more than 50% stand for each other, and so do the rest",
+        .Most => "Items worn more than 75% stand for each other, and so do the rest",
+    }
+}
+
+/// The side of the split that an item is on: 1 up to it, 2 above it.
+pub fn Wear.side(w: Wear, damage: u32, max_damage: u32) -> u8 {
+    let part: u64 = match w {
+        .Any => return 1u8,
+        .Used => 0u64,
+        .Quarter => 25u64,
+        .Half => 50u64,
+        .Most => 75u64,
+    }
+    if damage.to_u64() > max_damage.to_u64() * part / 100u64 { 2u8 } else { 1u8 }
+}
+
+/// What one or several entries of a filter stand for with a Fuzzy Card.
+pub struct Kin {
+    pub wear: Wear
+    /// Plain items, each with the sides on which it is covered added up.
+    pub sides: Map<u64, u8>
+}
+
+/// Nothing.
+pub fn Kin.none() -> Kin {
+    Kin { wear: Wear.Any, sides: Map.new<u64, u8>() }
+}
+
+/// The side of the split `w` that `item` is on.
+priv fn Specials.side(s: Specials, item: u64, w: Wear) -> u8 {
+    let .Some(at) = s.find(item) else { return 1u8 }
+    w.side(s.list[at].facts.damage, s.list[at].facts.max_damage)
+}
+
+/// True for an item whose data makes it wear out, which the plain one may not do.
+priv fn Specials.wears_out(s: Specials, item: u64) -> bool {
+    if s.find(item) is .Some(at) { s.list[at].facts.max_damage > 0u32 } else { false }
+}
+
+/// Works out what `items`, entries of a filter, stand for with a Fuzzy Card that is set to `wear`.
+/// Needed again when they change and when the game's lists have been read.
+pub fn Specials.kin(s: Specials, c: Catalog, items: Vec<u64>, wear: Wear) -> Kin {
+    let k: Kin = Kin { wear, sides: Map.new<u64, u8>() }
+    for item in items {
+        if item == 0u64 {
+            continue
+        }
+        let base: u64 = s.base(item)
+        let kinds: Vec<u64> = [base]
+        if !c.wears.contains(base) && !s.wears_out(item) {
+            for other in c.alike(base) {
+                if other != base && !c.wears.contains(other) {
+                    kinds.push(other)
+                }
+            }
+        }
+        let side: u8 = s.side(item, wear)
+        for kind in kinds {
+            k.sides.insert(kind, (k.sides.lookup(kind) ?? 0u8) | side)
+        }
+    }
+    k
+}
+
+/// True when the entries that `k` was worked out for cover `item`.
+pub fn Specials.covers(s: Specials, k: Kin, item: u64) -> bool {
+    ((k.sides.lookup(s.base(item)) ?? 0u8) & s.side(item, k.wear)) != 0u8
+}
+
+/// Every item covered by `k` that bloodnet knows of, those with data among them.
+pub fn Specials.covered(s: Specials, k: Kin) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for base in k.sides.keys() {
+        if s.covers(k, base) {
+            out.push(base)
+        }
+        let at: u64 = s.newest.lookup(base) ?? NONE
+        while at != NONE {
+            if s.covers(k, s.list[at].id) {
+                out.push(s.list[at].id)
+            }
+            at = s.list[at].before
+        }
+    }
+    out
+}

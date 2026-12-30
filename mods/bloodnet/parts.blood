@@ -1,0 +1,139 @@
+namespace bloodnet
+
+// Parts are the flat devices that sit on the faces of a cable or a Hub: one on each face, all
+// different if the player likes. The network keeps each as a node of its own (see `Pos.side`);
+// this file knows the space they take up and which one a player points at.
+
+/// Every kind of part.
+pub fn part_kinds() -> Vec<Kind> {
+    let out: Vec<Kind> = Vec.new<Kind>()
+    for k in all_kinds() {
+        if k.is_part() {
+            out.push(k)
+        }
+    }
+    out
+}
+
+/// The name of a face, for messages.
+pub fn face_name(face: u8) -> str {
+    match face {
+        0u8 => "bottom",
+        1u8 => "top",
+        2u8 => "north side",
+        3u8 => "south side",
+        4u8 => "west side",
+        _ => "east side",
+    }
+}
+
+/// The plate of a part on `face`, the same box `tools/art/parts.py` draws.
+pub fn plate_box(face: u8) -> Cuboid {
+    Cuboid.of(2i16, 2i16, 0i16, 14i16, 14i16, 2i16).on(face)
+}
+
+/// The piece of cable between the plate on `face` and the core.
+pub fn neck_box(face: u8) -> Cuboid {
+    Cuboid.of(6i16, 6i16, 2i16, 10i16, 10i16, 6i16).on(face)
+}
+
+/// The core of a cable that carries parts.
+pub fn core_box() -> Cuboid {
+    Cuboid.of(5i16, 5i16, 5i16, 11i16, 11i16, 11i16)
+}
+
+/// What a player points at inside one block.
+@derive(Copy, Eq)
+pub enum Aim {
+    /// None of the boxes inside the block.
+    Nothing,
+    /// The cable itself.
+    Cable,
+    /// The part on this face.
+    Part { face: u8 },
+    /// The facade on this face.
+    Facade { face: u8 },
+}
+
+/// What the ray meets first inside the block at `pos`, which carries parts on the faces in
+/// `parts` and facades on those in `covers`, one bit per face, and has a cable in the middle if
+/// `cable` is true. A facade has a hole for the part on its face.
+pub fn Ray.aim(r: Ray, pos: Pos, parts: u8, covers: u8, cable: bool) -> Aim {
+    let best: f64 = 1.0e9f64
+    let hit: Aim = Aim.Nothing
+    if cable {
+        if r.meets(pos, core_box()) is .Some(t) {
+            best = t
+            hit = Aim.Cable
+        }
+    }
+    for face in 0u8..6u8 {
+        if (covers & (1u8 << face)) != 0u8 {
+            for c in facade_boxes(face, (parts & (1u8 << face)) != 0u8) {
+                if r.meets(pos, c) is .Some(t) {
+                    if t < best {
+                        best = t
+                        hit = Aim.Facade { face }
+                    }
+                }
+            }
+        }
+        if (parts & (1u8 << face)) == 0u8 {
+            continue
+        }
+        if r.meets(pos, plate_box(face)) is .Some(t) {
+            if t < best {
+                best = t
+                hit = Aim.Part { face }
+            }
+        }
+        if cable {
+            if r.meets(pos, neck_box(face)) is .Some(t) {
+                if t < best {
+                    best = t
+                    hit = Aim.Part { face }
+                }
+            }
+        }
+    }
+    hit
+}
+
+/// What the ray meets first inside the block at node `at`.
+pub fn Graph.aim(g: Graph, r: Ray, at: u64) -> Aim {
+    r.aim(g.nodes[at].pos, g.open_parts(at), g.nodes[at].covers, g.nodes[at].kind.is_cable())
+}
+
+/// How far, in sixteenths of a block, a point may be off a box and still count as on it.
+priv const NEAR: f64 = 0.05f64
+
+/// How far the point `(x, y, z)` is from the box, in the box's own unit: 0 on it or inside.
+priv fn Cuboid.away(c: Cuboid, x: f64, y: f64, z: f64) -> f64 {
+    let far: f64 = 0.0f64
+    for (v, lo, hi) in [(x, c.x0.to_f64(), c.x1.to_f64()), (y, c.y0.to_f64(), c.y1.to_f64()), (z, c.z0.to_f64(), c.z1.to_f64())] {
+        far = far.max(lo - v).max(v - hi)
+    }
+    far
+}
+
+/// What is at a point on the outline of the block at node `at`, given as the game does for a
+/// click: from 0 to 1 along each side of the block.
+pub fn Graph.aim_point(g: Graph, at: u64, x: f64, y: f64, z: f64) -> Aim {
+    let (px, py, pz): (f64, f64, f64) = (x * 16.0f64, y * 16.0f64, z * 16.0f64)
+    let cable: bool = g.nodes[at].kind.is_cable()
+    let parts: u8 = g.open_parts(at)
+    for face in 0u8..6u8 {
+        if (parts & (1u8 << face)) == 0u8 {
+            continue
+        }
+        if plate_box(face).away(px, py, pz) <= NEAR || (cable && neck_box(face).away(px, py, pz) <= NEAR) {
+            return Aim.Part { face }
+        }
+    }
+    for face in 0u8..6u8 {
+        if (g.nodes[at].covers & (1u8 << face)) != 0u8 && facade_box(face).away(px, py, pz) <= NEAR {
+            return Aim.Facade { face }
+        }
+    }
+    if cable && core_box().away(px, py, pz) <= NEAR { Aim.Cable } else { Aim.Nothing }
+}

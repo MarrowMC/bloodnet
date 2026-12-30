@@ -1,0 +1,688 @@
+namespace bloodnet
+
+// Works out how to make something out of what a network holds and the patterns it has. Nothing
+// here touches the world: it gets a copy of the stock and the patterns, and hands back a plan.
+//
+// It walks down from the item asked for. Whatever is in stock is used first; the rest is made
+// by the pattern with the highest priority, whose ingredients are looked for in the same way.
+// Every decision is one entry in a log, so that a try that fails can be taken back.
+
+/// A pattern a network can use, and the priority of the Pattern Provider that has it.
+pub struct Offer {
+    pub pattern: Pattern
+    pub priority: i32
+}
+
+/// Steps after which the planner stops comparing patterns and takes the first of each item.
+pub const PLAN_STEPS_CAREFUL: u64 = 60000u64
+/// Steps after which it gives up.
+pub const PLAN_STEPS_MAX: u64 = 200000u64
+/// The most that can be asked for at once.
+pub const REQUEST_MAX: u64 = 1000000000u64
+/// Amounts in a plan stop here; a plan that gets there is given up.
+priv const AMOUNT_MAX: u64 = 1u64 << 40u64
+/// How many patterns can depend on each other in a row.
+priv const DEPTH_MAX: u64 = 256u64
+
+/// One kind of entry in the planner's log.
+@derive(Copy, Eq)
+priv enum MoveKind {
+    /// Took items from stock for an ingredient.
+    Stock,
+    /// Took items an earlier step of the plan made.
+    Made,
+    /// A craft puts out items.
+    Yield,
+    /// Counts on items that something outside brings when a Level Emitter calls for them.
+    Call,
+    /// Runs a pattern so many times.
+    Run,
+    /// Found no way to get items.
+    Miss,
+}
+
+@derive(Copy)
+priv struct Move {
+    pub kind: MoveKind
+    pub item: u64
+    pub count: u64
+    /// The pattern, as an index in `Planner.book`, and the ingredient line the items are for;
+    /// `NONE` for the item that was asked for.
+    pub owner: u64
+    pub line: u64
+}
+
+/// What the planner is doing at one level.
+@derive(Copy, Eq)
+priv enum Stage {
+    /// About to look for an item in stock.
+    Look,
+    /// About to pick a pattern for what is left.
+    Pick,
+    /// Trying how often a pattern can run; other patterns are left to try.
+    Trial,
+    /// A pattern runs for all that is left.
+    Make,
+    /// Gathering the ingredients of a pattern.
+    Gather,
+}
+
+@derive(Copy)
+priv struct Frame {
+    pub stage: Stage
+    /// Give up as soon as something is missing.
+    pub strict: bool
+    /// The ingredient this is for.
+    pub owner: u64
+    pub line: u64
+    /// Items still to find.
+    pub item: u64
+    pub left: u64
+    /// The item that is crafted: `item`, or one that may stand in for it.
+    pub target: u64
+    /// Position in `makers[target]` of the pattern to try next.
+    pub cand: u64
+    /// While trying: how often it runs now, how often it surely can and surely cannot, and
+    /// the length of the log before the first try.
+    pub times: u64
+    pub lo: u64
+    pub hi: u64
+    pub mark: u64
+    /// While gathering: the pattern and the next of its ingredients.
+    pub pattern: u64
+    pub next: u64
+}
+
+/// One pattern in a plan, and where its ingredients come from.
+pub struct Task {
+    /// Id of the pattern.
+    pub pattern: u64
+    /// Crafts still to start.
+    pub left: u64
+    /// For each ingredient line, the items set aside for it, used from the front.
+    pub feed: Vec<Vec<Stack>>
+}
+
+/// How to make something.
+pub struct Plan {
+    pub item: u64
+    pub amount: u64
+    /// Bytes of crafting storage the job takes.
+    pub bytes: u64
+    /// Items to take out of storage at the start.
+    pub used: Vec<Stack>
+    /// Items that neither are in stock nor can be made. A job can start only without any.
+    pub missing: Vec<Stack>
+    /// Everything the crafts give.
+    pub made: Vec<Stack>
+    /// Items the job waits for from the start, while Level Emitters call for them.
+    pub called: Vec<Stack>
+    pub tasks: Vec<Task>
+    /// True when the request was too tangled to work out.
+    pub gave_up: bool
+}
+
+/// A plan being worked out, a few steps at a time.
+pub struct Planner {
+    pub item: u64
+    pub amount: u64
+    /// Items that a Level Emitter can call for. They need no pattern.
+    pub on_call: Map<u64, bool>
+    /// What is still in stock, and what the plan made and did not use yet.
+    priv stock: Map<u64, u64>
+    priv spare: Map<u64, u64>
+    priv first_stock: Vec<Stack>
+    priv book: Vec<Pattern>
+    /// Patterns that give an item, as indices in `book`, the highest priority first.
+    priv makers: Map<u64, Vec<u64>>
+    priv log: Vec<Move>
+    priv frames: Vec<Frame>
+    /// Whether the last pattern that ran got everything it needs.
+    priv ok: bool
+    pub steps: u64
+    /// Takes the first pattern of each item without comparing.
+    priv plain: bool
+    pub done: bool
+    priv gave_up: bool
+}
+
+/// Gets ready to plan `amount` of `item`. As in AE2, what is in stock of `item` itself is left
+/// alone: asking for 10 makes 10 more.
+pub fn Planner.new(item: u64, amount: u64, stock: Vec<Stack>, offers: Vec<Offer>) -> Planner {
+    let book: Vec<Pattern> = Vec.new<Pattern>()
+    let rank: Vec<i32> = Vec.new<i32>()
+    let known: Map<u64, u64> = Map.new<u64, u64>()
+    for o in offers {
+        if known.lookup(o.pattern.id) is .Some(at) {
+            // The same pattern in several Providers counts once, with the best priority.
+            if o.priority > rank[at] {
+                rank[at] = o.priority
+            }
+            continue
+        }
+        known.insert(o.pattern.id, book.len())
+        book.push(o.pattern.clone())
+        rank.push(o.priority)
+    }
+    let order: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..book.len() {
+        order.push(i)
+    }
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => if rank[a] != rank[b] { rank[b].cmp(rank[a]) } else { a.cmp(b) } }
+    let makers: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
+    for i in order {
+        for o in 0u64..book[i].outputs.len() {
+            let gives: u64 = book[i].outputs[o].item
+            let list: Vec<u64> = makers.lookup(gives) ?? Vec.new<u64>()
+            if !list.contains(i) {
+                list.push(i)
+                makers.insert(gives, move list)
+            }
+        }
+    }
+    let p: Planner = Planner {
+        item
+        amount: most(least(amount, REQUEST_MAX), 1u64)
+        on_call: Map.new<u64, bool>()
+        stock: Map.new<u64, u64>()
+        spare: Map.new<u64, u64>()
+        first_stock: stock.clone()
+        book: move book
+        makers: move makers
+        log: Vec.new<Move>()
+        frames: Vec.new<Frame>()
+        ok: true
+        steps: 0u64
+        plain: false
+        done: false
+        gave_up: false
+    }
+    p.start()
+    p
+}
+
+/// Starts from the top, with everything back in stock.
+priv fn Planner.start(mut p: Planner) {
+    p.stock = Map.new<u64, u64>()
+    for st in p.first_stock {
+        if st.item != p.item && st.count > 0u64 {
+            p.stock.insert(st.item, st.count)
+        }
+    }
+    p.spare = Map.new<u64, u64>()
+    p.log.clear()
+    p.frames.clear()
+    p.look_for(NONE, 0u64, p.item, p.amount, false)
+}
+
+priv fn capped_mul(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        0u64
+    } else if a > AMOUNT_MAX / b {
+        AMOUNT_MAX
+    } else {
+        a * b
+    }
+}
+
+priv fn times_for(left: u64, each: u64) -> u64 {
+    (left + each - 1u64) / each
+}
+
+priv fn Planner.look_for(mut p: Planner, owner: u64, line: u64, item: u64, count: u64, strict: bool) {
+    p.frames.push(Frame {
+        stage: Stage.Look, strict, owner, line, item, left: count, target: item, cand: 0u64,
+        times: 0u64, lo: 0u64, hi: 0u64, mark: 0u64, pattern: 0u64, next: 0u64,
+    })
+}
+
+priv fn Planner.gather(mut p: Planner, pattern: u64, times: u64, strict: bool) {
+    p.frames.push(Frame {
+        stage: Stage.Gather, strict, owner: NONE, line: 0u64, item: 0u64, left: 0u64, target: 0u64, cand: 0u64,
+        times, lo: 0u64, hi: 0u64, mark: 0u64, pattern, next: 0u64,
+    })
+}
+
+priv fn amount_in(m: Map<u64, u64>, item: u64) -> u64 {
+    m.lookup(item) ?? 0u64
+}
+
+/// Takes up to `count` of `item` for an ingredient: first what the plan has to spare, then what
+/// is in stock. Returns how many that were.
+priv fn Planner.draw(mut p: Planner, item: u64, count: u64, owner: u64, line: u64) -> u64 {
+    let spare: u64 = least(count, amount_in(p.spare, item))
+    if spare > 0u64 {
+        p.spare.insert(item, amount_in(p.spare, item) - spare)
+        p.log.push(Move { kind: MoveKind.Made, item, count: spare, owner, line })
+    }
+    let kept: u64 = least(count - spare, amount_in(p.stock, item))
+    if kept > 0u64 {
+        p.stock.insert(item, amount_in(p.stock, item) - kept)
+        p.log.push(Move { kind: MoveKind.Stock, item, count: kept, owner, line })
+    }
+    spare + kept
+}
+
+/// Takes back everything logged after the first `mark` entries.
+priv fn Planner.undo(mut p: Planner, mark: u64) {
+    let n: u64 = p.log.len()
+    while n > mark {
+        n = n - 1u64
+        let m: Move = p.log[n]
+        match m.kind {
+            .Stock => { p.stock.insert(m.item, amount_in(p.stock, m.item) + m.count) }
+            .Made => { p.spare.insert(m.item, amount_in(p.spare, m.item) + m.count) }
+            .Yield => { p.spare.insert(m.item, minus(amount_in(p.spare, m.item), m.count)) }
+            .Call | .Run | .Miss => {}
+        }
+    }
+    p.log.truncate(mark)
+}
+
+/// True when `item` is being made further up, so making it here would go in circles.
+priv fn Planner.in_circle(p: Planner, item: u64) -> bool {
+    for f in p.frames {
+        if f.stage != Stage.Gather && f.target == item && f.stage != Stage.Look {
+            return true
+        }
+    }
+    false
+}
+
+/// The position from `from` on in `makers[target]` of a pattern that does not need what it, or
+/// anything above it, is for. `NONE` when there is none.
+priv fn Planner.usable(p: Planner, target: u64, from: u64) -> u64 {
+    let .Some(list) = p.makers.get_view(target) else { return NONE }
+    for c in from..list.len() {
+        let sound: bool = true
+        for l in p.book[list[c]].inputs {
+            if l.item == target || p.in_circle(l.item) {
+                sound = false
+                break
+            }
+        }
+        if sound {
+            return c
+        }
+    }
+    NONE
+}
+
+/// The pattern at position `cand` among those that give `target`.
+priv fn Planner.maker(p: Planner, target: u64, cand: u64) -> u64 {
+    let .Some(list) = p.makers.get_view(target) else { return NONE }
+    list[cand]
+}
+
+/// Ends the level at the top of the stack well.
+priv fn Planner.finish(mut p: Planner) {
+    let last: u64 = p.frames.len() - 1u64
+    p.frames.truncate(last)
+    p.ok = true
+}
+
+/// Ends levels until one that was only trying, which then knows that it does not work.
+priv fn Planner.fail(mut p: Planner) {
+    while !p.frames.is_empty() {
+        let top: u64 = p.frames.len() - 1u64
+        if p.frames[top].stage == Stage.Trial {
+            let mark: u64 = p.frames[top].mark
+            p.undo(mark)
+            p.ok = false
+            return
+        }
+        p.frames.truncate(top)
+    }
+}
+
+/// Works on the plan for at most `budget` steps. Returns true once it is done.
+pub fn Planner.run(mut p: Planner, budget: u64) -> bool {
+    let end: u64 = p.steps + budget
+    while !p.done && p.steps < end {
+        p.steps = p.steps + 1u64
+        if p.frames.is_empty() {
+            p.done = true
+        } else if p.steps > PLAN_STEPS_MAX || p.frames.len() > DEPTH_MAX * 2u64 {
+            p.gave_up = true
+            p.done = true
+        } else if p.steps > PLAN_STEPS_CAREFUL && !p.plain {
+            p.plain = true
+            p.start()
+        } else {
+            p.step()
+        }
+    }
+    p.done
+}
+
+priv fn Planner.step(mut p: Planner) {
+    let top: u64 = p.frames.len() - 1u64
+    let f: Frame = p.frames[top]
+    match f.stage {
+        .Look => p.step_look(top, f),
+        .Pick => p.step_pick(top, f),
+        .Trial => p.step_trial(top, f),
+        .Make => {
+            let each: u64 = p.book[f.pattern].yields(f.target)
+            let got: u64 = p.draw(f.target, least(f.left, capped_mul(each, f.times)), f.owner, f.line)
+            p.frames[top].left = f.left - got
+            p.finish()
+        }
+        .Gather => p.step_gather(top, f),
+    }
+}
+
+/// Uses what is there: the item itself, then what may stand in for it.
+priv fn Planner.step_look(mut p: Planner, top: u64, f: Frame) {
+    let left: u64 = f.left - p.draw(f.item, f.left, f.owner, f.line)
+    let others: Vec<u64> = if f.owner == NONE { Vec.new<u64>() } else { p.book[f.owner].inputs[f.line].others.clone() }
+    for o in others {
+        if left == 0u64 {
+            break
+        }
+        left = left - p.draw(o, left, f.owner, f.line)
+    }
+    if left == 0u64 {
+        p.finish()
+        return
+    }
+    if p.on_call.contains(f.item) {
+        // As in AE2 this comes before any pattern.
+        p.log.push(Move { kind: MoveKind.Call, item: f.item, count: left, owner: f.owner, line: f.line })
+        p.finish()
+        return
+    }
+    p.frames[top].left = left
+    if !p.in_circle(f.item) && p.usable(f.item, 0u64) != NONE {
+        p.frames[top].stage = Stage.Pick
+        return
+    }
+    for o in others {
+        if !p.in_circle(o) && p.usable(o, 0u64) != NONE {
+            p.frames[top].target = o
+            p.frames[top].stage = Stage.Pick
+            return
+        }
+    }
+    if f.strict {
+        p.fail()
+        return
+    }
+    p.log.push(Move { kind: MoveKind.Miss, item: f.item, count: left, owner: f.owner, line: f.line })
+    p.finish()
+}
+
+/// Picks a pattern for what is left. While there is another to fall back on, a pattern is run
+/// only as often as its ingredients last.
+priv fn Planner.step_pick(mut p: Planner, top: u64, f: Frame) {
+    if f.left == 0u64 {
+        p.finish()
+        return
+    }
+    let first: u64 = p.usable(f.target, 0u64)
+    let cand: u64 = p.usable(f.target, f.cand)
+    let only: bool = first != NONE && p.usable(f.target, first + 1u64) == NONE
+    if cand == NONE && f.strict {
+        p.fail()
+        return
+    }
+    if cand == NONE || only || p.plain {
+        // Nothing left to compare: run the best one, and note what it lacks.
+        let pattern: u64 = p.maker(f.target, first)
+        let times: u64 = times_for(f.left, p.book[pattern].yields(f.target))
+        p.frames[top].stage = Stage.Make
+        p.frames[top].pattern = pattern
+        p.frames[top].times = times
+        p.gather(pattern, times, f.strict)
+        return
+    }
+    let pattern: u64 = p.maker(f.target, cand)
+    let times: u64 = times_for(f.left, p.book[pattern].yields(f.target))
+    p.frames[top].stage = Stage.Trial
+    p.frames[top].cand = cand
+    p.frames[top].pattern = pattern
+    p.frames[top].times = times
+    p.frames[top].lo = 0u64
+    p.frames[top].hi = times + 1u64
+    p.frames[top].mark = p.log.len()
+    p.gather(pattern, times, true)
+}
+
+/// Narrows down how often a pattern can run, then keeps that and moves on to the next one.
+priv fn Planner.step_trial(mut p: Planner, top: u64, f: Frame) {
+    let lo: u64 = if p.ok { f.times } else { f.lo }
+    let hi: u64 = if p.ok { f.hi } else { f.times }
+    if p.ok && hi - lo <= 1u64 {
+        let each: u64 = p.book[f.pattern].yields(f.target)
+        let got: u64 = p.draw(f.target, least(f.left, capped_mul(each, f.times)), f.owner, f.line)
+        p.frames[top].left = f.left - got
+        p.frames[top].cand = f.cand + 1u64
+        p.frames[top].stage = Stage.Pick
+        return
+    }
+    p.undo(f.mark)
+    if hi - lo <= 1u64 && lo == 0u64 {
+        p.frames[top].cand = f.cand + 1u64
+        p.frames[top].stage = Stage.Pick
+        return
+    }
+    let times: u64 = if hi - lo <= 1u64 { lo } else { lo + (hi - lo) / 2u64 }
+    p.frames[top].lo = lo
+    p.frames[top].hi = hi
+    p.frames[top].times = times
+    p.gather(f.pattern, times, true)
+}
+
+/// Looks for the next ingredient, or, when all are there, runs the pattern.
+priv fn Planner.step_gather(mut p: Planner, top: u64, f: Frame) {
+    if f.next < p.book[f.pattern].inputs.len() {
+        let item: u64 = p.book[f.pattern].inputs[f.next].item
+        let count: u64 = p.book[f.pattern].inputs[f.next].count
+        p.frames[top].next = f.next + 1u64
+        let need: u64 = capped_mul(count, f.times)
+        if need == AMOUNT_MAX {
+            p.gave_up = true
+            p.done = true
+        }
+        p.look_for(f.pattern, f.next, item, need, f.strict)
+        return
+    }
+    p.log.push(Move { kind: MoveKind.Run, item: 0u64, count: f.times, owner: f.pattern, line: 0u64 })
+    for o in 0u64..p.book[f.pattern].outputs.len() {
+        let st: Stack = p.book[f.pattern].outputs[o]
+        let count: u64 = capped_mul(st.count, f.times)
+        p.spare.insert(st.item, amount_in(p.spare, st.item) + count)
+        p.log.push(Move { kind: MoveKind.Yield, item: st.item, count, owner: f.pattern, line: 0u64 })
+    }
+    p.finish()
+}
+
+/// Starts over for another amount.
+priv fn Planner.again(mut p: Planner, amount: u64) {
+    p.amount = amount
+    p.steps = 0u64
+    p.ok = true
+    p.plain = false
+    p.done = false
+    p.gave_up = false
+    p.start()
+}
+
+/// Looks for the most that can be made of what was asked for. Devices order that way: with
+/// ingredients for 7 out of 8 they get 7.
+pub struct Bargain {
+    priv planner: Planner
+    /// The plan for all of it, once it is known not to work, and the best one that does.
+    priv whole: Vec<Plan>
+    priv best: Vec<Plan>
+    /// What `best` makes, and how much more to try next.
+    priv sure: u64
+    priv step: u64
+}
+
+/// Gets ready to make up to what `planner` was asked for.
+pub fn Bargain.new(planner: Planner) -> Bargain {
+    let step: u64 = 1u64
+    while step <= planner.amount / 2u64 {
+        step = step * 2u64
+    }
+    Bargain { planner: planner.clone(), whole: Vec.new<Plan>(), best: Vec.new<Plan>(), sure: 0u64, step }
+}
+
+/// Works on it for at most `budget` steps. The answer is the plan for the most that can be made, or,
+/// when that is nothing, the one for all of it with what is missing.
+pub fn Bargain.run(mut b: Bargain, budget: u64, fluids: Map<u64, bool>) -> Option<Plan> {
+    let left: u64 = budget
+    while left > 0u64 {
+        let before: u64 = b.planner.steps
+        if !b.planner.run(left) {
+            return .None
+        }
+        left = minus(left, b.planner.steps - before + 1u64)
+        let plan: Plan = b.planner.plan(fluids)
+        if b.whole.is_empty() {
+            if plan.ready() || plan.gave_up {
+                return .Some(move plan)
+            }
+            b.whole.push(move plan)
+        } else if plan.ready() {
+            b.sure = plan.amount
+            b.best = [move plan]
+        }
+        let next: u64 = 0u64
+        while next == 0u64 && b.step > 0u64 {
+            next = if b.sure + b.step < b.whole[0u64].amount { b.sure + b.step } else { 0u64 }
+            b.step = b.step / 2u64
+        }
+        if next == 0u64 {
+            return .Some(if b.best.is_empty() { b.whole[0u64].clone() } else { b.best[0u64].clone() })
+        }
+        b.planner.again(next)
+    }
+    .None
+}
+
+/// The finished plan. Bytes are counted the way AE2 does: one for every 8 items a step asks
+/// for, one for every craft, and 8 for every ingredient in the plan.
+pub fn Planner.plan(p: Planner, fluids: Map<u64, bool>) -> Plan {
+    let used: Bag = Bag.new()
+    let missing: Bag = Bag.new()
+    let made: Bag = Bag.new()
+    let called: Bag = Bag.new()
+    let tasks: Vec<Task> = Vec.new<Task>()
+    let task_of: Map<u64, u64> = Map.new<u64, u64>()
+    // Items and fluids asked for, counted in thousandths of a byte.
+    let asked: u64 = 0u64
+    let crafts: u64 = 0u64
+    let nodes: u64 = 1u64
+    for m in p.log {
+        if m.owner != NONE && !task_of.contains(m.owner) {
+            let lines: u64 = p.book[m.owner].inputs.len()
+            let feed: Vec<Vec<Stack>> = Vec.new<Vec<Stack>>()
+            for _ in 0u64..lines {
+                feed.push(Vec.new<Stack>())
+            }
+            nodes = nodes + lines
+            task_of.insert(m.owner, tasks.len())
+            tasks.push(Task { pattern: p.book[m.owner].id, left: 0u64, feed: move feed })
+        }
+        let at: u64 = if m.owner == NONE { NONE } else { task_of.lookup(m.owner) ?? NONE }
+        match m.kind {
+            .Run => {
+                tasks[at].left = tasks[at].left + m.count
+                crafts = crafts + m.count
+            }
+            .Yield => made.add(m.item, m.count),
+            .Miss => {
+                missing.add(m.item, m.count)
+                asked = least(asked + thousandths_of_a_byte(fluids, m.item, m.count), 1u64 << 60u64)
+            }
+            _ => {
+                if m.kind == MoveKind.Stock {
+                    used.add(m.item, m.count)
+                } else if m.kind == MoveKind.Call {
+                    called.add(m.item, m.count)
+                }
+                asked = least(asked + thousandths_of_a_byte(fluids, m.item, m.count), 1u64 << 60u64)
+                if at != NONE {
+                    let last: u64 = tasks[at].feed[m.line].len()
+                    if last > 0u64 && tasks[at].feed[m.line][last - 1u64].item == m.item {
+                        tasks[at].feed[m.line][last - 1u64].count = tasks[at].feed[m.line][last - 1u64].count + m.count
+                    } else {
+                        tasks[at].feed[m.line].push(Stack { item: m.item, count: m.count })
+                    }
+                }
+            }
+        }
+    }
+    Plan {
+        item: p.item
+        amount: p.amount
+        bytes: (asked + 999u64) / 1000u64 + crafts + nodes * 8u64
+        used: move used.stacks
+        missing: move missing.stacks
+        made: move made.stacks
+        called: move called.stacks
+        tasks: move tasks
+        gave_up: p.gave_up
+    }
+}
+
+priv fn thousandths_of_a_byte(fluids: Map<u64, bool>, item: u64, count: u64) -> u64 {
+    if fluids.contains(item) { least(count, AMOUNT_MAX) / 8u64 } else { least(count, AMOUNT_MAX) * 125u64 }
+}
+
+/// True when the plan can be carried out as it is.
+pub fn Plan.ready(p: Plan) -> bool {
+    !p.gave_up && p.missing.is_empty() && !(p.tasks.is_empty() && p.called.is_empty())
+}
+
+/// What the next craft of this task uses, if `held` has all of it. The items set aside for each
+/// ingredient are used in order, so that no task takes what another one was promised.
+pub fn Task.next_batch(t: Task, p: Pattern, held: Bag) -> Option<Vec<Stack>> {
+    if t.left == 0u64 {
+        return .None
+    }
+    let batch: Bag = Bag.new()
+    for l in 0u64..p.inputs.len() {
+        let need: u64 = p.inputs[l].count
+        for s in t.feed[l] {
+            if need == 0u64 {
+                break
+            }
+            let use_now: u64 = least(need, s.count)
+            batch.add(s.item, use_now)
+            need = need - use_now
+        }
+        if need > 0u64 {
+            return .None
+        }
+    }
+    for b in batch.stacks {
+        if held.count(b.item) < b.count {
+            return .None
+        }
+    }
+    .Some(move batch.stacks)
+}
+
+/// Notes that the next craft was started with the batch `next_batch` gave.
+pub fn Task.spend(mut t: Task, p: Pattern) {
+    t.left = t.left - 1u64
+    for l in 0u64..p.inputs.len() {
+        let need: u64 = p.inputs[l].count
+        let gone: u64 = 0u64
+        for s in 0u64..t.feed[l].len() {
+            let use_now: u64 = least(need, t.feed[l][s].count)
+            t.feed[l][s].count = t.feed[l][s].count - use_now
+            need = need - use_now
+            if t.feed[l][s].count > 0u64 {
+                break
+            }
+            gone = gone + 1u64
+        }
+        if gone > 0u64 {
+            t.feed[l] = t.feed[l].slice(gone, t.feed[l].len())
+        }
+    }
+}

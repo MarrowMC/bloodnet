@@ -1,0 +1,172 @@
+namespace bloodnet
+
+// What a click on a Terminal does in the world, one server tick later: the stack at the mouse
+// pointer moves, and View Cells go in and out.
+
+/// `UiAction.kind`: a click on the list. `item` is what it was on, or 0; `one` stands for the
+/// right button and `left` is 1 with Shift.
+pub const ACT_LIST: u8 = 50u8
+/// `UiAction.kind`: a click on slot `slot` of the inventory; `one` stands for the right button.
+pub const ACT_SLOT: u8 = 51u8
+/// `UiAction.kind`: share what is in hand out over the slots in `item`, one bit for each; `one` stands
+/// for the right button.
+pub const ACT_SPREAD: u8 = 111u8
+/// `UiAction.kind`: put the View Cell in inventory slot `slot` into the Terminal.
+pub const ACT_VIEW_IN: u8 = 52u8
+/// `UiAction.kind`: take the View Cell out of slot `slot` of the Terminal.
+pub const ACT_VIEW_OUT: u8 = 53u8
+
+/// The 36 slots of a player's inventory, in screen order.
+pub fn Grid.read_slots(mut g: Grid, player: u32) -> Vec<Held> needs { marrow.WorldRead } {
+    let out: Vec<Held> = Vec.with_capacity<Held>(INV_SLOTS)
+    for ui in 0u64..INV_SLOTS {
+        out.push(g.held(marrow.WorldRead.player_slot_get(player, inv_slot(ui))))
+    }
+    out
+}
+
+/// True on the screens where a stack can be at the mouse pointer.
+pub fn Screen.has_hand(s: Screen) -> bool {
+    s is .Console | .PatternDesk | .CraftDesk
+}
+
+/// Makes what happened on the desk `d` of the player at the open screen real.
+priv fn Live.clear_desk(mut live: Live, mut d: Desk, before: Vec<Held>, state: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pos: Pos = live.screen_pos
+    if live.reach.handset != 0u64 {
+        // The block it works through can be far away from the player.
+        let at: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+        pos = Pos.at(marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID), at.x.floor().to_i32(), at.y.floor().to_i32(), at.z.floor().to_i32())
+    }
+    if live.commit_desk(mut d, before, state, live.screen_player, pos) {
+        live.hand = d.hand
+    }
+}
+
+/// Makes what happened on the desk `d` of `player` real. `before` is what the slots held. When the
+/// game does not take one of them, everything goes back to where it was; what finds no place there
+/// any more drops at `pos`. Returns whether it was done.
+pub fn Live.commit_desk(mut live: Live, mut d: Desk, before: Vec<Held>, state: u64, player: u32, pos: Pos) -> bool needs { marrow.WorldWrite } {
+    let wrote: Vec<u64> = Vec.new<u64>()
+    for ui in 0u64..INV_SLOTS {
+        if d.inv[ui] == before[ui] {
+            continue
+        }
+        if live.grid.set_slot(player, inv_slot(ui), d.inv[ui]) {
+            wrote.push(ui)
+            continue
+        }
+        for back in wrote {
+            let _: bool = live.grid.set_slot(player, inv_slot(back), before[back])
+        }
+        for st in d.undo(mut live.grid, state) {
+            live.grid.drop_stack(pos, st.item, st.count)
+        }
+        live.say(if live.grid.real(d.inv[ui].item) is .None { DATA_UNKNOWN } else { "The items could not be moved just now. Try again." })
+        return false
+    }
+    live.dirty = true
+    if d.note.len() > 0u64 {
+        live.say(d.note)
+    }
+    true
+}
+
+/// The desk of the player at the open screen, with their inventory as it is right now.
+priv fn Live.set_desk(mut live: Live, state: u64) -> Desk needs { marrow.WorldRead } {
+    let slots: Vec<Held> = live.grid.read_slots(live.screen_player)
+    let d: Desk = Desk.new(slots, live.hand)
+    for h in d.inv {
+        if h.count > 0u64 && h.aux == 0u64 {
+            live.grid.note_stack(h.item, h.count)
+        }
+    }
+    d.check_hand(live.grid, state)
+    d
+}
+
+/// Carries out a click on the Terminal at `node`.
+pub fn Live.terminal_action(mut live: Live, node: u64, a: UiAction) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if a.kind == ACT_VIEW_IN {
+        live.view_in(a.slot)
+        return
+    }
+    if a.kind == ACT_VIEW_OUT {
+        live.view_out(a.slot)
+        return
+    }
+    if a.kind == ACT_LIST && live.is_in_use(Held { item: live.hand.item, count: live.hand.count, aux: live.hand.aux }) {
+        live.say(HANDSET_IN_USE)
+        return
+    }
+    let state: u64 = live.grid.graph.nets[live.grid.graph.nodes[node].net].state
+    let d: Desk = live.set_desk(state)
+    let before: Vec<Held> = d.inv.clone()
+    let at: u64 = live.grid.state_of(node)
+    live.grid.ready_both(at, live.at_stake(d, [if a.kind == ACT_SPREAD { 0u64 } else { a.item }, if a.slot < INV_SLOTS { live.grid.number_in(d.inv[a.slot]) } else { 0u64 }]))
+    if a.kind == ACT_LIST {
+        d.click_list(mut live.grid, live.catalog, node, a.item, a.one, a.left != 0u64)
+    } else if a.kind == ACT_SPREAD {
+        d.spread(mut live.grid, node, a.item, a.one)
+    } else if a.slot < INV_SLOTS {
+        d.click_slot(mut live.grid, node, a.slot, a.one)
+    }
+    live.clear_desk(mut d, before, state)
+    live.grid.put_away(at)
+}
+
+/// Everything a click may move on the desk `d`: what is in hand, `items`, the fluids in them when
+/// they are buckets, and an empty bucket.
+pub fn Live.at_stake(live: Live, d: Desk, items: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = [d.hand.item, empty_bucket()]
+    for item in items {
+        out.push(item)
+    }
+    for i in 0u64..out.len() {
+        out.push(live.catalog.fluid_of_bucket(out[i]))
+    }
+    out
+}
+
+/// Hands over what is still at the mouse pointer once its screen is gone. Called every tick.
+pub fn Live.settle_hand(mut live: Live) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if live.hand.is_empty() || live.screen.has_hand() {
+        return
+    }
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else {
+        live.hand = Hand.empty()
+        return
+    }
+    let state: u64 = live.grid.graph.nets[live.grid.graph.nodes[node].net].state
+    let d: Desk = live.set_desk(state)
+    let before: Vec<Held> = d.inv.clone()
+    let at: u64 = live.grid.state_of(node)
+    live.grid.ready_both(at, live.at_stake(d, Vec.new<u64>()))
+    d.settle(mut live.grid, node)
+    live.clear_desk(mut d, before, state)
+    live.grid.put_away(at)
+    live.hand = Hand.empty()
+}
+
+/// Brings the stack at the mouse pointer in line with what is left of it where it lies.
+pub fn Live.follow_hand(mut live: Live) {
+    if live.hand.is_empty() {
+        return
+    }
+    let d: Desk = Desk.new(live.inv, live.hand)
+    d.check_hand(live.grid, live.screen_state())
+    live.hand = d.hand
+}
+
+/// How the player at the open screen likes the list.
+pub fn Live.liking(live: Live) -> Habit {
+    if live.habit < live.grid.habits.len() { live.grid.habits[live.habit] } else { Habit.new((0u64, 0u64)) }
+}
+
+/// Changes how the player at the open screen likes the list.
+pub fn Live.like(mut live: Live, h: Habit) {
+    if live.habit < live.grid.habits.len() && live.grid.habits[live.habit] != h {
+        live.grid.habits[live.habit] = h
+        live.dirty = true
+    }
+}

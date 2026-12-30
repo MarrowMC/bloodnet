@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "FAF",
+    "ALA",
+    "FAF"
+  ],
+  "key": {
+    "F": "bloodnet:filament",
+    "A": "minecraft:glass_pane",
+    "L": "bloodnet:circuit_memory"
+  },
+  "result": {
+    "id": "bloodnet:view_cell",
+    "count": 1
+  }
+}

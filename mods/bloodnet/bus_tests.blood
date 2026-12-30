@@ -1,0 +1,143 @@
+namespace bloodnet
+
+priv fn bp(x: i32) -> Pos {
+    Pos.at(0i32, x, 64i32, 0i32)
+}
+
+test "a filter keeps each item once and fills the slot that was picked" {
+    let b: Bus = Bus.new(Kind.Intake)
+    assert b.list.len() == BUS_SLOTS && b.is_open()
+    assert b.set(4u64, 11u64) == 4u64
+    assert b.set(4u64, 22u64) == 0u64
+    assert b.set(7u64, 11u64) == 4u64
+    assert b.set(NONE, 33u64) == 1u64
+    assert b.set(0u64, 0u64) == NONE
+    assert b.lists(22u64) && !b.lists(44u64) && !b.lists(0u64) && !b.is_open()
+    for i in 0u64..BUS_SLOTS {
+        let _: u64 = b.set(i, 100u64 + i)
+    }
+    assert b.set(0u64, 555u64) == NONE
+    assert b.clear(4u64) && !b.clear(4u64) && !b.clear(99u64)
+    assert b.set(NONE, 555u64) == 4u64
+    assert Bus.new(Kind.Drive).list.len() == 0u64
+}
+
+test "the single item of a bus in an older save becomes its first filter slot" {
+    let g: Grid = Grid.new()
+    assert g.place(bp(0i32), Kind.Capillary)
+    assert g.place(bp(0i32).on(FACE_UP), Kind.Outlet)
+    let bytes: Vec<u8> = g.encode()
+    // A block's record is its place (17 bytes), its kind, and then that item.
+    let at: u64 = 0u64
+    for i in 17u64..bytes.len() {
+        if bytes[i] == Kind.Outlet.code() && bytes[i - 1u64] == FACE_UP && bytes[i - 9u64] == 64u8 {
+            at = i + 1u64
+        }
+    }
+    assert at != 0u64
+    bytes[at] = 9u8
+    bytes[at + 1u64] = 3u8
+    let .Some(back) = Grid.decode(bytes) else { assert false; return }
+    let .Some(node) = back.graph.find(bp(0i32).on(FACE_UP)) else { assert false; return }
+    assert back.graph.nodes[node].bus.list[0u64] == 777u64
+    assert !back.graph.nodes[node].bus.is_open()
+}
+
+/// A cable with an Import Bus on top, an Export Bus below and a Drive with a small cell beside it.
+priv fn bus_world() -> Grid {
+    let g: Grid = Grid.new()
+    assert g.place(bp(0i32), Kind.Capillary)
+    assert g.place(bp(0i32).on(FACE_UP), Kind.Intake)
+    assert g.place(bp(0i32).on(FACE_DOWN), Kind.Outlet)
+    assert g.place(bp(1i32), Kind.Drive)
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    let drive: u64 = g.graph.find(bp(1i32)) ?? NONE
+    assert g.slot_put(drive, 0u64, id) == id
+    g.free_power = true
+    g.rebuild()
+    g
+}
+
+test "a bus says why it cannot move an item" {
+    let g: Grid = bus_world()
+    let intake: u64 = g.graph.find(bp(0i32).on(FACE_UP)) ?? NONE
+    let outlet: u64 = g.graph.find(bp(0i32).on(FACE_DOWN)) ?? NONE
+    assert g.outlet_may(outlet, 5u64, 8u64) == (0u64, BusNote.NoneInStock)
+    assert g.intake_may(intake, 5u64, 8u64) == (8u64, BusNote.Moving)
+    assert g.receive(intake, 5u64, 6u64) == 0u64
+    assert g.outlet_may(outlet, 5u64, 8u64) == (6u64, BusNote.Moving)
+    // A limit in the storage plan holds for buses, but what has already arrived is kept.
+    let state: u64 = g.graph.nets[g.graph.nodes[intake].net].state
+    g.states[state].ledger.set_rule(Rule { item: 5u64, limit: 10u64, keep: 0u64, overflow: Overflow.Refuse })
+    assert g.intake_may(intake, 5u64, 8u64) == (4u64, BusNote.Moving)
+    assert g.receive(intake, 5u64, 8u64) == 0u64
+    assert g.states[state].ledger.count(5u64) == 14u64
+    assert g.intake_may(intake, 5u64, 8u64) == (0u64, BusNote.NetworkFull)
+    g.free_power = false
+    g.rebuild()
+    g.states[state].ledger.set_rule(Rule { item: 5u64, limit: 100u64, keep: 0u64, overflow: Overflow.Refuse })
+    assert g.outlet_may(outlet, 5u64, 8u64).1 == BusNote.Tired
+}
+
+test "a bus without work rests, longer each time, until its filter changes" {
+    let b: Bus = Bus.new(Kind.Outlet)
+    b.settle_turn(Tuning.usual(), 100u64, BusNote.NoneInStock, 5u64, 0u64)
+    let first: u64 = b.wake
+    assert first > 100u64
+    b.settle_turn(Tuning.usual(), first, BusNote.NoneInStock, 5u64, 0u64)
+    assert b.wake - first > first - 100u64
+    for _ in 0u64..5u64 {
+        b.settle_turn(Tuning.usual(), 200u64, BusNote.NoneInStock, 5u64, 0u64)
+    }
+    assert b.wake == 220u64
+    assert b.set(0u64, 5u64) == 0u64
+    assert b.wake == 0u64
+    b.settle_turn(Tuning.usual(), 300u64, BusNote.Moving, 5u64, 8u64)
+    assert b.wake == 300u64 + Tuning.usual().bus_every() && b.note == BusNote.Moving
+}
+
+test "a bus says in words what it does" {
+    let g: Grid = bus_world()
+    let names: Names = Names.build()
+    let intake: u64 = g.graph.find(bp(0i32).on(FACE_UP)) ?? NONE
+    let water: u64 = marrow.channel_hash("minecraft:water")
+    let c: Catalog = Catalog.empty()
+    c.add_thing("minecraft:water", "Water", true)
+    c.add_thing("minecraft:water_bucket", "Water Bucket", false)
+    c.add_thing("minecraft:bucket", "Bucket", false)
+    assert c.fluid_of_bucket(marrow.channel_hash("minecraft:water_bucket")) == water
+    assert c.icon_of(water) == marrow.channel_hash("minecraft:water_bucket")
+    assert c.fluid_of_bucket(marrow.channel_hash("minecraft:bucket")) == 0u64 && c.icon_of(5u64) == 5u64
+    g.graph.nodes[intake].bus.settle_turn(Tuning.usual(), 1u64, BusNote.Moving, marrow.channel_hash("minecraft:cobblestone"), 8u64)
+    assert g.bus_text(intake, names) == "Taking in Cobblestone, 32 a second."
+    g.fluids.insert(water, true)
+    g.graph.nodes[intake].bus.item = water
+    assert g.bus_text(intake, names) == "Taking in Water, 4,000 mB a second."
+    g.graph.nodes[intake].bus.note = BusNote.NothingThere
+    assert g.bus_text(intake, names) == "What it faces is empty."
+    let _: u64 = g.graph.nodes[intake].bus.set(0u64, water)
+    g.graph.nodes[intake].bus.note = BusNote.NothingThere
+    assert g.bus_text(intake, names) == "What it faces holds none of these."
+}
+
+test "an Inverter Card turns the filter of an Import Bus around, and a Fuzzy Card widens it" {
+    let blue: u64 = marrow.channel_hash("minecraft:blue_wool")
+    let red: u64 = marrow.channel_hash("minecraft:red_wool")
+    let dirt: u64 = marrow.channel_hash("minecraft:dirt")
+    let s: Specials = Specials.new()
+    let n: Node = Node.new(bp(0i32).on(FACE_UP), Kind.Intake)
+    n.set_cards(Upgrade.Inverter, 1u64)
+    assert n.refine(Catalog.empty(), s) && n.wants(s, blue) && n.wants(s, dirt)
+    assert n.bus.set(3u64, blue) == 3u64 && n.bus.vague
+    assert n.refine(Catalog.empty(), s) && !n.bus.vague
+    assert !n.wants(s, blue) && n.wants(s, red) && n.wants(s, dirt)
+    n.set_cards(Upgrade.Fuzzy, 1u64)
+    // Without the game's lists it cannot tell what to leave alone, so it has to wait.
+    assert !n.refine(Catalog.empty(), s) && n.bus.vague
+    assert n.refine(small_game(false), s) && !n.wants(s, blue) && !n.wants(s, red) && n.wants(s, dirt)
+    n.set_cards(Upgrade.Inverter, 0u64)
+    assert n.refine(small_game(false), s) && n.wants(s, blue) && n.wants(s, red) && !n.wants(s, dirt)
+    assert s.covers(n.bus.near[3u64], red) && !s.covers(n.bus.near[0u64], red)
+    n.set_cards(Upgrade.Fuzzy, 0u64)
+    assert n.refine(small_game(false), s) && n.wants(s, blue) && !n.wants(s, red)
+}

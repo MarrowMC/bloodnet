@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "SSS",
+    "S S",
+    "SSS"
+  ],
+  "key": {
+    "S": "#c:silicon"
+  },
+  "result": {
+    "id": "bloodnet:silicon_boule",
+    "count": 1
+  }
+}

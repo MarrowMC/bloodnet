@@ -1,0 +1,223 @@
+namespace bloodnet
+
+priv fn l_pos(x: i32, y: i32) -> Pos {
+    Pos.at(0i32, x, 64i32 + y, 0i32)
+}
+
+priv fn l_item(name: str) -> u64 {
+    marrow.channel_hash("minecraft:${name}")
+}
+
+/// A network of three cables from x = 0 on at height `y`, with a Drive and a cell at x = 3.
+priv fn l_net(mut g: Grid, y: i32) {
+    for x in 0i32..3i32 {
+        assert g.place(l_pos(x, y), Kind.Capillary)
+    }
+    assert g.place(l_pos(3i32, y), Kind.Drive)
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    assert g.slot_put(l_node(g, l_pos(3i32, y)), 0u64, id) == id
+}
+
+/// Two networks at the heights 0 and 2, and at x = 0 an Interface of the lower one with a Storage Bus
+/// of the upper one on it.
+priv fn l_pair() -> Grid {
+    let g: Grid = Grid.unmetered()
+    l_net(mut g, 0i32)
+    l_net(mut g, 3i32)
+    assert g.place(l_pos(0i32, 3i32).on(FACE_DOWN), Kind.StorageBus)
+    assert g.place(l_pos(0i32, 2i32), Kind.Interface)
+    assert g.place(l_pos(0i32, 1i32), Kind.Capillary)
+    assert l_state(g, 0i32) != l_state(g, 3i32) && g.state_at(l_pos(0i32, 2i32)) == .Some(l_state(g, 0i32))
+    g
+}
+
+priv fn l_node(g: Grid, pos: Pos) -> u64 {
+    g.graph.find(pos) ?? NONE
+}
+
+priv fn l_state(g: Grid, y: i32) -> u64 {
+    g.state_at(l_pos(2i32, y)) ?? NONE
+}
+
+priv fn l_stock(g: Grid, y: i32, item: u64) -> u64 {
+    g.states[l_state(g, y)].ledger.count(item)
+}
+
+priv fn l_run(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid, ticks: u64) {
+    for _ in 0u64..ticks {
+        g.begin_tick()
+        let _: bool = provide { marrow.SimHost(s) } {
+            g.run_annexes(small_game(false))
+            let any: bool = g.run_shelves(small_game(false))
+            g.rest_annexes()
+            any
+        }
+    }
+}
+
+/// Puts `amount` of `item` into the network at height `y`, as a device does it.
+priv fn l_store(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid, y: i32, item: u64, amount: u64) -> u64 {
+    let at: u64 = l_state(g, y)
+    let r: Receipt = provide { marrow.SimHost(s) } {
+        g.ready_in(at, item, amount)
+        let r: Receipt = g.store(at, item, amount)
+        g.put_away(at)
+        r
+    }
+    r.stored
+}
+
+priv fn l_take(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid, y: i32, item: u64, amount: u64) -> u64 {
+    let at: u64 = l_state(g, y)
+    provide { marrow.SimHost(s) } {
+        g.ready_out(at, item, amount)
+        let n: u64 = g.take(at, item, amount, false)
+        g.put_away(at)
+        n
+    }
+}
+
+test "a Storage Bus on an Interface that is not set has all of the other network" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = l_pair()
+    let (coal, iron): (u64, u64) = (l_item("coal"), l_item("iron_ingot"))
+    assert l_store(s, mut g, 0i32, coal, 200u64) == 200u64
+    l_run(s, mut g, 6u64)
+    assert l_stock(g, 3i32, coal) == 200u64
+    assert l_take(s, mut g, 3i32, coal, 150u64) == 150u64
+    assert l_stock(g, 3i32, coal) == 50u64 && l_stock(g, 0i32, coal) == 50u64
+    // What others do in the small network shows in the big one.
+    assert l_take(s, mut g, 0i32, coal, 20u64) == 20u64
+    l_run(s, mut g, 6u64)
+    assert l_stock(g, 3i32, coal) == 30u64
+    // It goes by priority where new things go. The other way round nothing is seen.
+    g.set_rank(l_node(g, l_pos(0i32, 3i32).on(FACE_DOWN)), 1i32)
+    assert l_store(s, mut g, 3i32, iron, 40u64) == 40u64 && l_stock(g, 0i32, iron) == 40u64
+    g.set_rank(l_node(g, l_pos(0i32, 3i32).on(FACE_DOWN)), -1i32)
+    assert l_store(s, mut g, 3i32, iron, 5u64) == 5u64
+    l_run(s, mut g, 6u64)
+    assert l_stock(g, 0i32, iron) == 40u64 && l_stock(g, 3i32, iron) == 45u64
+    // More than either has alone.
+    assert l_take(s, mut g, 3i32, iron, 45u64) == 45u64 && l_stock(g, 0i32, iron) == 0u64
+}
+
+test "a Storage Bus on an Interface that is set has its nine slots and no more" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = l_pair()
+    let (coal, iron): (u64, u64) = (l_item("coal"), l_item("iron_ingot"))
+    assert l_store(s, mut g, 0i32, coal, 200u64) == 200u64
+    g.shelf_set(l_node(g, l_pos(0i32, 2i32)), 0u64, coal, 64u64)
+    l_run(s, mut g, 12u64)
+    assert l_stock(g, 3i32, coal) == 64u64 && l_stock(g, 0i32, coal) == 136u64
+    assert l_take(s, mut g, 3i32, coal, 100u64) == 64u64
+    l_run(s, mut g, 6u64)
+    assert l_stock(g, 3i32, coal) == 64u64 && l_stock(g, 0i32, coal) == 72u64
+    // What is put into the other slots goes on into the small network.
+    g.set_rank(l_node(g, l_pos(0i32, 3i32).on(FACE_DOWN)), 1i32)
+    assert l_store(s, mut g, 3i32, iron, 10u64) == 10u64
+    l_run(s, mut g, 2u64)
+    assert l_stock(g, 0i32, iron) == 10u64
+    // Without a channel or power an Interface that is not set is a dead end.
+    g.shelf_set(l_node(g, l_pos(0i32, 2i32)), 0u64, 0u64, 0u64)
+    l_run(s, mut g, 6u64)
+    assert l_stock(g, 3i32, iron) == 10u64
+    assert g.remove(l_pos(0i32, 1i32)) == .Some(Kind.Capillary)
+    l_run(s, mut g, 6u64)
+    assert l_stock(g, 3i32, iron) == 0u64
+}
+
+test "two networks that look at each other each count everything once" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = l_pair()
+    // At x = 2 it is the other way round.
+    assert g.place(l_pos(2i32, 0i32).on(FACE_UP), Kind.StorageBus)
+    assert g.place(l_pos(2i32, 2i32), Kind.Interface) && g.place(l_pos(2i32, 1i32), Kind.Interface)
+    assert l_state(g, 0i32) != l_state(g, 3i32) && g.state_at(l_pos(2i32, 1i32)) == .Some(l_state(g, 3i32))
+    let coal: u64 = l_item("coal")
+    assert l_store(s, mut g, 0i32, coal, 100u64) == 100u64 && l_store(s, mut g, 3i32, coal, 30u64) == 30u64
+    l_run(s, mut g, 60u64)
+    assert l_stock(g, 0i32, coal) == 130u64 && l_stock(g, 3i32, coal) == 130u64
+    assert l_take(s, mut g, 3i32, coal, 120u64) == 120u64
+    l_run(s, mut g, 60u64)
+    assert l_stock(g, 0i32, coal) == 10u64 && l_stock(g, 3i32, coal) == 10u64
+    // More than fits into both is not taken by either.
+    let room: u64 = l_store(s, mut g, 3i32, coal, 1000000u64)
+    l_run(s, mut g, 60u64)
+    assert room > 0u64 && l_stock(g, 0i32, coal) == room + 10u64 && l_stock(g, 3i32, coal) == room + 10u64
+    assert l_store(s, mut g, 0i32, coal, 5u64) == 0u64
+    assert g.chain.is_empty() && l_take(s, mut g, 0i32, coal, 1000000u64) == room + 10u64
+    let left: u64 = 0u64
+    for c in g.cells {
+        left = left + c.count(coal)
+    }
+    assert left == 0u64
+}
+
+test "Interfaces of one network do not take things from each other for ever" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = Grid.unmetered()
+    l_net(mut g, 0i32)
+    // Two Interfaces with a Storage Bus on each, all in one network.
+    let (a, b): (Pos, Pos) = (l_pos(0i32, 1i32), l_pos(1i32, 1i32))
+    assert g.place(l_pos(0i32, 0i32).on(FACE_UP), Kind.StorageBus) && g.place(l_pos(1i32, 0i32).on(FACE_UP), Kind.StorageBus)
+    assert g.place(a, Kind.Interface) && g.place(b, Kind.Interface) && g.place(l_pos(2i32, 1i32), Kind.Capillary)
+    assert g.state_at(a) == .Some(l_state(g, 0i32)) && g.state_at(b) == .Some(l_state(g, 0i32))
+    let coal: u64 = l_item("coal")
+    assert l_store(s, mut g, 0i32, coal, 80u64) == 80u64
+    for at in [a, b] {
+        g.shelf_set(l_node(g, at), 0u64, coal, 64u64)
+    }
+    l_run(s, mut g, 40u64)
+    assert count_in(g.shelf_stacks(l_node(g, a), Stuff.Items), coal) == 64u64 && count_in(g.shelf_stacks(l_node(g, b), Stuff.Items), coal) == 16u64
+    assert l_stock(g, 0i32, coal) == 80u64
+    // The one that matters more takes from the other.
+    g.set_rank(l_node(g, b), 1i32)
+    g.graph.nodes[l_node(g, b)].bus.wake = 0u64
+    l_run(s, mut g, 40u64)
+    assert count_in(g.shelf_stacks(l_node(g, b), Stuff.Items), coal) == 64u64 && count_in(g.shelf_stacks(l_node(g, a), Stuff.Items), coal) == 16u64
+    assert l_stock(g, 0i32, coal) == 80u64
+    // One that is not set has only its own network behind it, which does not count twice.
+    g.shelf_set(l_node(g, a), 0u64, 0u64, 0u64)
+    l_run(s, mut g, 12u64)
+    assert l_stock(g, 0i32, coal) == 80u64
+}
+
+test "a Pattern Provider sends straight into the storage of a small network behind an Interface" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = Grid.unmetered()
+    l_net(mut g, 0i32)
+    l_net(mut g, 3i32)
+    let (cobble, stone): (u64, u64) = (l_item("cobblestone"), l_item("stone"))
+    // The Provider is above the flat Interface of the lower network.
+    let (giver, shelf): (Pos, Pos) = (l_pos(0i32, 1i32), l_pos(0i32, 0i32).on(FACE_UP))
+    assert g.place(shelf, Kind.FlatInterface) && g.place(giver, Kind.Provider)
+    assert g.place(l_pos(0i32, 2i32), Kind.Capillary) && g.place(l_pos(2i32, 4i32), Kind.Memory1k)
+    assert g.state_at(giver) == .Some(l_state(g, 3i32)) && g.state_at(shelf) == .Some(l_state(g, 0i32))
+    let p: u64 = g.crafts.supply_of.lookup(giver) ?? NONE
+    let from: Stack = Stack { item: cobble, count: 2u64 }
+    g.crafts.supplies[p].cards[0u64] = g.crafts.book.write(Pattern { id: 0u64, kind: PatternKind.Processing, slots: [from], swaps: false, inputs: lines_of([from], []), outputs: [Stack { item: stone, count: 1u64 }] })
+    assert l_store(s, mut g, 3i32, cobble, 20u64) == 20u64
+    let home: u64 = l_state(g, 3i32)
+    let sum: Planner = g.plan_for(home, stone, 5u64)
+    while !sum.run(1000u64) {
+    }
+    assert g.start_job(0u64, sum.plan(g.fluids)) is .None
+    for _ in 0u64..40u64 {
+        g.begin_tick()
+        let _: bool = provide { marrow.SimHost(s) } { g.run_docks() }
+    }
+    assert l_stock(g, 0i32, cobble) == 10u64 && l_stock(g, 3i32, cobble) == 10u64
+    assert g.shelf_stacks(l_node(g, shelf), Stuff.Items).is_empty()
+    // The small network sends the result back into the Provider.
+    assert g.nook_add(l_node(g, giver), FACE_NORTH, Stuff.Items, Real { item: stone, meta: 0u32 }, stone, 5u64, false) == 5u64
+    for _ in 0u64..40u64 {
+        g.begin_tick()
+        let _: bool = provide { marrow.SimHost(s) } { g.run_docks() }
+    }
+    assert l_stock(g, 3i32, stone) == 5u64 && !g.crafts.cpus[0u64].busy
+}

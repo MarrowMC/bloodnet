@@ -1,0 +1,77 @@
+{
+  "parent": "minecraft:block/block",
+  "textures": {
+    "skin": "bloodnet:block/creative_cell",
+    "particle": "bloodnet:block/creative_cell"
+  },
+  "elements": [
+    {
+      "from": [
+        0,
+        0,
+        0
+      ],
+      "to": [
+        16,
+        16,
+        16
+      ],
+      "faces": {
+        "north": {
+          "uv": [
+            0.25,
+            0.25,
+            8.25,
+            8.25
+          ],
+          "texture": "#skin"
+        },
+        "south": {
+          "uv": [
+            0.25,
+            0.25,
+            8.25,
+            8.25
+          ],
+          "texture": "#skin"
+        },
+        "west": {
+          "uv": [
+            0.25,
+            0.25,
+            8.25,
+            8.25
+          ],
+          "texture": "#skin"
+        },
+        "east": {
+          "uv": [
+            0.25,
+            0.25,
+            8.25,
+            8.25
+          ],
+          "texture": "#skin"
+        },
+        "up": {
+          "uv": [
+            0.25,
+            0.25,
+            8.25,
+            8.25
+          ],
+          "texture": "#skin"
+        },
+        "down": {
+          "uv": [
+            0.25,
+            0.25,
+            8.25,
+            8.25
+          ],
+          "texture": "#skin"
+        }
+      }
+    }
+  ]
+}

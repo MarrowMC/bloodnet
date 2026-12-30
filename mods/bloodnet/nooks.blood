@@ -1,0 +1,503 @@
+namespace bloodnet
+
+// The slots of bloodnet's own blocks that hoppers, droppers, pipes and buses reach. Which side
+// takes or gives what is as in AE2. The game asks through Marrow's ports, one call for each
+// question or move, and nothing here touches any other block, because such a call comes from the
+// middle of the game's tick.
+
+/// Different things that can wait in a Provider for room in the network.
+priv const RETURN_KINDS: u64 = 9u64
+/// The most of one of them, in items and in thousandths of a bucket.
+priv const RETURN_ITEMS: u64 = 64u64
+priv const RETURN_FLUID: u64 = 4000u64
+
+/// One slot that others can look into.
+@derive(Copy)
+pub struct Nook {
+    /// What is in it, as the game has it: the item, the number for its data, and how many. The item
+    /// is 0 when it is empty.
+    pub item: u64
+    pub meta: u32
+    pub count: u64
+    /// How many it holds.
+    pub most: u64
+}
+
+/// A side of a block, or all of them, that is open to others.
+@derive(Copy, Eq, Hash)
+pub struct Wharf {
+    /// The side is `SIDE_WHOLE` when the block is open all round.
+    pub pos: Pos
+    /// For fluids, or for items.
+    pub fluids: bool
+}
+
+/// True for the blocks and parts with slots that others reach.
+pub fn Kind.has_nooks(k: Kind) -> bool {
+    k is .Drive | .IoPort | .SpatialPort | .Burner | .AccessPoint | .Workcell || k.has_tanks() || k.is_fab()
+}
+
+/// True for those of them that take fluids too.
+pub fn Kind.has_tanks(k: Kind) -> bool {
+    k.is_provider() || k.is_interface()
+}
+
+/// The block or part that stands behind side `face` of the block at `pos` with slots to reach.
+pub fn Graph.nook_at(g: Graph, pos: Pos, face: u8) -> Option<u64> {
+    for at in [pos.block(), pos.block().on(face)] {
+        if g.find(at) is .Some(node) {
+            if g.nodes[node].kind.has_nooks() {
+                return .Some(node)
+            }
+        }
+    }
+    .None
+}
+
+priv fn Nook.empty(most: u64) -> Nook {
+    Nook { item: 0u64, meta: 0u32, count: 0u64, most }
+}
+
+/// The slot that holds the cell `id`, or none.
+priv fn Grid.cell_nook(g: Grid, id: u64) -> Nook needs { marrow.WorldWrite } {
+    let .Some(at) = g.cell_of.lookup(id) else { return Nook.empty(1u64) }
+    let meta: u32 = 0u32
+    if !g.cells[at].is_blank() {
+        let c: Carried = Carried { what: CARRY_CELL, id }
+        if !c.teach() {
+            return Nook.empty(1u64)
+        }
+        meta = c.meta()
+    }
+    Nook { item: g.cells[at].item(), meta, count: 1u64, most: 1u64 }
+}
+
+/// The slot that holds `st`, by the number it goes by in storage, and has room for `most`.
+priv fn Grid.stack_nook(mut g: Grid, st: Stack, most: u64) -> Nook needs { marrow.WorldWrite } {
+    if st.count == 0u64 {
+        return Nook.empty(most)
+    }
+    let .Some(r) = g.real(st.item) else { return Nook.empty(most) }
+    Nook { item: r.item, meta: r.meta, count: st.count, most }
+}
+
+/// A slot of an Interface with `st` in it, for those who look for `stuff`.
+priv fn Grid.shelf_nook(mut g: Grid, st: Stack, stuff: Stuff) -> Nook needs { marrow.WorldWrite } {
+    if st.count == 0u64 {
+        return Nook.empty(if stuff == Stuff.Fluids { SHELF_FLUID } else { SHELF_ITEMS })
+    }
+    // What is of the other sort takes the slot up.
+    if g.stuff_of(st.item) != stuff {
+        return Nook.empty(0u64)
+    }
+    let .Some(r) = g.real(st.item) else { return Nook.empty(0u64) }
+    Nook { item: r.item, meta: r.meta, count: st.count, most: g.shelf_most(st.item) }
+}
+
+/// The slots of a Drive or an IO Port that a hopper at `face` puts cells into, and those it takes
+/// cells out of, as spans of their numbers.
+priv fn Grid.cell_spans(g: Grid, node: u64, face: u8) -> ((u64, u64), (u64, u64)) {
+    let n: u64 = g.graph.nodes[node].slots.len()
+    if g.graph.nodes[node].kind == Kind.IoPort {
+        let none: (u64, u64) = (0u64, 0u64)
+        let upright: bool = face is FACE_UP | FACE_DOWN
+        return (if upright { (0u64, PORT_SIDE) } else { none }, if upright { none } else { (PORT_SIDE, n) })
+    }
+    if face == g.graph.nodes[node].front { ((0u64, 0u64), (0u64, 0u64)) } else { ((0u64, n), (0u64, n)) }
+}
+
+/// Every slot that the side `face` of the block or part at `node` shows.
+pub fn Grid.nooks(mut g: Grid, node: u64, face: u8, stuff: Stuff) -> Vec<Nook> needs { marrow.WorldWrite } {
+    let kind: Kind = g.graph.nodes[node].kind
+    if kind.is_provider() {
+        // Things only go in there. What waits is on its way into the network.
+        return [Nook.empty(if stuff == Stuff.Fluids { RETURN_FLUID } else { RETURN_ITEMS })]
+    }
+    if kind.is_interface() {
+        return [g.shelf_nook(st, stuff) for st in g.graph.nodes[node].shelf.have.clone()]
+    }
+    if stuff == Stuff.Fluids {
+        return Vec.new<Nook>()
+    }
+    match kind {
+        .Drive | .IoPort => {
+            let (into, from): ((u64, u64), (u64, u64)) = g.cell_spans(node, face)
+            let (low, high): (u64, u64) = if from.1 > from.0 { from } else { into }
+            [g.cell_nook(g.graph.nodes[node].slots[i]) for i in low..high]
+        },
+        .Burner => {
+            let st: Stack = Stack { item: g.graph.nodes[node].fuel_item, count: g.graph.nodes[node].fuel_count }
+            [g.stack_nook(st, g.fuel_most(st.item))]
+        },
+        .AccessPoint => {
+            let n: u64 = g.graph.nodes[node].boosters
+            [Nook { item: if n > 0u64 { id_of("wireless_booster") } else { 0u64 }, meta: 0u32, count: n, most: BOOSTERS_MAX }]
+        },
+        .SpatialPort => {
+            let at: u64 = g.reach.spatial.berth_at(g.graph.nodes[node].pos)
+            if at == NONE || g.reach.spatial.berths[at].tier == 0u8 {
+                return [Nook.empty(1u64)]
+            }
+            let b: Berth = g.reach.spatial.berths[at]
+            let c: Carried = Carried { what: CARRY_JAR, id: b.piece }
+            if b.piece != 0u64 && !c.teach() {
+                return [Nook.empty(1u64)]
+            }
+            [Nook { item: id_of(jar_path(b.tier)), meta: if b.piece == 0u64 { 0u32 } else { c.meta() }, count: 1u64, most: 1u64 }]
+        },
+        .Workcell => {
+            // Its nine squares, and what it made.
+            let .Some(b) = g.crafts.bench_of.lookup(g.graph.nodes[node].pos) else { return Vec.new<Nook>() }
+            let a: Assembler = g.crafts.benches[b].clone()
+            let out: Vec<Nook> = Vec.new<Nook>()
+            for item in a.squares {
+                out.push(g.stack_nook(Stack { item, count: if item == 0u64 { 0u64 } else { 1u64 } }, 1u64))
+            }
+            out.push(g.stack_nook(if a.out.is_empty() { Stack { item: 0u64, count: 0u64 } } else { a.out[0u64] }, 64u64))
+            out
+        },
+        .Litho | .Etcher | .Deposition | .MaskWriter => {
+            // What is finished comes first: only that can be taken out. A slot for more follows what waits in it.
+            let (done, waits): (Vec<Stack>, Vec<Stack>) = g.fab_holds(node)
+            let most: u64 = if kind == Kind.MaskWriter { DESK_BLANKS } else { LINE_STOCK }
+            let out: Vec<Nook> = [g.stack_nook(st, 64u64) for st in done]
+            for st in waits {
+                out.push(g.stack_nook(st, most))
+            }
+            if kind != Kind.MaskWriter || waits.is_empty() {
+                out.push(Nook.empty(most))
+            }
+            out
+        },
+        _ => Vec.new<Nook>(),
+    }
+}
+
+/// What the side `face` of the block or part at `node` shows, by the numbers things go by in storage.
+pub fn Grid.nook_stacks(mut g: Grid, node: u64, face: u8, stuff: Stuff) -> Vec<Stack> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.graph.nodes[node].kind.is_interface() {
+        return g.shelf_stacks(node, stuff)
+    }
+    let out: Vec<Stack> = Vec.new<Stack>()
+    for n in g.nooks(node, face, stuff) {
+        if n.count > 0u64 {
+            add_to(mut out, g.number(n.item, n.meta), n.count)
+        }
+    }
+    out
+}
+
+/// Puts up to `amount` of an item or fluid of the game into the block or part at `node` through its
+/// side `face`. Returns how many went in, or with `dry` how many would.
+pub fn Grid.nook_put(mut g: Grid, node: u64, face: u8, stuff: Stuff, item: u64, meta: u32, amount: u64, dry: bool) -> u64 needs { marrow.WorldRead } {
+    // No screen could tell two kinds of the same fluid apart.
+    let id: u64 = if stuff == Stuff.Fluids && meta != 0u32 { 0u64 } else { g.number(item, meta) }
+    g.nook_add(node, face, stuff, Real { item, meta }, id, amount, dry)
+}
+
+/// The same for something that goes by the number `id` in storage and by `real` in the game.
+pub fn Grid.nook_add(mut g: Grid, node: u64, face: u8, stuff: Stuff, real: Real, id: u64, amount: u64, dry: bool) -> u64 {
+    let (item, meta): (u64, u32) = (real.item, real.meta)
+    if amount == 0u64 || item == 0u64 || g.still {
+        return 0u64
+    }
+    let kind: Kind = g.graph.nodes[node].kind
+    if kind.is_provider() {
+        return g.return_put(node, stuff, id, amount, dry)
+    }
+    if kind.is_interface() {
+        if stuff == Stuff.Fluids && id != 0u64 && !g.fluids.contains(id) {
+            g.fluids.insert(id, true)
+        }
+        return g.shelf_put(node, id, amount, dry)
+    }
+    if stuff == Stuff.Fluids {
+        return 0u64
+    }
+    match kind {
+        .Drive | .IoPort => {
+            let h: Held = Held { item, count: 1u64, aux: meta.to_u64() }
+            if cell_kind_of(item) is .None || (meta != 0u32 && g.known_cell(h) is .None) {
+                return 0u64
+            }
+            let done: u64 = 0u64
+            let (into, _): ((u64, u64), (u64, u64)) = g.cell_spans(node, face)
+            for i in into.0..into.1 {
+                if done == amount || g.graph.nodes[node].slots[i] != 0u64 {
+                    continue
+                }
+                if !dry {
+                    let .Cell { id } = g.cell_in(h) else { return done }
+                    let _: u64 = g.slot_put(node, i, id)
+                }
+                done = done + 1u64
+            }
+            done
+        },
+        .Burner => {
+            if id == 0u64 { 0u64 } else if dry { g.fuel_room(node, id, amount) } else { g.fuel_add(node, id, amount) }
+        },
+        .AccessPoint => {
+            let have: u64 = g.graph.nodes[node].boosters
+            let add: u64 = if meta == 0u32 && item == id_of("wireless_booster") { least(amount, minus(BOOSTERS_MAX, have)) } else { 0u64 }
+            if add > 0u64 && !dry {
+                g.graph.nodes[node].boosters = have + add
+                g.rebuild()
+            }
+            add
+        },
+        .SpatialPort => g.jar_put(node, item, meta, dry),
+        .Workcell => {
+            let .Some(b) = g.crafts.bench_of.lookup(g.graph.nodes[node].pos) else { return 0u64 }
+            g.lay_in(b, id, amount, dry)
+        },
+        .Litho | .Etcher | .Deposition | .MaskWriter => g.fab_add(node, id, amount, dry),
+        _ => 0u64,
+    }
+}
+
+/// Takes up to `amount` of what is `real` in the game and goes by `id` in storage out of slot `slot` of
+/// the block at `node` through its side `face`, or out of any slot for `NONE`. Returns how many came
+/// out, or with `dry` how many would.
+pub fn Grid.nook_pull(mut g: Grid, node: u64, face: u8, stuff: Stuff, slot: u64, real: Real, id: u64, amount: u64, dry: bool) -> u64 {
+    let (item, meta): (u64, u32) = (real.item, real.meta)
+    if amount == 0u64 || item == 0u64 || g.still {
+        return 0u64
+    }
+    if g.graph.nodes[node].kind.is_interface() {
+        return if id == 0u64 { 0u64 } else { g.shelf_pull(node, slot, id, amount, dry) }
+    }
+    if stuff == Stuff.Fluids {
+        return 0u64
+    }
+    match g.graph.nodes[node].kind {
+        .Drive | .IoPort => {
+            let done: u64 = 0u64
+            let (_, from): ((u64, u64), (u64, u64)) = g.cell_spans(node, face)
+            for i in from.0..from.1 {
+                if done == amount || (slot != NONE && from.0 + slot != i) || !g.cell_is(g.graph.nodes[node].slots[i], item, meta) {
+                    continue
+                }
+                if !dry {
+                    let id: u64 = g.slot_take(node, i)
+                    let _: bool = g.retire_blank(id)
+                }
+                done = done + 1u64
+            }
+            done
+        },
+        .AccessPoint => {
+            let have: u64 = g.graph.nodes[node].boosters
+            let sub: u64 = if meta == 0u32 && item == id_of("wireless_booster") { least(amount, have) } else { 0u64 }
+            if sub > 0u64 && !dry {
+                g.graph.nodes[node].boosters = have - sub
+                g.rebuild()
+            }
+            sub
+        },
+        .SpatialPort => {
+            let at: u64 = g.reach.spatial.berth_at(g.graph.nodes[node].pos)
+            if at == NONE || !g.graph.nodes[node].spent || g.is_hauling(node) {
+                return 0u64
+            }
+            let b: Berth = g.reach.spatial.berths[at]
+            let want: u32 = if b.piece == 0u64 { 0u32 } else { Carried { what: CARRY_JAR, id: b.piece }.meta() }
+            if b.tier == 0u8 || item != id_of(jar_path(b.tier)) || meta != want {
+                return 0u64
+            }
+            if !dry {
+                g.reach.spatial.berths[at].tier = 0u8
+                g.reach.spatial.berths[at].piece = 0u64
+            }
+            1u64
+        },
+        .Workcell => {
+            let .Some(b) = g.crafts.bench_of.lookup(g.graph.nodes[node].pos) else { return 0u64 }
+            if (slot != NONE && slot != BENCH_MADE) || g.crafts.benches[b].out.is_empty() {
+                return 0u64
+            }
+            if dry { least(Bag.of(g.crafts.benches[b].out).count(id), amount) } else { g.crafts.benches[b].take_made(id, amount) }
+        },
+        .Litho | .Etcher | .Deposition | .MaskWriter => {
+            if slot != NONE {
+                let done: Vec<Stack> = g.fab_holds(node).0
+                if slot >= done.len() || done[slot].item != id {
+                    return 0u64
+                }
+            }
+            g.fab_pull(node, id, amount, dry)
+        },
+        .Burner => {
+            // Fuel is not given back, but what is left of it is.
+            if id != g.graph.nodes[node].fuel_item || g.fuel_ticks(id) > 0u64 {
+                return 0u64
+            }
+            let sub: u64 = least(amount, g.graph.nodes[node].fuel_count)
+            if !dry && sub > 0u64 {
+                g.graph.nodes[node].fuel_count = g.graph.nodes[node].fuel_count - sub
+                if g.graph.nodes[node].fuel_count == 0u64 {
+                    g.graph.nodes[node].fuel_item = 0u64
+                }
+            }
+            sub
+        },
+        // What waits in a Provider belongs to the network.
+        _ => 0u64,
+    }
+}
+
+/// True when the cell `id` is the one that the game knows as `item` with the data `meta`.
+priv fn Grid.cell_is(g: Grid, id: u64, item: u64, meta: u32) -> bool {
+    let .Some(at) = g.cell_of.lookup(id) else { return false }
+    let want: u32 = if g.cells[at].is_blank() { 0u32 } else { Carried { what: CARRY_CELL, id }.meta() }
+    g.cells[at].item() == item && want == meta
+}
+
+/// True while the Spatial IO Port at `node` is moving a piece of the world.
+priv fn Grid.is_hauling(g: Grid, node: u64) -> bool {
+    if g.reach.spatial.haul is .Some(j) { j.port == g.graph.nodes[node].pos } else { false }
+}
+
+/// Puts a spatial cell into the port at `node`.
+priv fn Grid.jar_put(mut g: Grid, node: u64, item: u64, meta: u32, dry: bool) -> u64 {
+    let tier: u8 = jar_tier(item)
+    let pos: Pos = g.graph.nodes[node].pos
+    if tier == 0u8 || g.is_hauling(node) {
+        return 0u64
+    }
+    let at: u64 = g.reach.spatial.berth(pos)
+    if g.reach.spatial.berths[at].tier != 0u8 {
+        return 0u64
+    }
+    let piece: u64 = 0u64
+    if meta != 0u32 {
+        let .Some(c) = carried_by(meta.to_u64()) else { return 0u64 }
+        // A cell whose piece is gone, or is in another port, is left to the player to sort out.
+        if c.what != CARRY_JAR || g.reach.spatial.piece_at(c.id) == NONE {
+            return 0u64
+        }
+        for b in g.reach.spatial.berths {
+            if b.piece == c.id {
+                return 0u64
+            }
+        }
+        piece = c.id
+    }
+    if !dry {
+        g.reach.spatial.berths[at].tier = tier
+        g.reach.spatial.berths[at].piece = piece
+        g.reach.spatial.berths[at].turn = 0u8
+        g.reach.spatial.berths[at].aimed = false
+        g.graph.nodes[node].spent = false
+    }
+    1u64
+}
+
+/// Leaves something in the Provider at `node` for its network: a machine beside it pushes out what
+/// it made. It counts as the result that the Provider waits for.
+priv fn Grid.return_put(mut g: Grid, node: u64, stuff: Stuff, id: u64, amount: u64, dry: bool) -> u64 {
+    let .Some(s) = g.crafts.supply_of.lookup(g.graph.nodes[node].pos) else { return 0u64 }
+    if id == 0u64 {
+        return 0u64
+    }
+    let have: u64 = g.crafts.supplies[s].back.count(id)
+    if have == 0u64 && g.crafts.supplies[s].back.stacks.len() >= RETURN_KINDS {
+        return 0u64
+    }
+    let add: u64 = least(amount, minus(if stuff == Stuff.Fluids { RETURN_FLUID } else { RETURN_ITEMS }, have))
+    if add > 0u64 && !dry {
+        if stuff == Stuff.Fluids {
+            g.fluids.insert(id, true)
+        }
+        g.crafts.supplies[s].back.add(id, add)
+        let _: u64 = g.crafts.supplies[s].came_back(id, add)
+    }
+    add
+}
+
+// ---------------------------------------------------------------- the ports
+
+/// Opens a port wherever hoppers and pipes can reach something, and closes those whose block is
+/// gone.
+pub fn Grid.run_wharves(mut g: Grid) needs { marrow.WorldWrite } {
+    if g.wharves_at == g.graph.version {
+        return
+    }
+    g.wharves_at = g.graph.version
+    let had: Map<Wharf, bool> = Map.new<Wharf, bool>()
+    for w in g.wharves {
+        had.insert(w, true)
+    }
+    let kept: Vec<Wharf> = Vec.new<Wharf>()
+    for n in g.graph.nodes {
+        if !n.kind.has_nooks() {
+            continue
+        }
+        for fluids in [false, true] {
+            let w: Wharf = Wharf { pos: n.pos, fluids }
+            if (!fluids || n.kind.has_tanks()) && (had.remove(w) is .Some(_) || w.open()) {
+                kept.push(w)
+            }
+        }
+    }
+    for w in g.wharves {
+        if had.contains(w) {
+            w.close()
+        }
+    }
+    g.wharves = move kept
+}
+
+/// The side the game knows it by.
+priv fn Wharf.face(w: Wharf) -> u8 {
+    if w.pos.side == SIDE_WHOLE { prim.FACE_NONE } else { w.pos.side }
+}
+
+priv fn Wharf.domain(w: Wharf) -> u64 {
+    port_domain(if w.fluids { Stuff.Fluids } else { Stuff.Items })
+}
+
+priv fn Wharf.open(w: Wharf) -> bool needs { marrow.WorldWrite } {
+    let access: u8 = marrow.PORT_ACCESS_INSERT | marrow.PORT_ACCESS_EXTRACT
+    let p: Pos = w.pos
+    marrow.WorldWrite.port_register(p.dim, p.x, p.y, p.z, w.face(), w.domain(), access, 1i64 << 40i64)
+        && marrow.WorldWrite.port_set_flags(p.dim, p.x, p.y, p.z, w.face(), w.domain(), marrow.PORT_FLAG_DYNAMIC)
+}
+
+priv fn Wharf.close(w: Wharf) needs { marrow.WorldWrite } {
+    let p: Pos = w.pos
+    let _: bool = marrow.WorldWrite.port_unregister(p.dim, p.x, p.y, p.z, w.face(), w.domain())
+}
+
+/// Answers one question of a hopper or a pipe, or carries out one move of theirs. Returns true when
+/// something moved.
+pub fn Grid.answer(mut g: Grid, q: marrow.PortIoRequest) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let stuff: Stuff = if q.domain == marrow.PORT_DOMAIN_FLUID { Stuff.Fluids } else { Stuff.Items }
+    let pos: Pos = Pos.at(q.dim, q.x, q.y, q.z)
+    let .Some(node) = g.graph.nook_at(pos, q.query_face) else {
+        let _: bool = marrow.port_io_reply_amount(0i64)
+        return false
+    }
+    if q.op == marrow.PORT_IO_OP_QUERY {
+        let all: Vec<Nook> = g.nooks(node, q.query_face, stuff)
+        let page: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
+        let first: u64 = q.slot_start.to_u64()
+        for i in first..least(first + least(to_count(q.amount), marrow.PORT_IO_MAX_SLOTS), all.len()) {
+            page.push(marrow.PortSlotView {
+                resource_hash: all[i].item, amount: to_units(stuff, all[i].count), capacity: to_units(stuff, all[i].most), meta_id: all[i].meta, flags: 0u32,
+            })
+        }
+        let _: bool = marrow.port_io_reply_slots(all.len().to_u32(), page)
+        return false
+    }
+    // Only whole thousandths of a bucket move.
+    let amount: u64 = from_units(stuff, q.amount)
+    let moved: u64 = if q.op == marrow.PORT_IO_OP_INSERT {
+        g.nook_put(node, q.query_face, stuff, q.resource_hash, q.meta_id, amount, q.simulate)
+    } else {
+        let slot: u64 = if q.slot_start == marrow.PORT_IO_SLOT_ANY { NONE } else { q.slot_start.to_u64() }
+        g.nook_pull(node, q.query_face, stuff, slot, Real { item: q.resource_hash, meta: q.meta_id }, g.number(q.resource_hash, q.meta_id), amount, q.simulate)
+    }
+    let _: bool = marrow.port_io_reply_amount(to_units(stuff, moved))
+    moved > 0u64 && !q.simulate
+}

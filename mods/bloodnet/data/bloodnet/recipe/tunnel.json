@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    " I ",
+    "ILI",
+    "FFF"
+  ],
+  "key": {
+    "I": "minecraft:iron_ingot",
+    "L": "bloodnet:circuit_processor",
+    "F": "bloodnet:filament"
+  },
+  "result": {
+    "id": "bloodnet:tunnel",
+    "count": 1
+  }
+}

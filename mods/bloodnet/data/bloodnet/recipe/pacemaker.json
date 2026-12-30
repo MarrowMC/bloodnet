@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "FAF",
+    "ALA",
+    "FAF"
+  ],
+  "key": {
+    "F": "bloodnet:filament",
+    "A": "minecraft:amethyst_shard",
+    "L": "bloodnet:circuit_power"
+  },
+  "result": {
+    "id": "bloodnet:pacemaker",
+    "count": 1
+  }
+}

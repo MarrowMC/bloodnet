@@ -1,0 +1,54 @@
+namespace bloodnet
+
+priv fn gated(when: When) -> Node {
+    let n: Node = Node.new(Pos.at(0i32, 0i32, 64i32, 0i32).on(FACE_UP), Kind.Intake)
+    n.set_cards(Upgrade.Redstone, 1u64)
+    n.gate.set(when)
+    n
+}
+
+test "a Redstone Card lets a device work with a signal or without one" {
+    let with: Node = gated(When.WithSignal)
+    let without: Node = gated(When.WithoutSignal)
+    // Before anybody looked, neither works.
+    assert with.is_shut() && without.is_shut() && !gated(When.Always).is_shut()
+    assert with.gate.hear(true) && !without.gate.hear(true)
+    assert !with.is_shut() && without.is_shut()
+    assert !with.gate.hear(false) && without.gate.hear(false)
+    assert with.is_shut() && !without.is_shut()
+    // Without the card the setting does nothing.
+    with.set_cards(Upgrade.Redstone, 0u64)
+    assert !with.is_shut()
+}
+
+test "a pulse counts when the signal comes on, not when it was on already" {
+    let n: Node = gated(When.OncePerPulse)
+    assert !n.gate.hear(true) && n.is_shut()
+    assert !n.gate.hear(false) && n.gate.hear(true) && !n.is_shut()
+    // It is good until the device has worked, however long the signal stays.
+    assert !n.gate.hear(false) && !n.is_shut()
+    n.gate.pulsed = false
+    assert n.is_shut() && !n.gate.hear(false) && n.gate.hear(true)
+    n.gate.set(When.OncePerPulse)
+    assert n.is_shut() && !n.gate.hear(true) && n.is_shut()
+}
+
+test "when a bus works, and a pulse it still has to work for, are in the save" {
+    let g: Grid = Grid.new()
+    let at: Pos = Pos.at(0i32, 0i32, 64i32, 0i32)
+    assert g.place(at, Kind.Capillary) && g.place(at.on(FACE_UP), Kind.Intake)
+    let node: u64 = g.graph.find(at.on(FACE_UP)) ?? NONE
+    g.graph.nodes[node].set_cards(Upgrade.Redstone, 1u64)
+    g.graph.nodes[node].gate.set(When.OncePerPulse)
+    assert !g.graph.nodes[node].gate.hear(false) && g.graph.nodes[node].gate.hear(true)
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    let n: Node = back.graph.nodes[back.graph.find(at.on(FACE_UP)) ?? NONE]
+    assert n.upgrades.has(Upgrade.Redstone) && n.gate.when == When.OncePerPulse && !n.is_shut()
+}
+
+test "every setting for redstone keeps its number" {
+    for w in all_whens() {
+        assert When.from_code(w.code()) == w
+    }
+    assert When.from_code(77u8) == When.Always
+}

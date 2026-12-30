@@ -1,0 +1,152 @@
+namespace bloodnet
+
+// The "+" of a recipe viewer. Marrow's viewer sends one message for it, naming the recipe by its
+// place in Marrow's table of recipes, and leaves the rest to the mod whose screen is open. The
+// squares of our terminals only show items, so filling them moves nothing.
+
+/// The most messages read in one go.
+priv const ASKS_MAX: u64 = 8u64
+
+/// The one of `list` to put in a square: what the network has most of or, with `making` set, what
+/// it can craft before that. The first one when it has none.
+pub fn Grid.fitting(g: Grid, state: u64, list: Vec<u64>, craft: Map<u64, bool>, making: bool) -> u64 {
+    let best: u64 = 0u64
+    let best_rank: (bool, u64, bool) = (false, 0u64, false)
+    for item in list {
+        let have: u64 = if state == NONE { 0u64 } else { g.states[state].ledger.available(item, false) }
+        let made: bool = craft.contains(item)
+        let rank: (bool, u64, bool) = (making && made, have, made)
+        let more: bool = if rank.0 != best_rank.0 { rank.0 } else if rank.1 != best_rank.1 { rank.1 > best_rank.1 } else { rank.2 && !best_rank.2 }
+        if best == 0u64 || more {
+            best = item
+            best_rank = rank
+        }
+    }
+    best
+}
+
+/// The nine squares of a crafting recipe, with one item picked for each.
+pub fn Recipe.on_grid(r: Recipe, picks: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>(GRID_SLOTS, 0u64)
+    let wide: u64 = if r.wide == 0u64 { 3u64 } else { r.wide }
+    for i in 0u64..picks.len() {
+        let at: u64 = i / wide * 3u64 + i % wide
+        if at < GRID_SLOTS {
+            out[at] = picks[i]
+        }
+    }
+    out
+}
+
+/// Puts recipe `r` in the squares of the open terminal. False when it has no place for it.
+pub fn Live.lay_recipe(mut live: Live, kind: PatternKind, r: Recipe) -> bool {
+    let desk: bool = live.screen == .PatternDesk
+    if !desk && !(live.screen == .CraftDesk && kind == .Crafting) {
+        return false
+    }
+    if kind == .Crafting && r.slots.len() > GRID_SLOTS || r.slots.len() > PROCESS_INPUTS {
+        return false
+    }
+    let state: u64 = live.screen_state()
+    let craft: Map<u64, bool> = if state == NONE { Map.new<u64, bool>() } else { live.grid.craftables(state) }
+    let picks: Vec<u64> = Vec.new<u64>()
+    for list in r.slots {
+        picks.push(live.grid.fitting(state, list, craft, desk))
+    }
+    if !desk {
+        live.craft.table = r.on_grid(picks)
+        live.craft.table_stale = true
+        return true
+    }
+    live.craft.clear_draft()
+    live.craft.mode = kind
+    match kind {
+        .Crafting => {
+            live.craft.grid = r.on_grid(picks)
+        }
+        .Stonecutting => {
+            live.craft.cut_from = picks[0u64]
+            live.craft.cut_to = r.gives.item
+        }
+        .Smithing => {
+            live.craft.smith = move picks
+        }
+        .Processing => {
+            let used: u64 = 0u64
+            for item in picks {
+                if item != 0u64 {
+                    live.craft.inputs[used] = Stack { item, count: 1u64 }
+                    used = used + 1u64
+                }
+            }
+            live.craft.outputs[0u64] = r.gives
+        }
+    }
+    true
+}
+
+/// If two numbers stand for the same player. A screen that a key opened has the number that always
+/// means the player at this computer; messages come with the player's own.
+priv fn same_player(a: u32, b: u32) -> bool needs { marrow.WorldRead } {
+    if a == b {
+        return true
+    }
+    let .Some(who) = marrow.WorldRead.player_uuid(a) else { return false }
+    marrow.WorldRead.player_uuid(b) == .Some(who)
+}
+
+/// Answers one message of a recipe viewer.
+priv fn Live.answer_viewer(mut live: Live, ask: net.JeiTransferC2sV2) -> net.JeiTransferStatus needs { marrow.Core } {
+    if ask.screen_id != 0u32 && live.host_id != 0u32 && ask.screen_id != live.host_id {
+        return .StaleRevision
+    }
+    // Read anew each time: a reload of the data packs gives the recipes other numbers.
+    let raw: Vec<u8> = from_hex(marrow.Core.cfg_get_str(BOOK_KEY, ""))
+    let .Some((kind, r)) = recipe_numbered(raw.view_of(), ask.recipe_id.to_u64()) else { return .InvalidRequest }
+    if live.lay_recipe(kind, r) { .Ok } else { .InvalidTarget }
+}
+
+/// Fills the open terminal with the recipes a viewer asks for. Only while a screen of ours is
+/// open: the same messages are there for the screens of other mods.
+pub fn Live.hear_viewer(mut live: Live) needs { marrow.Core, marrow.Net, marrow.WorldRead } {
+    if live.screen == .Closed || !live.host_open {
+        return
+    }
+    let line: u64 = marrow.channel_hash("marrow:recipe_transfer")
+    let buf: [u8; 64] = [0u8; 64]
+    let read: u64 = 0u64
+    while read < ASKS_MAX {
+        read = read + 1u64
+        let .Some((from, len)) = marrow.Net.recv(line, mut buf) else { return }
+        if len.to_u64() > buf.len() {
+            continue
+        }
+        let r: net.BitReader = net.BitReader.new(buf[0u64..len.to_u64()])
+        let told: Result<net.JeiTransferC2sV2, net.NetError> = try {
+            net.decode_jei_transfer_c2s_compat(mut r)?
+        }
+        let .Ok(ask) = told else { continue }
+        if !same_player(from, live.screen_player) {
+            continue
+        }
+        let status: net.JeiTransferStatus = live.answer_viewer(ask)
+        let reply: net.JeiTransferResultS2c = net.JeiTransferResultS2c {
+            player_entity_id: ask.player_entity_id
+            screen_id: ask.screen_id
+            screen_rev: ask.screen_rev
+            recipe_id: ask.recipe_id
+            status
+            mode: ask.mode
+            changed: status == .Ok
+            craft_count: 0u32
+            dirty_count: 0u32
+            missing_mask: 0u64
+            ghost_mask: 0u64
+            missing_count: 0u8
+        }
+        let w: net.BitWriter = net.BitWriter.new()
+        net.encode_jei_transfer_result_s2c(reply, mut w)
+        let out: Vec<u8> = net.BitWriter.finish(move w)
+        let _: bool = marrow.Net.send_player(from, line, out.view_of())
+    }
+}

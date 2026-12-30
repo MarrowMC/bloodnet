@@ -1,0 +1,184 @@
+namespace bloodnet
+
+// The Spatial IO Port's screen. It stands at the side, so that the place where the piece will
+// land can be seen next to it.
+
+priv const SPATIAL_W: f32 = 178.0f32
+priv const SPATIAL_H: f32 = 206.0f32
+/// Room for the picture, in pixels.
+priv const PICTURE_SIDE: f32 = 86.0f32
+
+/// The box that the port's network frames, and what is wrong with it, in a word.
+priv fn frame_text(f: PylonFrame) -> str {
+    match f.fault {
+        .None => "Pylons frame ${f.inner.w} x ${f.inner.h} x ${f.inner.d}",
+        .Missing => "No pylons",
+        _ => "The pylons frame no box",
+    }
+}
+
+priv fn Phase.text(p: Phase) -> str {
+    match p {
+        .Looking => "Looking at the place",
+        .Writing => "Writing down what will happen",
+        .Turning => "Turning",
+        .Copying => "Copying",
+        .Comparing => "Comparing the copy",
+        .Storing => "Storing the copy",
+        .Waiting => "Step out of the box, please",
+        .Clearing => "Clearing the box",
+        .Settling => "Waiting for the game to save it",
+        .Undoing => "Putting everything back",
+    }
+}
+
+priv fn port_action(mut live: Live, kind: u8, slot: u64, one: bool) {
+    live.actions.push(UiAction { kind, slot, item: 0u64, one, left: 0u64, age: 0u64 })
+}
+
+/// Draws the picture of a piece in the middle of a box, as large as it fits in whole pixels.
+priv fn draw_sketch(s: Sketch, x: f32, y: f32, side: f32) needs { marrow.Ui } {
+    let most: f32 = s.w.to_f32().max(s.h.to_f32())
+    let unit: f32 = (side / most).floor().max(1.0f32)
+    let ox: f32 = (x + (side - s.w.to_f32() * unit) * 0.5f32).floor()
+    let oy: f32 = (y + (side - s.h.to_f32() * unit) * 0.5f32).floor()
+    for d in s.dabs {
+        ui_rect(ox + d.x.to_f32() * unit, oy + d.y.to_f32() * unit, d.w.to_f32() * unit, d.h.to_f32() * unit, d.rgba)
+    }
+}
+
+/// Draws the screen of a Spatial IO Port.
+pub fn draw_spatial_port(mut live: Live) needs { marrow.Ui, marrow.WorldRead } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else {
+        live.want_close = true
+        return
+    }
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    let at: u64 = live.grid.reach.spatial.berth_at(live.screen_pos)
+    let b: Berth = if at == NONE { Berth.empty(live.screen_pos) } else { live.grid.reach.spatial.berths[at] }
+    // With a cell in it there is no inventory to show, and it moves out of the way of the landing place.
+    let bag: bool = b.tier == 0u8 && live.grid.reach.spatial.haul is .None
+    let ox: f32 = if bag { game_left(vw) - (SPATIAL_W - GAME_W) * 0.5f32 } else if vw > SPATIAL_W * 2.0f32 { 10.0f32 } else { 0.0f32 }
+    let oy: f32 = kit_vanilla.snap_px(if vh > SPATIAL_H { (vh - SPATIAL_H) * 0.5f32 } else { 0.0f32 })
+    kit_vanilla.container_panel_sdk(th, "bloodnet.port", "Spatial IO Port", marrow.rect(ox, oy, SPATIAL_W, SPATIAL_H))
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.close", "Done", true, marrow.rect(ox + SPATIAL_W - 46.0f32, oy + 3.0f32, 38.0f32, 13.0f32)) {
+        live.want_close = true
+    }
+    let x: f32 = ox + 8.0f32
+    let wide: f32 = SPATIAL_W - 16.0f32
+    let frame: PylonFrame = live.grid.graph.frame(live.grid.graph.nodes[node].net)
+    // The cell, and what is in it.
+    let cell: marrow.ItemView = if b.tier == 0u8 { marrow.item_view_empty() } else { ui_item(id_of(jar_path(b.tier)), 1u64) }
+    let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "bloodnet.port.cell", cell, marrow.SLOT_FLAG_DARK, marrow.rect(x, oy + 20.0f32, 18.0f32, 18.0f32))
+    if b.tier != 0u8 && !(act is .None) {
+        port_action(mut live, ACT_JAR_OUT, 0u64, false)
+    }
+    let piece: u64 = live.grid.reach.spatial.piece_at(b.piece)
+    let title: str = if b.tier == 0u8 { "No spatial cell" } else { "Spatial cell, ${jar_side(b.tier)} a side" }
+    let holds: str = if b.tier == 0u8 { "Click one below to put it in" } else if piece == NONE { "Empty" } else { live.grid.reach.spatial.pieces[piece].text(b.turn) }
+    ui_text("bloodnet.port.tier", title, x + 23.0f32, oy + 20.0f32, UI_TEXT)
+    ui_text("bloodnet.port.holds", ui_fit(holds, wide - 23.0f32), x + 23.0f32, oy + 30.0f32, UI_DIM)
+    if live.grid.reach.spatial.haul is .Some(j) {
+        draw_haul(live, j.port == live.screen_pos, j.phase, j.progress(), x, oy + 44.0f32, wide)
+        return
+    }
+    if b.tier == 0u8 {
+        let _: f32 = ui_paragraph("bloodnet.port.about", "A port lifts what is inside the Spatial Pylons of its network into a spatial cell, and sets it down again elsewhere.", x, oy + 44.0f32, wide, 4u64, UI_DIM)
+        ui_text("bloodnet.port.frame", frame_text(frame), x, oy + 90.0f32, if frame.fault == FrameFault.None { UI_OK } else { UI_WARN })
+        let (slot, pick): (i32, marrow.SlotAction) = kit_vanilla.mc_player_inventory_sdk(th, x, oy + 110.0f32, live.show_slots(live.inv))
+        if slot >= 0i32 && !(pick is .None) && slot.to_u64() < live.inv.len() {
+            if jar_tier(live.inv[slot.to_u64()].item) != 0u8 {
+                port_action(mut live, ACT_JAR_IN, slot.to_u64(), false)
+            }
+        }
+        return
+    }
+    let y: f32 = oy + 42.0f32
+    let right: f32 = x + PICTURE_SIDE + 6.0f32
+    let rest: f32 = wide - PICTURE_SIDE - 6.0f32
+    marrow.Ui.surface(marrow.rect(x, y, PICTURE_SIDE, PICTURE_SIDE), ui_fill(UI_WELL, UI_LINE))
+    let what: Errand = if piece == NONE { Errand.Lift } else { Errand.Lay }
+    let fault: Option<str> = live.grid.errand_fault(node, at, frame, what)
+    if piece != NONE {
+        let v: u64 = live.view_of(b.piece, b.turn)
+        if v != NONE {
+            draw_sketch(live.reach.jar.views[v].sketch, x + 1.0f32, y + 1.0f32, PICTURE_SIDE - 2.0f32)
+        }
+        // Which way it lies and where it lands.
+        if kit_vanilla.mc_button_sdk(th, "bloodnet.port.turn", "Turn", true, marrow.rect(right, y, rest, 14.0f32)) {
+            port_action(mut live, ACT_JAR_TURN, 0u64, false)
+        }
+        ui_text("bloodnet.port.move", if live.shift { "Move by 8" } else { "Move by 1" }, right, y + 20.0f32, UI_DIM)
+        // A compass, with up and down next to it.
+        for (face, name, left, down, w) in [
+            (FACE_NORTH, "N", 12.0f32, 0.0f32, 13.0f32), (FACE_WEST, "W", 0.0f32, 12.0f32, 13.0f32),
+            (FACE_EAST, "E", 24.0f32, 12.0f32, 13.0f32), (FACE_SOUTH, "S", 12.0f32, 24.0f32, 13.0f32),
+            (FACE_UP, "Up", 39.0f32, 4.0f32, 31.0f32), (FACE_DOWN, "Down", 39.0f32, 20.0f32, 31.0f32),
+        ] {
+            if kit_vanilla.mc_button_sdk(th, "bloodnet.port.move.${face}", name, true, marrow.rect(right + left, y + 29.0f32 + down, w, 13.0f32)) {
+                port_action(mut live, ACT_JAR_NUDGE, face.to_u64(), !live.shift)
+            }
+        }
+        if live.grid.reach.spatial.pieces[piece].beasts {
+            ui_text("bloodnet.port.beasts", "With animals", x + 4.0f32, y + PICTURE_SIDE - 11.0f32, UI_DIM)
+        }
+        ui_text("bloodnet.port.at", "Lands at", right, y + 69.0f32, UI_DIM)
+        ui_text("bloodnet.port.corner", ui_fit("${b.corner.x} ${b.corner.y} ${b.corner.z}", rest), right, y + 79.0f32, UI_TEXT)
+    } else {
+        ui_text("bloodnet.port.nothing", "Empty", x + (PICTURE_SIDE - ui_text_w("Empty")) * 0.5f32, y + 40.0f32, UI_DIM)
+        ui_text("bloodnet.port.p1", "Pylons", right, y, UI_DIM)
+        if frame.fault == FrameFault.None {
+            ui_text("bloodnet.port.p2", "${frame.inner.w} x ${frame.inner.h} x ${frame.inner.d}", right, y + 10.0f32, UI_TEXT)
+            ui_text("bloodnet.port.p3", "${frame.pylons} of ${frame.wanted}", right, y + 24.0f32, UI_DIM)
+            ui_bar(marrow.rect(right, y + 35.0f32, rest, 4.0f32), frame.efficiency(), 1000u64, UI_ACCENT)
+            ui_text("bloodnet.port.p4", "Efficiency", right, y + 43.0f32, UI_DIM)
+            ui_text("bloodnet.port.p5", percent(frame.efficiency()), right, y + 53.0f32, UI_TEXT)
+        } else {
+            ui_text("bloodnet.port.p2", "No box yet", right, y + 10.0f32, UI_WARN)
+        }
+    }
+    let net: u64 = live.grid.graph.nets[live.grid.graph.nodes[node].net].state
+    let ready: bool = piece != NONE || frame.fault == FrameFault.None
+    let line: f32 = y + PICTURE_SIDE + 5.0f32
+    if ready {
+        ui_text("bloodnet.port.cost", "Takes ${bu(live.grid.errand_cost(b, frame, what))} BU", x, line, UI_TEXT)
+        if !live.grid.endless(net) {
+            ui_text_right("bloodnet.port.have", "of ${bu(live.grid.energy_of(net))}", x + wide, line, UI_DIM)
+        }
+    }
+    // What to do, and what keeps it from being done.
+    let why: Option<str> = if fault is .Some { fault } else if what == Errand.Lay { live.spot_fault(at) } else { .None }
+    let looking: bool = live.reach.jar.look is .Some
+    let go: f32 = line + 11.0f32
+    let half: f32 = (wide - 4.0f32) * 0.5f32
+    if piece == NONE {
+        if kit_vanilla.mc_button_sdk(th, "bloodnet.port.lift", if looking { "Looking..." } else { "Lift" }, why is .None && !looking, marrow.rect(x, go, wide, 15.0f32)) {
+            port_action(mut live, ACT_JAR_GO, 0u64, false)
+        }
+    } else {
+        if kit_vanilla.mc_button_sdk(th, "bloodnet.port.lay", "Set down", why is .None && !looking, marrow.rect(x, go, half, 15.0f32)) {
+            port_action(mut live, ACT_JAR_GO, 1u64, false)
+        }
+        let swap: bool = live.grid.errand_fault(node, at, frame, Errand.Swap) is .None && !looking
+        if kit_vanilla.mc_button_sdk(th, "bloodnet.port.swap", if looking { "Looking..." } else { "Swap" }, swap, marrow.rect(x + half + 4.0f32, go, half, 15.0f32)) {
+            port_action(mut live, ACT_JAR_GO, 2u64, false)
+        }
+    }
+    // That the last move went well gives way to what keeps the next one from being done.
+    let said: bool = live.reach.jar.note != "" && live.reach.jar.note_at == live.screen_pos && (live.reach.jar.note_bad || why is .None)
+    let text: str = if said { live.reach.jar.note.clone() } else if why is .Some(w) { w.clone() } else if piece == NONE { "Ready to lift what is inside the pylons." } else { "Ready to set it down where the green box is." }
+    let color: u32 = if said && !live.reach.jar.note_bad { UI_OK } else if said || why is .Some { UI_BAD } else { UI_DIM }
+    let _: f32 = ui_paragraph("bloodnet.port.status", text, x, go + 19.0f32, wide, 3u64, color)
+}
+
+/// What the screen shows while something is being moved.
+priv fn draw_haul(live: Live, here: bool, phase: Phase, progress: u64, x: f32, y: f32, wide: f32) needs { marrow.Ui } {
+    if !here {
+        let _: f32 = ui_paragraph("bloodnet.port.other", "Another Spatial IO Port is moving a piece. There can only be one at a time.", x, y, wide, 3u64, UI_WARN)
+        return
+    }
+    ui_text("bloodnet.port.phase", phase.text(), x, y, if phase is .Waiting | .Undoing { UI_WARN } else { UI_TEXT })
+    ui_bar(marrow.rect(x, y + 12.0f32, wide, 4.0f32), progress, 1000u64, UI_ACCENT)
+    let _: f32 = ui_paragraph("bloodnet.port.moving", "Nothing is cleared before its copy is compared and saved. If the game stops now, it goes on or goes back when the world is loaded again.", x, y + 22.0f32, wide, 5u64, UI_DIM)
+}

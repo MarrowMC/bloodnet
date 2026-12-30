@@ -1,0 +1,643 @@
+namespace bloodnet
+
+// Cables grow an arm towards every bloodnet block they touch, and machines grow a hookup. Screens
+// hang on the face they were placed against. The blocks of a Controller join into one and show how
+// their network does. The game keeps one block state per combination, and a mod can only pick one
+// by its number. The game says where the states of each block start, see `state_starts`, and this
+// file works out the rest.
+//
+// Each block's states follow each other: properties in name order, the first changing slowest,
+// `true` before `false`. A facing runs north, east, south, west, up, down, or north, south, west,
+// east for a block that only turns four ways. A Controller's two properties `active` and `alarm`
+// come before its sides, so it has the same run of states four times, once for each `Mood`. A Pattern
+// Provider has seven such runs: for all sides, and for each side that it can work with alone. A block of a
+// crafting CPU has `active` only, and so two runs: lit and dark. A machine of a fabrication line has `active`,
+// `front`, `left` and `right`, in this order.
+
+/// Where the numbers start for blocks the game has not been asked about, as in tests.
+pub const ASSUMED_START: u32 = 30000u32
+
+/// The face each link property stands for, in the order of `link_props()`.
+pub fn link_faces() -> Vec<u8> {
+    [FACE_DOWN, FACE_EAST, FACE_NORTH, FACE_SOUTH, FACE_UP, FACE_WEST]
+}
+
+/// How many states the game keeps for a block with this look.
+pub fn look_states(look: BlockLook) -> u32 {
+    if look.state == LOOK_FACING {
+        return 6u32
+    }
+    if look.state == LOOK_TURNED {
+        return 4u32
+    }
+    if look.state == LOOK_LINE {
+        return LINE_STATES
+    }
+    if !look.grows() {
+        return 1u32
+    }
+    let n: u32 = look.runs()
+    let i: u8 = 0u8
+    while i < 6u8 {
+        if (look.sides & (1u8 << i)) != 0u8 {
+            n = n * 2u32
+        }
+        i += 1u8
+    }
+    n
+}
+
+/// States of a machine of a fabrication line: lit or not, four fronts, joined on the left, on the right.
+pub const LINE_STATES: u32 = 32u32
+
+/// Which of its states such a machine shows. Marrow lists `true` before `false` and the fronts north, south,
+/// west, east.
+pub fn line_state_index(lit: bool, front: u8, left: bool, right: bool) -> u32 {
+    let turn: u32 = match front {
+        FACE_SOUTH => 1u32,
+        FACE_WEST => 2u32,
+        FACE_EAST => 3u32,
+        _ => 0u32,
+    }
+    (if lit { 0u32 } else { 16u32 }) + turn * 4u32 + (if left { 0u32 } else { 2u32 }) + (if right { 0u32 } else { 1u32 })
+}
+
+/// What the state `index` of such a machine shows: whether it is lit, its front, and whether it is joined on the
+/// left and on the right.
+pub fn line_state_parts(index: u32) -> (bool, u8, bool, bool) {
+    (index < 16u32, turn_faces()[(index / 4u32 % 4u32).to_u64()], index % 4u32 < 2u32, index % 2u32 == 0u32)
+}
+
+/// True when the block grows a part towards the blocks beside it.
+pub fn BlockLook.grows(look: BlockLook) -> bool {
+    look.state is LOOK_LINKS | LOOK_CORE | LOOK_AIMED | LOOK_CPU
+}
+
+/// How many times such a block has the states for its parts.
+pub fn BlockLook.runs(look: BlockLook) -> u32 {
+    if look.state == LOOK_CORE { MOODS } else if look.state == LOOK_AIMED { AIMS } else if look.state == LOOK_CPU { CPU_RUNS } else { 1u32 }
+}
+
+/// The faces in `faces`, one bit per face index, as link properties.
+pub fn sides_of(faces: u8) -> u8 {
+    let order: Vec<u8> = link_faces()
+    let sides: u8 = 0u8
+    for i in 0u64..6u64 {
+        if (faces & (1u8 << order[i])) != 0u8 {
+            sides = sides | (1u8 << i.to_u8())
+        }
+    }
+    sides
+}
+
+/// How the network of a Controller does, by the number of the run of states that shows it.
+pub const MOODS: u32 = 4u32
+/// The network cannot run with a Controller built like this.
+pub const MOOD_FAULT: u32 = 0u32
+pub const MOOD_RUNNING: u32 = 1u32
+/// Without power. Nothing uses the number in between.
+pub const MOOD_DARK: u32 = 3u32
+
+/// How many runs of states a block has that works with all of its sides, the first run, or with just
+/// one: then its run follows the number of that face.
+pub const AIMS: u32 = 7u32
+/// The runs of states of a block of a crafting CPU: lit in a finished one that has energy, else dark.
+pub const CPU_RUNS: u32 = 2u32
+pub const CPU_LIT: u32 = 0u32
+pub const CPU_DARK: u32 = 1u32
+
+/// Where the states of one block that grows parts start, and the sides it can link on.
+@derive(Copy)
+pub struct ShapeBase {
+    /// The game's number for the state that shows a part on every side.
+    pub first: u32
+    /// One bit per side the block can link on, in `link_props()` order.
+    pub sides: u8
+    /// How many runs of those states there are: `MOODS` for a Controller, `CPU_RUNS` in a CPU, `AIMS` for a
+    /// Provider.
+    pub runs: u32 = 1u32
+}
+
+/// The last of the block's states.
+pub fn ShapeBase.last(b: ShapeBase) -> u32 {
+    b.state(0u8) + (b.runs - 1u32) * b.span()
+}
+
+/// The game's number for the state a new block has.
+pub fn ShapeBase.fresh(b: ShapeBase) -> u32 {
+    if b.runs == AIMS { b.state(0u8) } else { b.last() }
+}
+
+/// The states in one run.
+pub fn ShapeBase.span(b: ShapeBase) -> u32 {
+    b.state(0u8) + 1u32 - b.first
+}
+
+/// The game's number for the state that shows a part on exactly the sides in `mask`.
+pub fn ShapeBase.state(b: ShapeBase, mask: u8) -> u32 {
+    let index: u32 = 0u32
+    let i: u8 = 0u8
+    while i < 6u8 {
+        let bit: u8 = 1u8 << i
+        if (b.sides & bit) != 0u8 {
+            index = index * 2u32 + (if (mask & bit) != 0u8 { 0u32 } else { 1u32 })
+        }
+        i += 1u8
+    }
+    b.first + index
+}
+
+/// Where a facing sits among the six states of a block that mounts on a face.
+pub fn facing_index(face: u8) -> u32 {
+    if face == FACE_NORTH {
+        0u32
+    } else if face == FACE_EAST {
+        1u32
+    } else if face == FACE_SOUTH {
+        2u32
+    } else if face == FACE_WEST {
+        3u32
+    } else if face == FACE_UP {
+        4u32
+    } else {
+        5u32
+    }
+}
+
+/// True when `state` is one of this block's own states.
+pub fn ShapeBase.holds(b: ShapeBase, state: u32) -> bool {
+    state >= b.first && state <= b.last()
+}
+
+/// The state numbers of every bloodnet block that changes shape.
+pub struct Shapes {
+    /// Blocks that grow parts.
+    pub bases: Map<Ware, ShapeBase>
+    /// The number of the north-facing state of each block that mounts on a face.
+    pub mounts: Map<Ware, u32>
+    /// The number of the north-facing state of each block that turns to the player, by `Kind.code()`.
+    pub turns: Map<u8, u32>
+    /// The number of the first state of each machine of a fabrication line, by `Kind.code()`.
+    pub rows: Map<u8, u32>
+    /// The first state of the block that stands in for a cable with parts, by its set of faces, and
+    /// of the one for a Hub. Such a block has a property for each of those faces, `true` where the
+    /// part is a screen.
+    pub cabled: Vec<u32>
+    pub held: Vec<u32>
+    /// The first state of the carapace, the block for a cable with facades. It has a property for
+    /// each face, which says whether there is nothing, a part or a facade on it.
+    pub covered: u32
+    /// The lowest number of them all, and the one after the highest.
+    pub first: u32
+    pub end: u32
+    /// True while the game's own numbers are not known. Blocks then keep the shape they were
+    /// placed with rather than risk turning into something else.
+    pub off: bool
+}
+
+/// One registered block, as far as the numbering needs to know it.
+@derive(Copy)
+priv struct Slot {
+    hash: u64
+    ware: Option<Ware>
+    look: u8
+    sides: u8
+    /// For a block that grows parts, how many times it has the states for them; 0 for others.
+    runs: u32
+    states: u32
+    /// The set of faces with parts it stands in for, or 0, and whether there is a cable too.
+    parts: u8
+    cable: bool
+}
+
+/// The numbers as they would be if bloodnet's blocks followed each other from `ASSUMED_START`.
+pub fn Shapes.new() -> Shapes {
+    Shapes.starting_at(Map.new<u64, u32>())
+}
+
+/// What a world starts with: numbers that must not be used before the game was asked.
+pub fn Shapes.unasked() -> Shapes {
+    let s: Shapes = Shapes.new()
+    s.off = true
+    s
+}
+
+/// Works the numbers out from where the states of each block start, by the hash of its id.
+pub fn Shapes.starting_at(starts: Map<u64, u32>) -> Shapes {
+    let slots: Vec<Slot> = Vec.new<Slot>()
+    for look in block_looks() {
+        let hash: u64 = id_of(look.path)
+        slots.push(Slot { hash, ware: ware_of_hash(hash), look: look.state, sides: look.sides, runs: if look.grows() { look.runs() } else { 0u32 }, states: look_states(look), parts: 0u8, cable: false })
+    }
+    for cable in [true, false] {
+        for parts in 1u8..=PARTS_ALL {
+            slots.push(Slot { hash: id_of(stand_in_path(parts, cable)), ware: .None, look: LOOK_PLAIN, sides: 0u8, runs: 0u32, states: 1u32 << parts.popcount(), parts, cable })
+        }
+    }
+    let carapace: u64 = id_of(CARAPACE_PATH)
+    slots.push(Slot { hash: carapace, ware: .None, look: LOOK_PLAIN, sides: 0u8, runs: 0u32, states: CARAPACE_STATES, parts: 0u8, cable: true })
+    slots.sort_by { (a: Slot, b: Slot) -> std.Ordering => a.hash.cmp(b.hash) }
+    let cabled: Vec<u32> = Vec.filled<u32>(PARTS_ALL.to_u64() + 1u64, 0u32)
+    let held: Vec<u32> = Vec.filled<u32>(PARTS_ALL.to_u64() + 1u64, 0u32)
+    let bases: Map<Ware, ShapeBase> = Map.new<Ware, ShapeBase>()
+    let mounts: Map<Ware, u32> = Map.new<Ware, u32>()
+    let turns: Map<u8, u32> = Map.new<u8, u32>()
+    let rows: Map<u8, u32> = Map.new<u8, u32>()
+    let covered: u32 = 0u32
+    let next: u32 = ASSUMED_START
+    let lowest: u32 = 0xFFFF_FFFFu32
+    let end: u32 = 0u32
+    for s in slots {
+        next = starts.lookup(s.hash) ?? next
+        lowest = if next < lowest { next } else { lowest }
+        if s.ware is .Some(ware) {
+            if s.runs != 0u32 {
+                bases.insert(ware, ShapeBase { first: next, sides: s.sides, runs: s.runs })
+            } else if s.look == LOOK_FACING {
+                mounts.insert(ware, next)
+            } else if s.look == LOOK_TURNED {
+                turns.insert(ware.kind.code(), next)
+            } else if s.look == LOOK_LINE {
+                rows.insert(ware.kind.code(), next)
+            }
+        }
+        if s.hash == carapace {
+            covered = next
+        }
+        if s.parts != 0u8 {
+            if s.cable {
+                cabled[s.parts.to_u64()] = next
+            } else {
+                held[s.parts.to_u64()] = next
+            }
+        }
+        next += s.states
+        end = if next > end { next } else { end }
+    }
+    Shapes { bases: move bases, mounts: move mounts, turns: move turns, rows: move rows, cabled: move cabled, held: move held, covered, first: lowest, end, off: false }
+}
+
+/// True for the state of a block of bloodnet.
+pub fn Shapes.has(s: Shapes, state: u32) -> bool {
+    state >= s.first && state < s.end
+}
+
+/// The states of the block of `kind` in the colour `tint`, if it grows parts.
+pub fn Shapes.base(s: Shapes, kind: Kind, tint: u8) -> Option<ShapeBase> {
+    s.bases.lookup(Ware { kind, tint })
+}
+
+/// The state of the block that stands in for a cable, or without `cable` a Hub, with parts on the
+/// faces in `parts`, of which those in `screens` are screens.
+pub fn Shapes.stand_in(s: Shapes, parts: u8, screens: u8, cable: bool) -> u32 {
+    let first: u32 = if cable { s.cabled[parts.to_u64()] } else { s.held[parts.to_u64()] }
+    ShapeBase { first, sides: sides_of(parts) }.state(sides_of(screens))
+}
+
+/// How many states the carapace has: three for each of its six faces.
+pub const CARAPACE_STATES: u32 = 729u32
+
+/// What `carapace_props()` can be, in the order of their numbers.
+pub const FACE_OPEN: u32 = 0u32
+pub const FACE_PART: u32 = 1u32
+pub const FACE_COVER: u32 = 2u32
+
+/// The state of the carapace with parts on the faces in `parts` and facades on those in `covers`.
+pub fn Shapes.carapace(s: Shapes, parts: u8, covers: u8) -> u32 {
+    let index: u32 = 0u32
+    for face in link_faces() {
+        let bit: u8 = 1u8 << face
+        index = index * 3u32 + (if (covers & bit) != 0u8 { FACE_COVER } else if (parts & bit) != 0u8 { FACE_PART } else { FACE_OPEN })
+    }
+    s.covered + index
+}
+
+/// Asks the game where the states of every bloodnet block start, by the hash of its id. Nothing
+/// while the game does not know them all yet.
+pub fn state_starts() -> Option<Map<u64, u32>> needs { marrow.WorldRead } {
+    let paths: Vec<str> = Vec.new<str>()
+    for look in block_looks() {
+        paths.push(look.path.clone())
+    }
+    for cable in [true, false] {
+        for parts in 1u8..=PARTS_ALL {
+            paths.push(stand_in_path(parts, cable))
+        }
+    }
+    paths.push(CARAPACE_PATH.clone())
+    let starts: Map<u64, u32> = Map.new<u64, u32>()
+    for path in paths {
+        let name: str = "${MOD_ID}:${path}"
+        let .Some(first) = marrow.WorldRead.block_state_id(name) else { return .None }
+        // That is the state a new block has, which need not be the block's first one.
+        while first > 0u32 && is_state_of(name, first - 1u32) {
+            first -= 1u32
+        }
+        starts.insert(id_of(path), first)
+    }
+    .Some(move starts)
+}
+
+/// True when the state numbered `state` belongs to the block called `name`.
+priv fn is_state_of(name: str, state: u32) -> bool needs { marrow.WorldRead } {
+    let said: [u8; 256] = [0u8; 256]
+    let raw: [u8] = name
+    if marrow.WorldRead.block_state_name(state, mut said) <= raw.len().to_i64() || said[raw.len()] != '[' {
+        return false
+    }
+    for i in 0u64..raw.len() {
+        if said[i] != raw[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// The game's number for a block of `kind` hanging on a face and looking out along `face`.
+/// Nothing for a kind that does not mount.
+pub fn Shapes.mounted(s: Shapes, kind: Kind, face: u8) -> Option<u32> {
+    if s.mounts.lookup(Ware { kind, tint: TINT_PLAIN }) is .Some(first) {
+        return .Some(first + facing_index(face))
+    }
+    .None
+}
+
+/// The ways a block can turn, in the order of its states.
+priv fn turn_faces() -> Vec<u8> {
+    [FACE_NORTH, FACE_SOUTH, FACE_WEST, FACE_EAST]
+}
+
+/// The way a block of `kind` faces when the game shows it as the state numbered `state`.
+/// Nothing for a kind that does not turn, or when that state is not one of its own.
+pub fn Shapes.front(s: Shapes, kind: Kind, state: u32) -> Option<u8> {
+    if s.rows.lookup(kind.code()) is .Some(first) {
+        if s.off || state < first || state >= first + LINE_STATES {
+            return .None
+        }
+        return .Some(line_state_parts(state - first).1)
+    }
+    let .Some(first) = s.turns.lookup(kind.code()) else { return .None }
+    if s.off || state < first || state >= first + 4u32 {
+        return .None
+    }
+    .Some(turn_faces()[(state - first).to_u64()])
+}
+
+/// The game's number for a block of `kind` that faces `face`. Nothing for a kind that does not
+/// turn. A machine of a fabrication line is dark and alone in it.
+pub fn Shapes.turned(s: Shapes, kind: Kind, face: u8) -> Option<u32> {
+    if s.rows.lookup(kind.code()) is .Some(first) {
+        return if s.off || face is FACE_UP | FACE_DOWN | SIDE_WHOLE { .None } else { .Some(first + line_state_index(false, face, false, false)) }
+    }
+    let .Some(first) = s.turns.lookup(kind.code()) else { return .None }
+    let faces: Vec<u8> = turn_faces()
+    for i in 0u32..4u32 {
+        if faces[i.to_u64()] == face && !s.off {
+            return .Some(first + i)
+        }
+    }
+    .None
+}
+
+/// True for a kind that has its front on one of its four walls.
+pub fn Shapes.has_front(s: Shapes, kind: Kind) -> bool {
+    s.turns.contains(kind.code()) || s.rows.contains(kind.code())
+}
+
+/// The first and the last of the states of a block of `kind` that shows how it does. Nothing for every other kind.
+pub fn Shapes.reach_of(s: Shapes, kind: Kind) -> Option<(u32, u32)> {
+    if s.rows.lookup(kind.code()) is .Some(first) {
+        return .Some((first, first + LINE_STATES - 1u32))
+    }
+    let b: ShapeBase = s.base(kind, TINT_PLAIN)?
+    .Some((b.first, b.last()))
+}
+
+/// The face of a new block that a player who looks along `yaw` sees.
+pub fn face_toward(yaw: f32) -> u8 {
+    let quarter: f64 = std.f64.floor(yaw.to_f64() / 90.0f64 + 0.5f64)
+    let turn: i64 = quarter.to_i64() % 4i64
+    // A yaw of 0 looks south, and it grows clockwise.
+    match (if turn < 0i64 { turn + 4i64 } else { turn }) {
+        0i64 => FACE_NORTH,
+        1i64 => FACE_EAST,
+        2i64 => FACE_SOUTH,
+        _ => FACE_WEST,
+    }
+}
+
+/// One change to make in the world: show the block at `pos` as the state numbered `state`.
+@derive(Copy)
+pub struct Reshape {
+    pub pos: Pos
+    pub state: u32
+}
+
+/// The sides, out of `sides`, on which the block at node `at` grows a part: each one where it
+/// is joined to the block next to it, or to a channel tunnel that looks at it. A block of a
+/// crafting CPU is joined to the other blocks of a finished CPU only, and loses its frame there.
+/// A Controller is joined to the Controllers it touches, and a cable just meets its side.
+pub fn Graph.links(g: Graph, at: u64, sides: u8) -> u8 {
+    let faces: Vec<u8> = link_faces()
+    let cpu: bool = g.nodes[at].kind.in_cpu()
+    let core: bool = g.nodes[at].kind == Kind.Heart
+    let mask: u8 = 0u8
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let bit: u8 = 1u8 << i.to_u8()
+        let grows: bool = if (sides & bit) == 0u8 {
+            false
+        } else if cpu {
+            let other: u64 = g.index.lookup(g.nodes[at].pos.step(faces[i])) ?? NONE
+            other != NONE && g.nodes[at].fused && g.nodes[other].fused
+        } else if core {
+            let other: u64 = g.index.lookup(g.nodes[at].pos.step(faces[i])) ?? NONE
+            other != NONE && g.nodes[other].kind == Kind.Heart
+        } else {
+            g.across(at, faces[i]) != NONE || g.faces_tunnel(at, faces[i])
+        }
+        if grows {
+            mask = mask | bit
+        }
+        i += 1u64
+    }
+    mask
+}
+
+/// Which run of its states the block at node `at` shows: what the network of a Controller does, whether the
+/// crafting CPU of a block runs, or the side that a Pattern Provider works with. 0 for every other block.
+pub fn Graph.mood(g: Graph, at: u64) -> u32 {
+    let net: u64 = g.nodes[at].net
+    if g.nodes[at].kind.in_cpu() {
+        if g.nodes[at].fused && g.running(net) { CPU_LIT } else { CPU_DARK }
+    } else if g.nodes[at].kind == Kind.Provider && g.nodes[at].front != SIDE_WHOLE {
+        g.nodes[at].front.to_u32() + 1u32
+    } else if g.nodes[at].kind != Kind.Heart {
+        0u32
+    } else if net == NONE {
+        MOOD_DARK
+    } else if g.nets[net].fault != HeartFault.None {
+        MOOD_FAULT
+    } else if g.nets[net].powered {
+        MOOD_RUNNING
+    } else {
+        MOOD_DARK
+    }
+}
+
+/// True for a block that shows how its network does.
+pub fn Kind.has_mood(k: Kind) -> bool {
+    k == Kind.Heart || k.in_cpu() || k.in_line()
+}
+
+/// The state, counted from the first, that the machine of a fabrication line at node `at` shows. Nothing while it is
+/// not known which way it looks.
+pub fn Grid.line_look(g: Grid, at: u64) -> Option<u32> {
+    let front: u8 = g.graph.nodes[at].front
+    if front == SIDE_WHOLE {
+        return .None
+    }
+    .Some(line_state_index(g.machine_lit(at), front, g.graph.line_beside(at, true) != NONE, g.graph.line_beside(at, false) != NONE))
+}
+
+/// The Controllers, blocks of CPUs and machines of lines that do not do as they were last told to show.
+pub fn Grid.stale_moods(g: Grid, shapes: Shapes) -> Vec<Pos> {
+    let out: Vec<Pos> = Vec.new<Pos>()
+    for i in 0u64..g.graph.nodes.len() {
+        if !g.graph.nodes[i].kind.has_mood() {
+            continue
+        }
+        let shown: u32 = g.graph.nodes[i].shown
+        if shapes.rows.lookup(g.graph.nodes[i].kind.code()) is .Some(first) {
+            if g.line_look(i) is .Some(look) {
+                if shown != first + look {
+                    out.push(g.graph.nodes[i].pos)
+                }
+            }
+            continue
+        }
+        let .Some(b) = shapes.base(g.graph.nodes[i].kind, TINT_PLAIN) else { continue }
+        if b.holds(shown) && (shown - b.first) / b.span() != g.graph.mood(i) {
+            out.push(g.graph.nodes[i].pos)
+        }
+    }
+    out
+}
+
+/// The faces of the block at node `at` that carry a screen, one bit per face.
+priv fn Graph.screens(g: Graph, at: u64) -> u8 {
+    let out: u8 = 0u8
+    for face in 0u8..6u8 {
+        let part: u64 = g.part_on(at, face)
+        if part != NONE && g.nodes[part].kind.is_screen() {
+            out = out | (1u8 << face)
+        }
+    }
+    out
+}
+
+/// Works out what the block at node `at` should look like and marks it as shown. Returns the
+/// number of the state to give it, or 0 when it looks right already or never changes. With
+/// `force`, the number comes back even if it looks right.
+///
+/// A cable with parts or facades is drawn by the mod, arms and all: the world only shows a
+/// stand-in with the right outline, and the facades.
+priv fn restate(mut g: Grid, shapes: Shapes, at: u64, force: bool) -> u32 {
+    let kind: Kind = g.graph.nodes[at].kind
+    let parts: u8 = g.graph.nodes[at].parts
+    let covers: u8 = g.graph.nodes[at].covers
+    let shown: u32 = g.graph.nodes[at].shown
+    let base: Option<ShapeBase> = shapes.base(kind, g.graph.nodes[at].tint)
+    let state: u32 = 0u32
+    let same_block: bool = false
+    if base is .Some(b) {
+        let mask: u8 = g.graph.links(at, b.sides)
+        g.graph.nodes[at].shape = mask
+        if shown == 0u32 {
+            shown = b.fresh()
+        }
+        state = if covers != 0u8 {
+            shapes.carapace(parts, covers)
+        } else if parts != 0u8 {
+            shapes.stand_in(parts, g.graph.screens(at), true)
+        } else {
+            b.state(mask) + g.graph.mood(at) * b.span()
+        }
+        same_block = !g.graph.nodes[at].is_dressed() && b.holds(shown)
+    } else if shapes.rows.lookup(kind.code()) is .Some(first) {
+        // Until its front is known it stays as the game shows it.
+        if g.line_look(at) is .Some(look) {
+            state = first + look
+        }
+        same_block = true
+    } else if kind == Kind.Hub && parts != 0u8 {
+        state = shapes.stand_in(parts, g.graph.screens(at), false)
+    }
+    if state == 0u32 || (state == shown && !force) {
+        return 0u32
+    }
+    g.graph.nodes[at].shown = state
+    if g.graph.nodes[at].is_dressed() || (state != shown && !same_block) {
+        g.graph.nodes[at].swapped = g.tick
+    }
+    state
+}
+
+priv fn reshape_one(mut g: Grid, shapes: Shapes, pos: Pos, force: bool, mut out: Vec<Reshape>) {
+    let .Some(at) = g.graph.index.lookup(pos) else { return }
+    let state: u32 = restate(mut g, shapes, at, force)
+    if state != 0u32 {
+        out.push(Reshape { pos, state })
+    }
+}
+
+/// True when bloodnet itself just exchanged the block at `pos` for another. That reaches the mod
+/// as a break of the old block, and must not be taken for one.
+pub fn Grid.just_swapped(g: Grid, pos: Pos) -> bool {
+    let .Some(at) = g.graph.find(pos) else { return false }
+    let when: u64 = g.graph.nodes[at].swapped
+    when != 0u64 && g.tick <= when + 1u64
+}
+
+/// The blocks at and around `around` whose parts no longer match what they touch, each with the
+/// state to show. They are marked as shown. With `force`, every one of them is listed, to repair
+/// a block that reached the world some other way than being placed by hand.
+pub fn Grid.reshape(mut g: Grid, shapes: Shapes, around: Pos, force: bool) -> Vec<Reshape> {
+    let out: Vec<Reshape> = Vec.new<Reshape>()
+    reshape_one(mut g, shapes, around, force, mut out)
+    for face in link_faces() {
+        reshape_one(mut g, shapes, around.step(face), force, mut out)
+    }
+    out
+}
+
+/// Every block that grows parts within `reach` blocks of `(x, z)` in `dim`, with the state it
+/// should show. Used once after a world loads, so blocks placed by an older version, which
+/// never had parts, get them without the player touching each one.
+pub fn Grid.repaint_near(mut g: Grid, shapes: Shapes, dim: i32, x: i32, z: i32, reach: i64) -> Vec<Reshape> {
+    let out: Vec<Reshape> = Vec.new<Reshape>()
+    let i: u64 = 0u64
+    while i < g.graph.nodes.len() {
+        let pos: Pos = g.graph.nodes[i].pos
+        let dx: i64 = pos.x.to_i64() - x.to_i64()
+        let dz: i64 = pos.z.to_i64() - z.to_i64()
+        if pos.dim == dim && dx <= reach && dx >= -reach && dz <= reach && dz >= -reach {
+            let state: u32 = restate(mut g, shapes, i, true)
+            if state != 0u32 {
+                out.push(Reshape { pos, state })
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Takes every block's parts to be in the world already, as they are after loading a save.
+pub fn Grid.settle_shapes(mut g: Grid, shapes: Shapes) {
+    let i: u64 = 0u64
+    while i < g.graph.nodes.len() {
+        let _: u32 = restate(mut g, shapes, i, true)
+        g.graph.nodes[i].swapped = 0u64
+        i += 1u64
+    }
+}

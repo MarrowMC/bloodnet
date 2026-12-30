@@ -1,0 +1,278 @@
+namespace bloodnet
+
+// The five figures under the map: is it healthy, then energy, channels, storage and traffic. Each is
+// a large number, a line or two about it, and how it went lately. A click colours the map by it.
+
+/// Height of the row of headlines.
+pub fn headlines_h(p: Pixels) -> f32 {
+    38.0f32 + ink_row(p.small()) * 2.0f32
+}
+
+/// What a headline says.
+pub struct Headline {
+    pub layer: Layer
+    /// The large figure, and what it counts.
+    pub figure: str
+    pub unit: str
+    pub rgba: u32
+    /// What stands under it.
+    pub rows: Vec<(str, u32)>
+    /// Its curves over the last ten minutes, or less while there is less, all on one scale.
+    pub lines: Vec<(Vec<f32>, u32)>
+    pub top: f32
+    /// A share to show as a bar where there is no curve, in thousandths.
+    pub part: Option<u64>
+}
+
+priv fn Headline.of(layer: Layer, figure: str, unit: str) -> Headline {
+    Headline { layer, figure: figure.clone(), unit: unit.clone(), rgba: INK_TEXT, rows: Vec.new<(str, u32)>(), lines: Vec.new<(Vec<f32>, u32)>(), top: 0.0f32, part: .None }
+}
+
+/// Samples it takes to tell how something is going.
+priv const TREND_LEAST: u64 = 6u64
+
+/// The headlines, the most important first.
+pub fn headline_layers() -> Vec<Layer> {
+    [Layer.Health, Layer.Energy, Layer.Channels, Layer.Storage, Layer.Traffic]
+}
+
+/// The fullest cable: channels in it, and how many it carries. Nothing without limits.
+pub fn Scan.fullest(s: Scan) -> Option<(u64, u64)> {
+    let best: (u64, u64) = (0u64, 0u64)
+    for p in s.spots {
+        if p.kind.is_cable() && p.limit > 0u64 && permille(p.channels, p.limit) > permille(best.0, best.1) {
+            best = (p.channels, p.limit)
+        }
+    }
+    if best.1 == 0u64 || s.summary.hearts == 0u64 { .None } else { .Some(best) }
+}
+
+/// The headline about `l` for the network on the map.
+pub fn Live.headline(live: Live, l: Layer) -> Headline {
+    if l == Layer.Health {
+        return health_headline(live.scan.summary.online, [f.fault for f in live.scan.findings])
+    }
+    let c: Headline = live.grid.headline(live.scan.summary, live.scan.state, l)
+    if l == Layer.Channels {
+        if live.scan.fullest() is .Some(full) {
+            c.rows.push(("Fullest cable ${full.0}/${full.1}", if at_limit(full.0, full.1) { LAY_WARN } else { INK_SOFT }))
+            c.part = .Some(permille(full.0, full.1))
+        }
+    }
+    c
+}
+
+/// The headline about `l` for a network with these figures.
+pub fn Grid.headline(g: Grid, m: Summary, state: u64, l: Layer) -> Headline {
+    let known: bool = state < g.states.len()
+    match l {
+        .Energy => {
+            let c: Headline = Headline.of(l, if m.endless { "Endless" } else { percent(permille(m.energy, m.energy_cap)) }, "")
+            if m.endless {
+                c.rows.push(("Uses ${bu_rate(m.spent)} BU a tick", INK_SOFT))
+                return c
+            }
+            c.rows.push(("${short_count(m.energy / MILLI)} of ${short_count(m.energy_cap / MILLI)} BU", INK_SOFT))
+            let left: Option<u64> = if known { g.power_left(state) } else { .None }
+            if left is .Some(secs) {
+                c.rows.push(("Lasts ${duration(secs)}", if secs < LOW_POWER_SECONDS { LAY_WARN } else { INK_SOFT }))
+                c.rgba = if secs < LOW_POWER_SECONDS { LAY_WARN } else { INK_TEXT }
+            } else {
+                c.rows.push(("+${bu_rate(m.made)}  -${bu_rate(m.spent)} BU/t", INK_SOFT))
+            }
+            if !m.online {
+                c.rgba = LAY_BAD
+            }
+            if known {
+                c.lines.push((g.states[state].meter.line(Figure.Energy, Reach.TenMinutes), LAY_KEEPS))
+                c.top = m.energy_cap.to_f32()
+            }
+            c
+        }
+        .Channels => {
+            let c: Headline = Headline.of(l, "${m.channels}", if m.hearts == 0u64 && m.ad_hoc > 0u64 { "of ${m.ad_hoc}" } else { "in use" })
+            let missing: u64 = minus(m.wanted, m.channels)
+            if missing > 0u64 {
+                c.rgba = LAY_BAD
+                c.rows.push((if missing == 1u64 { "1 goes without" } else { "${missing} go without" }, LAY_BAD))
+            }
+            if m.hearts == 0u64 && m.ad_hoc > 0u64 {
+                c.part = .Some(permille(m.channels, m.ad_hoc))
+            }
+            c
+        }
+        .Storage => {
+            if m.cells == 0u64 {
+                let none: Headline = Headline.of(l, "None", "")
+                none.rgba = INK_SOFT
+                none.rows.push(("No storage cells", INK_SOFT))
+                return none
+            }
+            let pm: u64 = permille(m.used, m.capacity)
+            let c: Headline = Headline.of(l, percent(pm), "full")
+            c.rgba = if pm >= NEARLY_FULL_PM { LAY_WARN } else { INK_TEXT }
+            c.rows.push(("${short_count(m.used)} of ${short_count(m.capacity)} bytes", INK_SOFT))
+            c.rows.push((if m.types == 1u64 { "1 kind of item" } else { "${m.types} kinds of items" }, INK_SOFT))
+            if known {
+                c.lines.push((g.states[state].meter.line(Figure.Storage, Reach.TenMinutes), AN_STORE))
+                c.top = m.capacity.to_f32()
+            }
+            c
+        }
+        .Traffic => {
+            let c: Headline = Headline.of(l, short_count(m.flow), "/s")
+            if known {
+                let ins: Vec<f32> = g.states[state].meter.line(Figure.ItemsIn, Reach.TenMinutes)
+                let outs: Vec<f32> = g.states[state].meter.line(Figure.ItemsOut, Reach.TenMinutes)
+                let (a, b): (f32, f32) = (highest(ins), highest(outs))
+                c.top = round_top(if a > b { a } else { b }, 5.0f32)
+                if a > 0.0f32 {
+                    c.lines.push((ins, AN_IN))
+                }
+                if b > 0.0f32 {
+                    c.lines.push((outs, AN_OUT))
+                }
+            }
+            if m.flow == 0u64 {
+                c.rgba = INK_SOFT
+            }
+            if known && m.flow > 0u64 {
+                c.rows.push(("${short_count(g.states[state].meter.ins.last())} in, ${short_count(g.states[state].meter.outs.last())} out", INK_SOFT))
+            } else {
+                c.rows.push(("No items are moving", INK_SOFT))
+            }
+            c
+        }
+        _ => health_headline(m.online, Vec.new<Fault>()),
+    }
+}
+
+/// Whether all is well, or how many problems there are and which is the worst.
+pub fn health_headline(online: bool, faults: Vec<Fault>) -> Headline {
+    if faults.is_empty() {
+        let c: Headline = Headline.of(Layer.Health, if online { "Good" } else { "Stopped" }, "")
+        c.rgba = if online { INK_TEXT } else { LAY_BAD }
+        c.rows.push((if online { "Everything works" } else { "The network does not run" }, INK_SOFT))
+        return c
+    }
+    // They come with the worst first.
+    let worst: Fault = faults[0u64]
+    let n: u64 = faults.len()
+    let c: Headline = if online { Headline.of(Layer.Health, "${n}", if n == 1u64 { "problem" } else { "problems" }) } else { Headline.of(Layer.Health, "Stopped", "") }
+    c.rgba = if online { trouble_color(worst.kind.severity()) } else { LAY_BAD }
+    // On as many rows as it takes; the page with the problems says what to do.
+    c.rows.push((worst.kind.title(worst.block), INK_TEXT))
+    c
+}
+
+/// The row of headlines. The one the map is coloured by is lit.
+pub fn draw_headlines(mut live: Live, r: marrow.Rect) needs { marrow.Ui } {
+    let px: Pixels = live.analyser.pixels.clone()
+    ink(r.x, r.y, r.w, px.one(), INK_RULE)
+    let all: Vec<Layer> = headline_layers()
+    let each: f32 = r.w / all.len().to_f32()
+    for i in 0u64..all.len() {
+        let x: f32 = (r.x + i.to_f32() * each).floor()
+        let w: f32 = (r.x + (i + 1u64).to_f32() * each).floor() - x
+        let c: Headline = live.headline(all[i])
+        let on: bool = live.analyser.layer == all[i]
+        let hit: marrow.Interaction = marrow.Ui.sense("bloodnet.an.layer.${all[i].label()}", marrow.UiRole.Tab, all[i].label(), marrow.rect(x, r.y, w, r.h))
+        draw_headline(px, c, marrow.rect(x, r.y, w, r.h), on, hit.hovered)
+        if i > 0u64 {
+            ink(x, r.y, px.one(), r.h, INK_RULE)
+        }
+        if hit.clicked {
+            // The headline that says something is wrong leads on to what to do about it.
+            if on && all[i] == Layer.Health && !live.scan.findings.is_empty() {
+                live.analyser.page = Page.Problems
+            }
+            live.analyser.layer = all[i]
+        }
+    }
+}
+
+/// `text` without its last word, which says what the figures before it count.
+pub fn without_unit(text: str) -> str {
+    let n: u64 = text.len()
+    while n > 1u64 {
+        n = n - 1u64
+        if text.byte(n) == 32u8 {
+            return text[0u64..n].clone()
+        }
+    }
+    text.clone()
+}
+
+/// One headline.
+pub fn draw_headline(px: Pixels, c: Headline, r: marrow.Rect, on: bool, near: bool) needs { marrow.Ui } {
+    let sm: f32 = px.small()
+    let one: f32 = px.one()
+    if on || near {
+        ink(r.x, r.y + one, r.w, r.h - one, if on { 0x171C27FFu32 } else { 0x12161FFFu32 })
+    }
+    if on {
+        ink(r.x, r.y, r.w, 1.0f32, INK_TEXT)
+    }
+    let pad: f32 = if r.w < 72.0f32 { 4.0f32 } else { 7.0f32 }
+    let x: f32 = r.x + pad
+    let w: f32 = r.w - pad * 2.0f32
+    let health: bool = c.layer == Layer.Health
+    ink_sign(px, c.layer.glyph(), x, r.y + 6.0f32, 8u64, if health && c.rgba == INK_TEXT { LAY_FINE } else if health { c.rgba } else if on { INK_TEXT } else { INK_SOFT })
+    if ink_width(c.layer.label(), sm) + 11.0f32 <= w {
+        ink_text(c.layer.label(), x + 11.0f32, px.mid(r.y + 10.0f32), sm, if on { INK_TEXT } else { INK_SOFT })
+    }
+    // The figure is as large as the room for it allows.
+    let big: f32 = px.large()
+    if ink_width(c.figure, big) > w {
+        big = 1.0f32
+    }
+    let fy: f32 = r.y + 32.0f32 - (8.0f32 * big).floor()
+    ink_text(c.figure, x, fy, big, c.rgba)
+    let right: f32 = x + ink_width(c.figure, big)
+    if c.unit.len() > 0u64 && right + 3.0f32 + ink_width(c.unit, sm) <= x + w {
+        ink_text(c.unit, right + 3.0f32, (r.y + 30.0f32 - 7.0f32 * sm).floor(), sm, INK_SOFT)
+        right = right + 3.0f32 + ink_width(c.unit, sm)
+    }
+    let y: f32 = r.y + 36.0f32
+    // Where there is little room the first row takes all of it.
+    let tight: bool = w < 60.0f32
+    for k in 0u64..c.rows.len() {
+        let (text, rgba): (str, u32) = c.rows[k].clone()
+        // A second row that is cut short says nothing.
+        if k > 0u64 && ink_width(text, sm) > w {
+            continue
+        }
+        let rows: Vec<str> = Vec.new<str>()
+        if c.rows.len() == 1u64 || (tight && k == 0u64) {
+            rows = ui_wrap(text, w / sm)
+            if rows.len() > 2u64 {
+                rows[1u64] = ink_fit("${rows[1u64]} ${rows[2u64]}", w, sm)
+                rows.truncate(2u64)
+            }
+        } else {
+            rows.push(ink_fit(if ink_width(text, sm) > w { without_unit(text) } else { text.clone() }, w, sm))
+        }
+        for line in rows {
+            if y < r.y + r.h - 6.0f32 {
+                ink_text(line, x, y, sm, rgba)
+            }
+            y = y + ink_row(sm)
+        }
+    }
+    // How it went lately, in what room is left beside the figure.
+    let left: f32 = (right + 7.0f32).floor()
+    let wide: f32 = x + w - left
+    if wide < 18.0f32 {
+        return
+    }
+    if c.part is .Some(pm) {
+        let t: f32 = px.stroke(1.6f32)
+        ink(left, r.y + 28.0f32, wide, t, 0x262C38FFu32)
+        ink(left, r.y + 28.0f32, wide * least(pm, 1000u64).to_f32() / 1000.0f32, t, if pm >= 1000u64 { LAY_WARN } else { channel_color(pm, 1000u64) })
+    }
+    for (vals, rgba) in c.lines {
+        if vals.len() >= TREND_LEAST {
+            draw_line(px, Plot { x: left, base: r.y + 31.0f32, w: wide, h: (24.0f32 - 9.0f32 * sm).floor(), slots: vals.len(), top: c.top, down: false }, vals, rgba)
+        }
+    }
+}

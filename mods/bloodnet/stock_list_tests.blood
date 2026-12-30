@@ -1,0 +1,182 @@
+namespace bloodnet
+
+priv fn sl(x: i32) -> Pos {
+    Pos.at(0i32, x, 64i32, 0i32)
+}
+
+priv fn thing(name: str) -> u64 {
+    marrow.channel_hash(name)
+}
+
+/// A Drive with an item and a fluid cell in it, some of the small game's things, and a Provider
+/// that can make sticks and dirt.
+priv fn stocked(c: Catalog) -> Grid {
+    let g: Grid = Grid.unmetered()
+    assert g.place(sl(0i32), Kind.Drive)
+    assert g.place(sl(1i32), Kind.Provider)
+    let drive: u64 = g.graph.find(sl(0i32)) ?? NONE
+    let items: u64 = g.new_cell(2u8, Stuff.Items)
+    let tank: u64 = g.new_cell(2u8, Stuff.Fluids)
+    assert g.slot_put(drive, 0u64, items) == items && g.slot_put(drive, 1u64, tank) == tank
+    g.fluids.insert(thing("minecraft:water"), true)
+    let state: u64 = g.state_at(sl(0i32)) ?? NONE
+    for st in [("minecraft:iron_ingot", 12u64), ("minecraft:gold_ingot", 5000u64), ("minecraft:red_wool", 12u64), ("create:cogwheel", 3u64), ("minecraft:stick", 40u64), ("minecraft:water", 20500u64)] {
+        assert g.store(state, thing(st.0), st.1).stored == st.1
+    }
+    let gold: Stack = Stack { item: thing("minecraft:gold_ingot"), count: 1u64 }
+    for out in ["minecraft:stick", "minecraft:dirt"] {
+        let .Some(p) = process_pattern([gold], [Stack { item: thing(out), count: 1u64 }]) else { assert false; return g }
+        let id: u64 = g.crafts.book.write(p)
+        let s: u64 = g.crafts.supply_of.lookup(sl(1i32)) ?? NONE
+        g.crafts.supplies[s].cards[if out == "minecraft:dirt" { 0u64 } else { 1u64 }] = id
+    }
+    assert c.ready()
+    g
+}
+
+priv fn listed(g: Grid, c: Catalog, from: PickFrom, query: str, h: Habit, views: Vec<u64>) -> Vec<str> {
+    let names: Names = Names.empty()
+    names.learn(c)
+    [names.label(l.item) for l in g.list_stock(names, c, g.state_at(sl(0i32)) ?? NONE, from, query, h, views)]
+}
+
+test "the list sorts by amount, name and mod, either way round" {
+    let c: Catalog = small_game(false)
+    let g: Grid = stocked(c)
+    let h: Habit = Habit { show: Show.Stored, ..Habit.new((0u64, 0u64)) }
+    // Twenty and a half buckets of water come between forty sticks and twelve of anything.
+    assert listed(g, c, PickFrom.Stored, "", h, []) == ["Gold Ingot", "Stick", "Water", "Iron Ingot", "Red Wool", "Cogwheel"]
+    h.turned = true
+    assert listed(g, c, PickFrom.Stored, "", h, []) == ["Cogwheel", "Iron Ingot", "Red Wool", "Water", "Stick", "Gold Ingot"]
+    h.sort = SortBy.Name
+    assert listed(g, c, PickFrom.Stored, "", h, []) == ["Water", "Stick", "Red Wool", "Iron Ingot", "Gold Ingot", "Cogwheel"]
+    h.turned = false
+    assert listed(g, c, PickFrom.Stored, "", h, []) == ["Cogwheel", "Gold Ingot", "Iron Ingot", "Red Wool", "Stick", "Water"]
+    h.sort = SortBy.Mod
+    assert listed(g, c, PickFrom.Stored, "", h, [])[0u64] == "Cogwheel"
+    h.turned = true
+    assert listed(g, c, PickFrom.Stored, "", h, []) == ["Gold Ingot", "Iron Ingot", "Red Wool", "Stick", "Water", "Cogwheel"]
+}
+
+test "the list shows what is stored, what can be made, or both" {
+    let c: Catalog = small_game(false)
+    let g: Grid = stocked(c)
+    let h: Habit = Habit { sort: SortBy.Name, ..Habit.new((0u64, 0u64)) }
+    // Dirt is not there but can be made.
+    assert listed(g, c, PickFrom.Stored, "", h, []) == ["Cogwheel", "Dirt", "Gold Ingot", "Iron Ingot", "Red Wool", "Stick", "Water"]
+    h.show = Show.Craftable
+    assert listed(g, c, PickFrom.Stored, "", h, []) == ["Dirt", "Stick"]
+    h.show = Show.Stored
+    assert !listed(g, c, PickFrom.Stored, "", h, []).contains("Dirt")
+    // The list on the request screen is of what can be made whatever the player likes to see.
+    assert listed(g, c, PickFrom.Craftable, "", h, []) == ["Dirt", "Stick"]
+    let names: Names = Names.empty()
+    names.learn(c)
+    h.show = Show.Both
+    for l in g.list_stock(names, c, g.state_at(sl(0i32)) ?? NONE, PickFrom.Stored, "", h, []) {
+        assert l.craft == (l.item == thing("minecraft:stick") || l.item == thing("minecraft:dirt"))
+        assert (l.count == 0u64) == (l.item == thing("minecraft:dirt"))
+    }
+}
+
+test "the list shows items, fluids or both" {
+    let c: Catalog = small_game(false)
+    let g: Grid = stocked(c)
+    let h: Habit = Habit { show: Show.Stored, sorts: Sorts.Fluids, ..Habit.new((0u64, 0u64)) }
+    assert listed(g, c, PickFrom.Stored, "", h, []) == ["Water"]
+    h.sorts = Sorts.Items
+    assert !listed(g, c, PickFrom.Stored, "", h, []).contains("Water")
+}
+
+test "a search goes by name, mod and tag, and all its words count" {
+    let c: Catalog = small_game(false)
+    let g: Grid = stocked(c)
+    let h: Habit = Habit { sort: SortBy.Name, show: Show.Stored, ..Habit.new((0u64, 0u64)) }
+    assert listed(g, c, PickFrom.Stored, "INGOT", h, []) == ["Gold Ingot", "Iron Ingot"]
+    assert listed(g, c, PickFrom.Stored, "in go", h, []) == ["Gold Ingot", "Iron Ingot"]
+    assert listed(g, c, PickFrom.Stored, "ingot iron", h, []) == ["Iron Ingot"]
+    assert listed(g, c, PickFrom.Stored, "@create", h, []) == ["Cogwheel"]
+    assert listed(g, c, PickFrom.Stored, "@mine gold", h, []) == ["Gold Ingot"]
+    assert listed(g, c, PickFrom.Stored, "#ingots", h, []) == ["Gold Ingot", "Iron Ingot"]
+    assert listed(g, c, PickFrom.Stored, "#c:ingots iron", h, []) == ["Iron Ingot"]
+    // This tag's name is not in the game's list.
+    assert listed(g, c, PickFrom.Stored, "#minecraft:soft", h, []) == ["Red Wool", "Stick"]
+    assert listed(g, c, PickFrom.Stored, "#nothing", h, []).is_empty()
+    // A sign with nothing after it yet asks for nothing.
+    assert listed(g, c, PickFrom.Stored, "@ #", h, []).len() == 6u64
+    // Where patterns are written, a search finds what the network does not have as well.
+    assert listed(g, c, PickFrom.Anything, "wool", h, []) == ["Blue Wool", "Red Wool"]
+    assert listed(g, c, PickFrom.Anything, "", h, []).len() == 6u64
+}
+
+test "View Cells narrow the list down" {
+    let c: Catalog = small_game(false)
+    let g: Grid = stocked(c)
+    let h: Habit = Habit { sort: SortBy.Name, ..Habit.new((0u64, 0u64)) }
+    let id: u64 = g.new_view()
+    let at: u64 = g.cell_of.lookup(id) ?? 0u64
+    g.cells[at].program.entries.push(Entry.named(By.Tag, "c:ingots"))
+    g.resolve_cell(at, c)
+    assert listed(g, c, PickFrom.Stored, "", h, [id]) == ["Gold Ingot", "Iron Ingot"]
+    assert listed(g, c, PickFrom.Stored, "iron", h, [id]) == ["Iron Ingot"]
+    g.cells[at].set_card(Card.Inverter, true)
+    assert listed(g, c, PickFrom.Stored, "", h, [id]) == ["Cogwheel", "Dirt", "Red Wool", "Stick", "Water"]
+}
+
+test "a list that is held keeps its order and still counts" {
+    let c: Catalog = small_game(false)
+    let g: Grid = stocked(c)
+    let names: Names = Names.empty()
+    names.learn(c)
+    let state: u64 = g.state_at(sl(0i32)) ?? NONE
+    let h: Habit = Habit { show: Show.Stored, ..Habit.new((0u64, 0u64)) }
+    let l: StockList = StockList.new()
+    l.refresh(g, names, c, state, PickFrom.Stored, "", h, [], false)
+    let cog: u64 = thing("create:cogwheel")
+    assert l.rows[5u64] == Shown { item: cog, count: 3u64, craft: false }
+    assert g.store(state, cog, 97u64).stored == 97u64
+    // Within a few ticks it is left alone; after that it is counted, and sorted once let go.
+    l.refresh(g, names, c, state, PickFrom.Stored, "", h, [], true)
+    assert l.rows[5u64].count == 3u64
+    g.tick = g.tick + 10u64
+    l.refresh(g, names, c, state, PickFrom.Stored, "", h, [], true)
+    assert l.rows[5u64] == Shown { item: cog, count: 100u64, craft: false }
+    g.tick = g.tick + 10u64
+    l.refresh(g, names, c, state, PickFrom.Stored, "", h, [], false)
+    assert l.rows[1u64].item == cog
+    // What was typed counts at once, held or not.
+    l.refresh(g, names, c, state, PickFrom.Stored, "wat", h, [], true)
+    assert l.rows.len() == 1u64
+}
+
+test "a search that finds only what the player ordered has found something" {
+    let c: Catalog = small_game(false)
+    let g: Grid = stocked(c)
+    let names: Names = Names.empty()
+    names.learn(c)
+    let state: u64 = g.state_at(sl(0i32)) ?? NONE
+    let me: (u64, u64) = (3u64, 4u64)
+    let gold: u64 = thing("minecraft:gold_ingot")
+    g.wanted.push(Wanted { who: me, item: gold, seen: true })
+    let h: Habit = Habit { show: Show.Stored, ..Habit.new(me) }
+    let l: StockList = StockList.new()
+    assert l.nothing
+    // Gold is in the row of orders, so there is none below it.
+    l.refresh(g, names, c, state, PickFrom.Stored, "gold", h, [], false)
+    assert l.pins.len() == 1u64 && l.rows.is_empty() && !l.nothing
+    l.refresh(g, names, c, state, PickFrom.Stored, "zzz", h, [], false)
+    assert l.pins.len() == 1u64 && l.rows.is_empty() && l.nothing
+    l.refresh(g, names, c, NONE, PickFrom.Stored, "", h, [], false)
+    assert l.pins.is_empty() && l.nothing
+}
+
+test "amounts are short on icons and exact in words" {
+    assert brief(0u64) == "0" && brief(999u64) == "999" && brief(1000u64) == "1k" && brief(1250u64) == "1.2k"
+    assert brief(12345u64) == "12.3k" && brief(99999u64) == "99.9k" && brief(123456u64) == "123k" && brief(999999u64) == "999k"
+    assert brief(4200000u64) == "4.2M" && brief(2147483648u64) == "2.1G" && brief(18446744073709551615u64) == "18.4E"
+    assert amount_brief(Stuff.Items, 12345u64) == "12.3k"
+    assert amount_brief(Stuff.Fluids, 1000u64) == "1" && amount_brief(Stuff.Fluids, 2500u64) == "2.5" && amount_brief(Stuff.Fluids, 250u64) == "0.25"
+    assert amount_brief(Stuff.Fluids, 12345000u64) == "12.3k" && amount_brief(Stuff.Fluids, 1u64) == "0.001" && amount_brief(Stuff.Fluids, 0u64) == "0"
+    assert amount_exact(Stuff.Items, 12345u64) == "12,345" && amount_exact(Stuff.Fluids, 2345u64) == "2.345 buckets"
+    assert amount_exact(Stuff.Fluids, 1000u64) == "1 bucket" && amount_exact(Stuff.Fluids, 1234500u64) == "1,234.5 buckets"
+}

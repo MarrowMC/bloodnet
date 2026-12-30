@@ -1,0 +1,187 @@
+namespace bloodnet
+
+priv fn scp(x: i32, z: i32) -> Pos {
+    Pos.at(0i32, x, 64i32, z)
+}
+
+/// Controller at 0, Covered Cables at 1 to 4, a Drive beside cable 2 and an Import Bus at the end.
+priv fn scan_grid() -> Grid {
+    let g: Grid = Grid.unmetered()
+    assert g.place(scp(0i32, 0i32), Kind.Heart)
+    for x in 1i32..5i32 {
+        assert g.place(scp(x, 0i32), Kind.Vein)
+    }
+    assert g.place(scp(2i32, 1i32), Kind.Drive)
+    assert g.place(scp(4i32, 0i32).on(FACE_EAST), Kind.Intake)
+    let drive: u64 = g.graph.find(scp(2i32, 1i32)) ?? NONE
+    let id: u64 = g.new_cell(1u8, Stuff.Items)
+    assert g.slot_put(drive, 0u64, id) == id
+    g
+}
+
+priv fn scan_spot(s: Scan, pos: Pos) -> Spot {
+    let i: u64 = s.at.lookup(pos) ?? NONE
+    s.spots[i]
+}
+
+test "the copy knows the layout and follows items from the device to the root and on to the Drive" {
+    let g: Grid = scan_grid()
+    let s: Scan = Scan.new()
+    s.run(mut g)
+    assert !s.ready && !g.trace.on
+    s.anchor = .Some(scp(3i32, 0i32))
+    for _ in 0u64..120u64 {
+        g.begin_tick()
+        s.run(mut g)
+        let bus: u64 = g.graph.find(scp(4i32, 0i32).on(FACE_EAST)) ?? NONE
+        assert g.deposit(bus, 7u64, 2u64).stored == 2u64
+    }
+    assert s.ready && s.on && s.spots.len() == 7u64
+    assert s.spots[s.root].kind == Kind.Heart
+    let bus: Spot = scan_spot(s, scp(4i32, 0i32).on(FACE_EAST))
+    assert bus.up == 400u64 && bus.down == 0u64 && bus.item == 7u64
+    // Two items a tick cost two BU, on top of the bus's own upkeep of one.
+    assert bus.used == 3000u64
+    assert scan_spot(s, scp(3i32, 0i32)).up == 400u64
+    // The Drive hangs off cable 2, so what goes into it passes cables 1 and 2 again.
+    let near: Spot = scan_spot(s, scp(1i32, 0i32))
+    assert near.up == 400u64 && near.down == 400u64
+    assert scan_spot(s, scp(2i32, 1i32)).down == 400u64
+    assert scan_spot(s, scp(2i32, 1i32)).held > 0u64 && scan_spot(s, scp(2i32, 1i32)).room == 4096u64
+    assert s.most_flow == 800u64
+    let i: u64 = s.at.lookup(scp(1i32, 0i32)) ?? NONE
+    let (up, down): (Vec<f32>, Vec<f32>) = s.minute(i)
+    assert up.len() == 5u64 && up[4u64] == 40.0f32 && down[4u64] == 40.0f32
+    assert s.through(i) == [(7u64, 400u64, 400u64)]
+    assert s.route(s.at.lookup(scp(2i32, 1i32)) ?? NONE).len() == 4u64
+    s.stop(mut g)
+    assert !g.trace.on && s.ready
+}
+
+test "a fluid counts by the eighth of a bucket, as the network counts it" {
+    let g: Grid = scan_grid()
+    let drive: u64 = g.graph.find(scp(2i32, 1i32)) ?? NONE
+    let id: u64 = g.new_cell(1u8, Stuff.Fluids)
+    assert g.slot_put(drive, 1u64, id) == id
+    g.fluids.insert(9u64, true)
+    let s: Scan = Scan.new()
+    s.anchor = .Some(scp(3i32, 0i32))
+    for _ in 0u64..120u64 {
+        g.begin_tick()
+        s.run(mut g)
+        let bus: u64 = g.graph.find(scp(4i32, 0i32).on(FACE_EAST)) ?? NONE
+        assert g.deposit(bus, 9u64, FLUID_PER_ITEM * 2u64).stored == FLUID_PER_ITEM * 2u64
+    }
+    let bus: Spot = scan_spot(s, scp(4i32, 0i32).on(FACE_EAST))
+    let state: u64 = g.state_at(scp(3i32, 0i32)) ?? NONE
+    assert g.stored_text(state) == amount_text(Stuff.Fluids, 240u64 * FLUID_PER_ITEM)
+    assert amount_text(Stuff.Fluids, 2500u64) == "2.5 buckets" && amount_text(Stuff.Items, 2500u64) == "2,500 items"
+    // The copy is a few ticks old.
+    assert s.fluid >= 220u64 * FLUID_PER_ITEM && s.summary.stored == s.fluid
+    assert bus.up == 400u64 && bus.item == 9u64 && bus.used == 3000u64
+    assert scan_spot(s, scp(2i32, 1i32)).down == 400u64 && scan_spot(s, scp(2i32, 1i32)).cells == 2u64
+}
+
+test "a block that needs no network has nothing wrong with it" {
+    let g: Grid = Grid.new()
+    assert g.place(scp(0i32, 0i32), Kind.Workbench)
+    let s: Scan = Scan.new()
+    s.anchor = .Some(scp(0i32, 0i32))
+    for _ in 0u64..60u64 {
+        g.begin_tick()
+        s.run(mut g)
+    }
+    assert s.alone() && s.findings.is_empty()
+    assert s.title() == Kind.Workbench.label()
+}
+
+test "the copy is made again when blocks change and keeps what it knew of the others" {
+    let g: Grid = scan_grid()
+    let s: Scan = Scan.new()
+    s.anchor = .Some(scp(4i32, 0i32))
+    for _ in 0u64..60u64 {
+        g.begin_tick()
+        s.run(mut g)
+        let bus: u64 = g.graph.find(scp(4i32, 0i32).on(FACE_EAST)) ?? NONE
+        assert g.deposit(bus, 7u64, 1u64).stored == 1u64
+    }
+    let shape: u64 = s.shape
+    assert g.place(scp(1i32, 1i32), Kind.EnergyCell)
+    g.begin_tick()
+    s.run(mut g)
+    assert s.shape == shape + 1u64 && s.spots.len() == 8u64
+    let i: u64 = s.at.lookup(scp(3i32, 0i32)) ?? NONE
+    let (up, _): (Vec<f32>, Vec<f32>) = s.minute(i)
+    assert up.len() == 2u64 && up[1u64] == 20.0f32
+    assert s.spots[i].up > 0u64
+    // The block that was pointed at goes; the network it was in is still the one shown.
+    assert g.remove(scp(4i32, 0i32).on(FACE_EAST)) is .Some(_)
+    assert g.remove(scp(4i32, 0i32)) is .Some(_)
+    g.begin_tick()
+    s.run(mut g)
+    assert s.ready && s.spots.len() == 6u64
+}
+
+test "faults and energy show at the block they belong to" {
+    let g: Grid = Grid.new()
+    assert g.place(scp(0i32, 0i32), Kind.Vein)
+    assert g.place(scp(1i32, 0i32), Kind.Pacemaker)
+    assert g.place(scp(0i32, 0i32).on(FACE_UP), Kind.Outlet)
+    let s: Scan = Scan.new()
+    s.anchor = .Some(scp(0i32, 0i32))
+    for _ in 0u64..60u64 {
+        g.begin_tick()
+        s.run(mut g)
+        let _: bool = g.run_generators()
+        g.settle_power()
+    }
+    let out: Spot = scan_spot(s, scp(0i32, 0i32).on(FACE_UP))
+    assert out.trouble == .Some(Severity.Note) && out.last_fault == s.tick
+    assert out.used == 1000u64
+    assert scan_spot(s, scp(1i32, 0i32)).last_fault == 0u64
+    assert s.findings.len() == 2u64
+    assert s.most_used == 1000u64
+}
+
+/// A Covered Cable with nine Import Buses on it, one more than it has channels for.
+priv fn crowded_grid() -> Grid {
+    let g: Grid = Grid.unmetered()
+    assert g.place(scp(0i32, 0i32), Kind.Heart)
+    for x in 1i32..10i32 {
+        assert g.place(scp(x, 0i32), Kind.Vein)
+        assert g.place(scp(x, 0i32).on(FACE_UP), Kind.Intake)
+    }
+    g
+}
+
+test "a full cable and the device that goes without a channel stand out" {
+    let g: Grid = crowded_grid()
+    let s: Scan = Scan.new()
+    s.anchor = .Some(scp(1i32, 0i32))
+    for _ in 0u64..60u64 {
+        g.begin_tick()
+        s.run(mut g)
+    }
+    let first: u64 = s.at.lookup(scp(1i32, 0i32)) ?? NONE
+    assert s.spots[first].channels == 8u64 && s.spots[first].limit == 8u64
+    assert s.spot_color(Layer.Channels, first).0 == LAY_WARN
+    let without: u64 = 0u64
+    let last: u64 = NONE
+    for i in 0u64..s.spots.len() {
+        if s.spots[i].starved {
+            without = without + 1u64
+            last = i
+        }
+    }
+    assert without == 1u64
+    assert s.spot_color(Layer.Channels, last).0 == LAY_BAD
+    assert s.spot_figure(Layer.Channels, last) == "No channel"
+    // The route of the one that goes without is cut where the count of channels changes.
+    let route: Vec<u64> = s.route(last)
+    let legs: Vec<Leg> = legs_of(s, route)
+    assert legs[0u64].from == 0u64 && legs[legs.len() - 1u64].to == route.len() - 1u64
+    for k in 1u64..(legs.len() - 1u64) {
+        assert legs[k].from == legs[k - 1u64].to
+        assert s.spots[legs[k].spot].channels > s.spots[legs[k - 1u64].spot].channels
+    }
+}

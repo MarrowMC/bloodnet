@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "FGF",
+    "GUG",
+    "FGF"
+  ],
+  "key": {
+    "F": "bloodnet:filament",
+    "G": "minecraft:glass_pane",
+    "U": "bloodnet:cortex"
+  },
+  "result": {
+    "id": "bloodnet:crafting_monitor",
+    "count": 1
+  }
+}

@@ -1,0 +1,129 @@
+namespace bloodnet
+
+// The page of a line's screen where the player picks what it makes: a list of what it can make with its
+// masks, and beside it what one of them takes and gives.
+
+/// Width of the list, and of what is told beside it.
+priv const PK_LIST: f32 = 151.0f32
+priv const PK_MORE: f32 = 131.0f32
+priv const PK_ROWS: u64 = 4u64
+
+/// What the list shows for line `l`: what it can make, what it is set to now even when it cannot, and what it could
+/// make with better optics.
+pub fn Grid.line_picks(g: Grid, l: u64) -> Vec<u64> {
+    let out: Vec<u64> = g.line_makes(l)
+    if g.fabs.lines[l].only != 0u64 {
+        if g.fabs.book.recipe_of(g.fabs.lines[l].only) is .Some(i) {
+            if !out.contains(i) {
+                out.push(i)
+            }
+        }
+    }
+    for i in g.line_finer(l) {
+        if !out.contains(i) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Where icon `i` of `n` starts, when they share the width `w`: side by side where there is room, and else
+/// closer together.
+pub fn icon_left(i: u64, n: u64, w: f32) -> f32 {
+    let step: f32 = if n < 2u64 { 0.0f32 } else { ((w - 16.0f32) / (n - 1u64).to_f32()).min(CELL) }
+    (i.to_f32() * step).floor()
+}
+
+/// One row of the list. One that the line cannot make is faint and is not chosen by a click. Returns true when the
+/// pointer is on it.
+priv fn draw_pick_row(mut live: Live, l: u64, die: u64, faint: bool, id: str, r: marrow.Rect) -> bool needs { marrow.Ui } {
+    let lit: bool = live.grid.fabs.lines[l].only == die
+    let name: str = if die == 0u64 { "Anything" } else { live.names.label(die) }
+    let it: marrow.Interaction = marrow.Ui.sense(id, marrow.UiRole.Button, name, r)
+    if lit || it.hovered {
+        ui_rect(r.x, r.y, r.w, r.h, if lit { UI_LINE } else { 0x262A34FFu32 })
+    }
+    if lit {
+        ui_rect(r.x, r.y, 2.0f32, r.h, UI_ACCENT)
+    }
+    if die != 0u64 {
+        marrow.Ui.item("${id}.item", live.grid.show(die, 1u64), marrow.rect(r.x + 4.0f32, r.y + 1.0f32, 16.0f32, 16.0f32))
+    }
+    if faint && !it.hovered {
+        ui_rect(r.x + 4.0f32, r.y + 1.0f32, 16.0f32, 16.0f32, FAB_VEIL)
+    }
+    ui_text("${id}.name", ui_fit(name, r.w - 25.0f32), r.x + 24.0f32, r.y + 5.0f32, if faint { UI_DIM } else { UI_TEXT })
+    if it.hovered {
+        marrow.Ui.capture_mouse()
+    }
+    if it.clicked && !faint {
+        live.actions.push(UiAction { kind: ACT_FAB_ONLY, slot: 0u64, item: die, one: false, left: 0u64, age: 0u64 })
+        live.tab = PAGE_LIST
+    }
+    it.hovered
+}
+
+/// The masks of the layers of recipe `i`, the lowest first, what a wafer takes, and what it gives.
+priv fn draw_pick_more(live: Live, l: u64, i: u64, x: f32, y: f32) needs { marrow.Ui } {
+    let optics: u8 = live.grid.fabs.lines[l].optics
+    let die: u64 = live.grid.fabs.book.recipes[i].gives.item
+    let id: str = "bloodnet.line.more"
+    ui_text("${id}.name", ui_fit(live.names.label(die), PK_MORE), x, y, UI_TEXT)
+    let layers: Vec<u64> = live.grid.fabs.book.recipes[i].layers.clone()
+    // Up to eight in a row, so that the masks of a tall chip stay apart.
+    let row: u64 = if layers.len() > 8u64 { (layers.len() + 1u64) / 2u64 } else { layers.len() }
+    let ix: f32 = x + 38.0f32
+    let iw: f32 = PK_MORE - 38.0f32
+    let at: f32 = y + 11.0f32
+    ui_text("${id}.masks", if layers.len() == 1u64 { "Layer" } else { "Layers" }, x, at + 4.0f32, UI_DIM)
+    for k in 0u64..layers.len() {
+        let mask: u64 = live.grid.fabs.book.layer_mask(layers[k])
+        let r: marrow.Rect = marrow.rect(ix + icon_left(k % row, row, iw), at + (k / row).to_f32() * 16.0f32, 16.0f32, 16.0f32)
+        marrow.Ui.item("${id}.mask.${k}", live.grid.show(mask, 1u64), r)
+        if marrow.Ui.hit_test(r) {
+            ui_tip("${id}.mask.tip", "Layer ${k + 1u64}: ${live.names.label(mask)}")
+        }
+    }
+    at = at + (if layers.len() > row { 32.0f32 } else { 16.0f32 }) + 1.0f32
+    let takes: Vec<Stack> = live.grid.fabs.book.takes(i)
+    ui_text("${id}.takes", "Takes", x, at + 4.0f32, UI_DIM)
+    for k in 0u64..takes.len() {
+        let r: marrow.Rect = marrow.rect(ix + icon_left(k, takes.len(), iw), at, 16.0f32, 16.0f32)
+        marrow.Ui.item("${id}.take.${k}", live.grid.show(takes[k].item, takes[k].count), r)
+        if marrow.Ui.hit_test(r) {
+            ui_tip("${id}.take.tip", "${takes[k].count} ${live.names.label(takes[k].item)}")
+        }
+    }
+    let lacks: str = live.grid.pick_lacks(l, i, live.names)
+    ui_text("${id}.gives", ui_fit(live.grid.gives_text(i, optics), PK_MORE), x, at + 18.0f32, UI_TEXT)
+    ui_text("${id}.time", ui_fit(if lacks.is_empty() { live.grid.fabs.book.time_text(i) } else { lacks }, PK_MORE), x, at + 18.0f32 + UI_ROW, if lacks.is_empty() { UI_DIM } else { UI_WARN })
+}
+
+/// The page: the list on the left, and on the right what the pointer is on, or else what is chosen.
+pub fn draw_pick(mut live: Live, th: kit_vanilla.VanillaTheme, l: u64, x: f32, y: f32) needs { marrow.Ui, marrow.Input } {
+    let picks: Vec<u64> = live.grid.line_picks(l)
+    let count: u64 = picks.len() + 1u64
+    let view: marrow.Rect = marrow.rect(x, y, PK_LIST, PK_ROWS.to_f32() * CELL + 2.0f32)
+    marrow.Ui.surface(view, ui_fill(UI_WELL, UI_LINE))
+    let first: u64 = 0u64
+    if count > PK_ROWS {
+        first = least(ui_scroll(live, th, "bloodnet.line.picks", view, marrow.rect(x + PK_LIST + 2.0f32, y, 6.0f32, view.h), count.to_f32() * CELL, CELL), count - PK_ROWS)
+    }
+    let can: Vec<u64> = live.grid.line_makes(l)
+    let shown: u64 = NONE
+    for k in 0u64..least(PK_ROWS, count) {
+        let at: u64 = first + k
+        let die: u64 = if at == 0u64 { 0u64 } else { live.grid.fabs.book.recipes[picks[at - 1u64]].gives.item }
+        if draw_pick_row(mut live, l, die, at > 0u64 && !can.contains(picks[at - 1u64]), "bloodnet.line.pick.${k}", marrow.rect(x + 1.0f32, y + 1.0f32 + k.to_f32() * CELL, PK_LIST - 2.0f32, CELL)) {
+            shown = at
+        }
+    }
+    let only: u64 = live.grid.fabs.lines[l].only
+    let of: Option<u64> = if shown == NONE { live.grid.fabs.book.recipe_of(only) } else if shown == 0u64 { .None } else { .Some(picks[shown - 1u64]) }
+    let mx: f32 = x + LN_IN - PK_MORE
+    if of is .Some(i) {
+        draw_pick_more(live, l, i, mx, y)
+    } else {
+        let _: f32 = ui_paragraph("bloodnet.line.any", if picks.is_empty() { "Put in masks to see what this line can make." } else { "Makes whatever its ingredients are for. Point at a die to see what it takes." }, mx, y + 2.0f32, PK_MORE, 5u64, UI_DIM)
+    }
+}

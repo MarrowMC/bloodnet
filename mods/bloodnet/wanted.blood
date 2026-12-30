@@ -1,0 +1,211 @@
+namespace bloodnet
+
+// What players had crafted: the row it stays in above the list of a Terminal, and the word they
+// get when a job of theirs ends.
+
+/// The most items a player has in that row. The oldest makes way.
+pub const WANTED_MAX: u64 = 9u64
+
+/// Something a player ordered. It stays above the list until they closed a Terminal after it was done.
+@derive(Copy, Eq)
+pub struct Wanted {
+    /// The player's id in the game, in two halves.
+    pub who: (u64, u64)
+    pub item: u64
+    /// They had a look at a Terminal since it was done.
+    pub seen: bool
+}
+
+/// The end of a crafting job somebody waits for.
+@derive(Copy, Eq)
+pub struct News {
+    pub who: (u64, u64)
+    pub item: u64
+    pub amount: u64
+    /// How many were made before it ended.
+    pub done: u64
+}
+
+/// The id of nobody. Machines order under it.
+pub const NOBODY: (u64, u64) = (0u64, 0u64)
+
+/// Notes that `who` ordered the job CPU `c` just started. With `pin`, the item goes into their row.
+pub fn Grid.ordered_by(mut g: Grid, c: u64, who: (u64, u64), pin: bool) {
+    g.crafts.cpus[c].job.owner = who
+    let item: u64 = g.crafts.cpus[c].job.item
+    if !pin || who == NOBODY {
+        return
+    }
+    g.wanted.retain { (w: Wanted) -> bool => w.who != who || w.item != item }
+    let mine: Vec<u64> = g.wanted_by(who)
+    if mine.len() >= WANTED_MAX {
+        let oldest: u64 = mine[0u64]
+        g.wanted.retain { (w: Wanted) -> bool => w.who != who || w.item != oldest }
+    }
+    g.wanted.push(Wanted { who, item, seen: false })
+}
+
+/// True while a job `who` ordered still makes `item`.
+pub fn Crafts.makes_for(c: Crafts, who: (u64, u64), item: u64) -> bool {
+    for cpu in c.cpus {
+        if cpu.busy && cpu.job.item == item && cpu.job.owner == who {
+            return true
+        }
+    }
+    false
+}
+
+/// What stays above the list for `who`, the oldest order first.
+pub fn Grid.wanted_by(g: Grid, who: (u64, u64)) -> Vec<u64> {
+    [w.item for w in g.wanted if w.who == who]
+}
+
+/// Notes that `who` closes a Terminal that had `shown` above its list. What is done may go. Returns
+/// whether that is anything.
+pub fn Grid.wanted_seen(mut g: Grid, who: (u64, u64), shown: Vec<Shown>) -> bool {
+    let any: bool = false
+    for i in 0u64..g.wanted.len() {
+        let w: Wanted = g.wanted[i]
+        if w.who != who || w.seen || g.crafts.makes_for(who, w.item) {
+            continue
+        }
+        for l in shown {
+            if l.item == w.item {
+                g.wanted[i].seen = true
+                any = true
+            }
+        }
+    }
+    any
+}
+
+/// Lets go of what `who` has seen, now that they open a Terminal again.
+pub fn Grid.wanted_renew(mut g: Grid, who: (u64, u64)) {
+    g.wanted.retain { (w: Wanted) -> bool => w.who != who || !w.seen }
+}
+
+/// Notes the end of the job of CPU `c`, if somebody waits for it.
+pub fn Grid.tell_end(mut g: Grid, c: u64) {
+    let who: (u64, u64) = g.crafts.cpus[c].job.owner
+    if who != NOBODY {
+        let item: u64 = g.crafts.cpus[c].job.item
+        let amount: u64 = g.crafts.cpus[c].job.amount
+        let done: u64 = least(g.crafts.cpus[c].job.done, amount)
+        g.crafts.news.push(News { who, item, amount, done })
+    }
+}
+
+/// Save section with the rows of all players.
+pub const SECTION_WANTED: u8 = 100u8
+
+/// Writes the rows.
+pub fn Grid.put_wanted(g: Grid) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for w in g.wanted {
+        out.push_u64_le(w.who.0)
+        out.push_u64_le(w.who.1)
+        out.push_u64_le(w.item)
+        out.push(if w.seen { 1u8 } else { 0u8 })
+    }
+    out
+}
+
+/// Reads them back.
+pub fn Grid.get_wanted(mut g: Grid, data: Vec<u8>) -> Option<bool> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data.view_of())
+    while r.remaining() > 0u64 {
+        let who: (u64, u64) = (r.u64_le()?, r.u64_le()?)
+        let item: u64 = r.u64_le()?
+        g.wanted.push(Wanted { who, item, seen: r.u8()? == 1u8 })
+    }
+    .Some(true)
+}
+
+/// Ticks a word about a job stays on the screen, and how many fit under each other.
+priv const NOTICE_TICKS: u64 = 100u64
+priv const NOTICES_SHOWN: u64 = 4u64
+
+/// A word about a job on its way to the screen.
+@derive(Copy)
+pub struct Notice {
+    pub news: News
+    /// The tick it was first shown in, or 0 while it waits for a place.
+    pub since: u64
+}
+
+/// Takes in what ended in this tick, and lets go of what was up long enough. While a screen of ours
+/// is open a word goes where all its messages go, also one that was up before.
+pub fn Live.run_news(mut live: Live) needs { marrow.WorldRead } {
+    if !live.grid.crafts.news.is_empty() {
+        let news: Vec<News> = std.mem.replace<Vec<News>>(mut live.grid.crafts.news, Vec.new<News>())
+        let me: (u64, u64) = marrow.WorldRead.player_uuid(marrow.LOCAL_PLAYER_ID) ?? NOBODY
+        let mine: u64 = live.grid.habit_of(me)
+        for n in news {
+            if n.who != me || !live.grid.habits[mine].options.tells {
+                continue
+            }
+            live.notices.push(Notice { news: n, since: 0u64 })
+        }
+    }
+    if live.screen != Screen.Closed && !live.notices.is_empty() {
+        let first: u64 = minus(live.notices.len(), NOTICES_SHOWN)
+        let words: str = ""
+        for i in first..live.notices.len() {
+            let line: str = live.news_line(live.notices[i].news)
+            words = if i == first { line } else { "${words} ${line}" }
+        }
+        live.notices.clear()
+        live.say(words)
+        return
+    }
+    let now: u64 = live.grid.tick
+    live.notices.retain { (n: Notice) -> bool => n.since == 0u64 || now < n.since + NOTICE_TICKS }
+    for i in 0u64..least(live.notices.len(), NOTICES_SHOWN) {
+        if live.notices[i].since == 0u64 {
+            live.notices[i].since = most(now, 1u64)
+        }
+    }
+}
+
+/// The word in two words.
+pub fn News.title(n: News) -> str {
+    if n.done >= n.amount { "Crafting done" } else { "Crafting failed" }
+}
+
+/// What it is about: "64 Stick", or "12 of 64 Stick".
+priv fn Live.news_text(live: Live, n: News) -> str {
+    let stuff: Stuff = live.stuff_of(n.item)
+    let name: str = live.names.label(n.item)
+    if n.done >= n.amount { "${amount_exact(stuff, n.amount)} ${name}" } else { "${amount_brief(stuff, n.done)} of ${amount_exact(stuff, n.amount)} ${name}" }
+}
+
+/// The word as one sentence.
+priv fn Live.news_line(live: Live, n: News) -> str {
+    "${n.title()}: ${live.news_text(n)}."
+}
+
+/// The words about jobs, in the top left corner and over whatever screen of the game or of another mod is open. What a block says
+/// about itself is on the right.
+pub fn draw_notices(live: Live) needs { marrow.Ui } {
+    if live.screen != Screen.Closed {
+        // They are about to become a message of that screen.
+        return
+    }
+    let (vw, _): (f32, f32) = marrow.Ui.viewport()
+    marrow.Ui.push_layer(marrow.UiLayer.Tooltip)
+    let y: f32 = 2.0f32
+    for i in 0u64..least(live.notices.len(), NOTICES_SHOWN) {
+        let n: News = live.notices[i].news
+        let good: bool = n.done >= n.amount
+        let what: str = ui_fit(live.news_text(n), (vw * 0.5f32 - 34.0f32).min(170.0f32))
+        let w: f32 = ui_text_w(what).max(ui_text_w(n.title())).ceil() + 32.0f32
+        let x: f32 = 2.0f32
+        marrow.Ui.surface(marrow.rect(x, y, w, 26.0f32), ui_fill(0x100A12F4u32, UI_LINE))
+        ui_rect(x, y, 2.0f32, 26.0f32, if good { UI_OK } else { UI_BAD })
+        marrow.Ui.item("bloodnet.news.${i}.icon", live.icon(n.item), marrow.rect(x + 6.0f32, y + 5.0f32, 16.0f32, 16.0f32))
+        ui_text("bloodnet.news.${i}.title", n.title(), x + 26.0f32, y + 4.0f32, if good { UI_OK } else { UI_BAD })
+        ui_text("bloodnet.news.${i}.what", what, x + 26.0f32, y + 14.0f32, UI_TEXT)
+        y = y + 28.0f32
+    }
+    marrow.Ui.pop_layer()
+}

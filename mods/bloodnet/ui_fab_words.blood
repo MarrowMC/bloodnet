@@ -1,0 +1,542 @@
+namespace bloodnet
+
+// The words and numbers about lines and Mask Writers: what one is doing or waits for, how fast it can
+// go, and what that takes. The screens, the Network Tool and the plate beside a block all say it with
+// these.
+
+/// What the machines of a line are together.
+pub const LINE_LABEL: str = "Fabrication Line"
+
+/// The names of the four sets of optics, the plainest first.
+pub fn optics_label(optics: u8) -> str {
+    match optics {
+        0u8 => "Contact optics",
+        1u8 => "Projection optics",
+        2u8 => "Deep UV optics",
+        _ => "Extreme UV optics",
+    }
+}
+
+/// What a stage is called on the screen of a line.
+pub fn FabStage.label(s: FabStage) -> str {
+    match s {
+        .Expose => "Expose",
+        .Etch => "Etch",
+        .Deposit => "Deposit",
+    }
+}
+
+/// The three stages, in the order a wafer goes through them.
+pub fn fab_stages() -> Vec<FabStage> {
+    [FabStage.Expose, FabStage.Etch, FabStage.Deposit]
+}
+
+/// `name` with "a" or "an" in front of it.
+pub fn with_article(name: str) -> str {
+    let an: bool = name.len() > 0u64 && "AEIOUaeiou".contains(name[0u64..1u64].clone())
+    "${if an { "an" } else { "a" }} ${name}"
+}
+
+/// `names` as one would say them, at most two of them: "Logic Die, Memory Die and 3 more".
+pub fn names_listed(names: Vec<str>) -> str {
+    match names.len() {
+        0u64 => "",
+        1u64 => names[0u64].clone(),
+        2u64 => "${names[0u64]} and ${names[1u64]}",
+        _ => "${names[0u64]}, ${names[1u64]} and ${names.len() - 2u64} more",
+    }
+}
+
+/// The item of the mask with the design `design`, for its name and its icon.
+pub fn FabBook.layer_mask(b: FabBook, design: u64) -> u64 {
+    if b.mask_of(design) is .Some(m) { m.mask } else { design }
+}
+
+/// The dies that need the design of the mask `mask`, in the order of the book.
+pub fn FabBook.dies_with(b: FabBook, mask: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for m in b.masks {
+        if m.mask != mask {
+            continue
+        }
+        for r in b.recipes {
+            if r.layers.contains(m.design) && !out.contains(r.gives.item) {
+                out.push(r.gives.item)
+            }
+        }
+    }
+    out
+}
+
+/// The machines of the kind `k` in it, as places in `blocks`, from left to right.
+pub fn FabLine.places(l: FabLine, k: Kind) -> Vec<u64> {
+    [i for i in 0u64..l.kinds.len() if l.kinds[i] == k]
+}
+
+/// The wafer in the machine at place `block`, as a place in `wafers`; `NONE` without one.
+pub fn FabLine.wafer_in(l: FabLine, block: u64) -> u64 {
+    for i in 0u64..l.wafers.len() {
+        if l.wafers[i].at == block {
+            return i
+        }
+    }
+    NONE
+}
+
+/// How many machines it has for each stage that work.
+pub fn FabLine.crew(l: FabLine) -> [u64; 3] {
+    let out: [u64; 3] = [0u64, 0u64, 0u64]
+    let on: Vec<bool> = l.fitted()
+    for i in 0u64..l.kinds.len() {
+        let s: u64 = match l.kinds[i] {
+            .Litho => 0u64,
+            .Etcher => 1u64,
+            _ => 2u64,
+        }
+        out[s] = out[s] + (if on[i] { 1u64 } else { 0u64 })
+    }
+    out
+}
+
+/// What would make it faster: the Power Circuits that its machines lack, or another machine.
+pub fn FabLine.hint(l: FabLine, names: Names) -> str {
+    let idle: u64 = 0u64
+    for on in l.fitted() {
+        idle = idle + (if on { 0u64 } else { 1u64 })
+    }
+    if idle == 0u64 {
+        return pace_hint(l.crew())
+    }
+    "${idle} ${if idle == 1u64 { "machine waits" } else { "machines wait" }} for ${minus(l.wants_parts(), l.parts)} ${names.label(machine_part())}s."
+}
+
+/// Wafers of `layers` layers that `crew` can finish in a minute, in thousandths, and the stage that keeps
+/// it from doing more. The slowest stage sets the pace of all.
+pub fn line_pace(crew: [u64; 3], layers: u64) -> (u64, FabStage) {
+    let most_wafers: u64 = NONE
+    let held: FabStage = FabStage.Expose
+    let all: Vec<FabStage> = fab_stages()
+    for i in 0u64..all.len() {
+        let wafers: u64 = TICKS_PER_SECOND * 60u64 * MILLI * crew[i] / (all[i].ticks() * most(layers, 1u64))
+        if wafers < most_wafers {
+            most_wafers = wafers
+            held = all[i]
+        }
+    }
+    (most_wafers, held)
+}
+
+/// The most dies line `l` can make in a minute, in thousandths: of the one it is set to, else of those under way, or
+/// while it does nothing of the one it makes fastest.
+pub fn Grid.line_rate(g: Grid, l: u64) -> u64 {
+    let crew: [u64; 3] = g.fabs.lines[l].crew()
+    let best: u64 = 0u64
+    let now: Vec<u64> = g.fabs.lines[l].under_way()
+    for i in g.line_may(l) {
+        if !now.is_empty() && !now.contains(g.fabs.book.recipes[i].gives.item) {
+            continue
+        }
+        let (wafers, _): (u64, FabStage) = line_pace(crew, g.fabs.book.recipes[i].layers.len())
+        best = most(best, wafers * g.fabs.book.recipes[i].yields(g.fabs.lines[l].optics))
+    }
+    best
+}
+
+/// A figure in thousandths with one decimal where there is one: 7500 becomes "7.5".
+pub fn tenths_text(milli: u64) -> str {
+    let tenths: u64 = (milli + 50u64) / 100u64
+    if tenths % 10u64 == 0u64 { group(tenths / 10u64) } else { "${group(tenths / 10u64)}.${tenths % 10u64}" }
+}
+
+/// How fast a line is that makes `milli` thousandths of a die in a minute.
+pub fn dies_a_minute(milli: u64) -> str {
+    if milli == 0u64 { "" } else { "Up to ${tenths_text(milli)} ${if milli == MILLI { "die" } else { "dies" }} a minute" }
+}
+
+/// What would make a line of these machines faster, or why nothing would.
+pub fn pace_hint(crew: [u64; 3]) -> str {
+    if crew[0u64] == 0u64 || crew[1u64] == 0u64 || crew[2u64] == 0u64 {
+        return ""
+    }
+    let (_, held): (u64, FabStage) = line_pace(crew, 1u64)
+    if held == FabStage.Expose {
+        return "As fast as one Lithography Machine can go."
+    }
+    if crew[0u64] + crew[1u64] + crew[2u64] < LINE_MAX {
+        return "One more ${held.kind().label()} would make it faster."
+    }
+    let other: FabStage = if held == FabStage.Etch { FabStage.Deposit } else { FabStage.Etch }
+    "Full row: swap ${with_article(other.kind().label())} for ${with_article(held.kind().label())}."
+}
+
+/// Energy a whole wafer of recipe `i` takes with the optics `optics`, in thousandths of a BU.
+pub fn Grid.wafer_energy(g: Grid, i: u64, optics: u8) -> u64 {
+    let layer: u64 = 0u64
+    for s in fab_stages() {
+        layer = layer + g.graph.tuning.used(s.energy(optics))
+    }
+    layer * g.fabs.book.recipes[i].layers.len()
+}
+
+/// Energy the machine at `pos` used in the last tick for what it works on, in thousandths of a BU: one of a
+/// line for its wafer, a Mask Writer for its mask. What it takes just to be there is not in it.
+pub fn Grid.fab_draw(g: Grid, pos: Pos) -> u64 {
+    if g.fabs.desk_of.lookup(pos) is .Some(d) {
+        return if g.fabs.desks[d].ran == g.tick { g.graph.tuning.used(DESK_ENERGY) / DESK_TICKS } else { 0u64 }
+    }
+    let .Some(l) = g.fabs.line_of.lookup(pos) else { return 0u64 }
+    let sum: u64 = 0u64
+    for w in g.fabs.lines[l].wafers {
+        if w.ran != g.tick {
+            continue
+        }
+        // A wafer that is done is given its next machine in the same tick.
+        let (s, at): (FabStage, u64) = if w.work > 0u64 { (w.stage, w.at) } else { (w.stage.before(), w.from) }
+        if at < g.fabs.lines[l].blocks.len() && g.fabs.lines[l].blocks[at] == pos {
+            sum = sum + g.graph.tuning.used(s.energy(g.fabs.lines[l].optics)) / s.ticks()
+        }
+    }
+    sum
+}
+
+/// Energy line `l` used in the last tick, in thousandths of a BU: for being there, and for the wafers its
+/// machines worked on.
+pub fn Grid.line_draw(g: Grid, l: u64) -> u64 {
+    let sum: u64 = 0u64
+    for pos in g.fabs.lines[l].blocks {
+        if g.graph.find(pos) is .Some(node) {
+            sum = sum + g.own_draw(node) + g.fab_draw(pos)
+        }
+    }
+    sum
+}
+
+/// The stage that comes before it, on the layer below for the first one.
+priv fn FabStage.before(s: FabStage) -> FabStage {
+    match s {
+        .Expose => FabStage.Deposit,
+        .Etch => FabStage.Expose,
+        .Deposit => FabStage.Etch,
+    }
+}
+
+/// The dies that are being made in line `l`, each once.
+pub fn FabLine.under_way(l: FabLine) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for w in l.wafers {
+        if !out.contains(w.die) {
+            out.push(w.die)
+        }
+    }
+    out
+}
+
+/// The wafers line `l` could work on: "Quartz Wafers" when it is one kind only, else just "wafers".
+priv fn Grid.wafers_text(g: Grid, l: u64, names: Names) -> str {
+    let one: u64 = 0u64
+    for i in g.line_may(l) {
+        let wafer: u64 = g.fabs.book.recipes[i].wafer
+        if one != 0u64 && one != wafer {
+            return "wafers"
+        }
+        one = wafer
+    }
+    if one == 0u64 { "wafers" } else { "${names.label(one)}s" }
+}
+
+/// What line `l` does while it is in the state `s`, or what it takes for it to go on.
+pub fn Grid.line_text(g: Grid, l: u64, s: LineState, names: Names) -> str {
+    match s {
+        .Working => {
+            let dies: Vec<str> = [names.label(die) for die in g.fabs.lines[l].under_way()]
+            if dies.is_empty() { "At work." } else { "Making ${names_listed(dies)}." }
+        }
+        .Offline => if g.graph.find(g.fabs.lines[l].pos) is .Some(node) { g.offline_text(node) } else { "Offline." },
+        .Needs(k) => needs_text(k),
+        .Doubled => TWO_TEXT,
+        .TooLong => long_text(),
+        .Empty => if g.fabs.lines[l].has_mask() { "Waiting for ${g.wafers_text(l, names)} and what goes on them." } else { "Put in a mask to begin." },
+        .NoMask(mask) => if mask == 0u64 { "Nothing writes a mask for this circuit." } else { "No ${names.label(mask)}. Put it in a mask slot." },
+        .Lacks(item) => "No ${names.label(item)}. Add some to go on.",
+        .TooFine(die) => "${names.label(die)} needs ${optics_label(g.fabs.book.optics_for(die))}.",
+        .Full => "Full. Take the finished dies out.",
+        .NoEnergy => "Not enough energy to go on.",
+    }
+}
+
+/// What to do about two lines in one.
+pub const TWO_TEXT: str = "Two Lithography Machines in this row. Take one away."
+
+/// What to do about a row that is too long for a line.
+pub fn long_text() -> str {
+    "More than ${LINE_MAX} machines in this row. Take some away."
+}
+
+/// What to do for a line that has no machine of the kind `k`.
+pub fn needs_text(k: Kind) -> str {
+    "Needs ${with_article(k.label())}. Place one in this row."
+}
+
+/// What the machine at `pos` does, one of a line or a Mask Writer, or what it takes for it to go on. A machine
+/// that is in no line says why.
+pub fn Grid.fab_text(g: Grid, pos: Pos, names: Names) -> str {
+    if g.fabs.desk_of.lookup(pos) is .Some(d) {
+        return g.desk_text(d, g.desk_state(d), names)
+    }
+    if g.fabs.line_of.lookup(pos) is .Some(l) {
+        if g.fabs.lines[l].fault == RowFault.None && !g.fabs.lines[l].runs(g.fabs.lines[l].place_of(pos)) {
+            return "Does not work yet. The line needs ${minus(g.fabs.lines[l].wants_parts(), g.fabs.lines[l].parts)} more ${names.label(machine_part())}s."
+        }
+        return g.line_text(l, g.line_state(l), names)
+    }
+    match g.machine_state(pos) {
+        .Doubled => TWO_TEXT,
+        .TooLong => long_text(),
+        _ => needs_text(Kind.Litho),
+    }
+}
+
+/// The same in one word, with its colour, for the machine at `pos` of a network that runs.
+pub fn Grid.fab_word(g: Grid, pos: Pos) -> (str, u32) {
+    let (works, rgba): (bool, u32) = if g.fabs.desk_of.lookup(pos) is .Some(d) {
+        (g.desk_state(d) == DeskState.Working, g.desk_state(d).color())
+    } else if g.fabs.line_of.lookup(pos) is .Some(l) {
+        let runs: bool = g.fabs.lines[l].fault != RowFault.None || g.fabs.lines[l].runs(g.fabs.lines[l].place_of(pos))
+        (runs && g.line_state(l) == LineState.Working, if runs { g.line_state(l).color() } else { UI_WARN })
+    } else {
+        return ("In no line", LAY_BAD)
+    }
+    if works { ("Working", LAY_FINE) } else { ("Waiting", if rgba == UI_DIM { INK_SOFT } else { LAY_WARN }) }
+}
+
+/// The least optics that make the die `die`.
+pub fn FabBook.optics_for(b: FabBook, die: u64) -> u8 {
+    if b.recipe_of(die) is .Some(i) { b.recipes[i].optics } else { 0u8 }
+}
+
+/// True with at least one mask in it.
+pub fn FabLine.has_mask(l: FabLine) -> bool {
+    for m in l.masks {
+        if m != 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+/// The colour that goes with what a line is doing.
+pub fn LineState.color(s: LineState) -> u32 {
+    match s {
+        .Working => UI_OK,
+        .Empty => UI_DIM,
+        .NoMask(_) | .Lacks(_) | .Full | .NoEnergy => UI_WARN,
+        .Offline | .Needs(_) | .Doubled | .TooLong | .TooFine(_) => UI_BAD,
+    }
+}
+
+/// How far a wafer is with its stage, in whole percent.
+pub fn Wafer.done_text(w: Wafer) -> str {
+    percent(permille(w.work, w.stage.ticks()))
+}
+
+/// Which layer a wafer is at: "Layer 2 of 3", or in short "2/3"; empty for one with a single layer.
+pub fn layer_text(b: FabBook, w: Wafer, short: bool) -> str {
+    let of: u64 = b.layers_of(w.die)
+    if of < 2u64 { "" } else if short { "${w.layer + 1u64}/${of}" } else { "Layer ${w.layer + 1u64} of ${of}" }
+}
+
+/// How many layers the die `die` has.
+pub fn FabBook.layers_of(b: FabBook, die: u64) -> u64 {
+    if b.recipe_of(die) is .Some(i) { b.recipes[i].layers.len() } else { 1u64 }
+}
+
+/// The mask that wafer `w` is exposed through at its layer, by its item; 0 when no recipe is left for it.
+pub fn FabBook.mask_at(b: FabBook, w: Wafer) -> u64 {
+    if b.recipe_of(w.die) is .Some(i) {
+        if w.layer < b.recipes[i].layers.len() {
+            return b.layer_mask(b.recipes[i].layers[w.layer])
+        }
+    }
+    0u64
+}
+
+/// Seconds that `ticks` of the `whole` still to go take, rounded up.
+priv fn seconds_to(ticks: u64, whole: u64) -> u64 {
+    (minus(whole, ticks) + TICKS_PER_SECOND - 1u64) / TICKS_PER_SECOND
+}
+
+/// Everything about a wafer in a machine, a line for each thing.
+pub fn wafer_tip(b: FabBook, w: Wafer, machine: Kind, names: Names) -> str {
+    let layers: u64 = b.layers_of(w.die)
+    let layer: str = if layers > 1u64 { "\nLayer ${w.layer + 1u64} of ${layers}" } else { "" }
+    let mask: u64 = if w.stage == FabStage.Expose { b.mask_at(w) } else { 0u64 }
+    let through: str = if mask == 0u64 { "" } else { "\nThrough ${names.label(mask)}" }
+    let done: str = if w.work >= w.stage.ticks() { "Done, waits for the next machine" } else { "${w.done_text()} done, ${span_text(seconds_to(w.work, w.stage.ticks()))} left" }
+    "${machine.label()}\n${names.label(w.die)}${layer}${through}\n${done}"
+}
+
+/// What a wafer of recipe `i` gives and what energy it takes.
+pub fn Grid.gives_text(g: Grid, i: u64, optics: u8) -> str {
+    // Told for the optics it needs when the line has none that will do.
+    let with: u8 = most(optics.to_u64(), g.fabs.book.recipes[i].optics.to_u64()).to_u8()
+    let n: u64 = g.fabs.book.recipes[i].yields(with)
+    "${group(n)} ${if n == 1u64 { "die" } else { "dies" }} for ${bu(g.wafer_energy(i, with))} BU"
+}
+
+/// How long a wafer of recipe `i` takes from the first stage to the last, when it never waits.
+pub fn FabBook.time_text(b: FabBook, i: u64) -> str {
+    let layer: u64 = 0u64
+    for s in fab_stages() {
+        layer = layer + s.ticks()
+    }
+    "${span_text(seconds_to(0u64, layer * b.recipes[i].layers.len()))} for each wafer"
+}
+
+/// The circuits line `l` has all masks for, but not the optics, as places in `FabBook.recipes`.
+pub fn Grid.line_finer(g: Grid, l: u64) -> Vec<u64> {
+    let designs: Vec<u64> = g.fabs.book.designs_in(g.fabs.lines[l])
+    let out: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..g.fabs.book.recipes.len() {
+        if g.fabs.book.recipes[i].optics > g.fabs.lines[l].optics && g.fabs.book.sound(i) && [d for d in g.fabs.book.recipes[i].layers if !designs.contains(d)].is_empty() {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// What keeps line `l` from making recipe `i` at all: its optics, or a mask that is not in it. Empty when nothing does.
+pub fn Grid.pick_lacks(g: Grid, l: u64, i: u64, names: Names) -> str {
+    if g.fabs.book.recipes[i].optics > g.fabs.lines[l].optics {
+        return "Needs ${optics_label(g.fabs.book.recipes[i].optics)}"
+    }
+    for design in g.fabs.book.recipes[i].layers {
+        let mask: u64 = g.fabs.book.layer_mask(design)
+        if !g.fabs.lines[l].masks.contains(mask) {
+            return "No ${names.label(mask)}"
+        }
+    }
+    ""
+}
+
+/// What Mask Writer `d` does while it is in the state `s`, or what it takes for it to go on.
+pub fn Grid.desk_text(g: Grid, d: u64, s: DeskState, names: Names) -> str {
+    match s {
+        .Working => "${if optics_tier(g.fabs.desks[d].want) == 0u8 { "Writing" } else { "Making" }} ${names.label(g.fabs.desks[d].want)}, ${span_text(g.fabs.desks[d].seconds_left())} left.",
+        .Offline => if g.graph.find(g.fabs.desks[d].pos) is .Some(node) { g.offline_text(node) } else { "Offline." },
+        .NoEnergy => "Not enough energy to go on.",
+        .NoChoice => "Choose a design to write.",
+        .Full => "Take the finished ${names.label(g.fabs.desks[d].want)} out first.",
+        .NoBlank => if g.fabs.book.mask_item(g.fabs.desks[d].want) is .Some(m) { "No ${names.label(m.blank)}. Put one in." } else { "No blank mask. Put one in." },
+        .WrongBlank(item) => "Needs ${with_article(names.label(item))}, not ${with_article(names.label(g.fabs.desks[d].blank.item))}.",
+        .Lacks(item) => {
+            let short: u64 = if g.desk_lacks(d) is .Some(st) { st.count } else { 0u64 }
+            let have: u64 = count_in(g.fabs.desks[d].parts, item)
+            if have == 0u64 { "No ${names.label(item)}. Put ${short} in." } else { "${names.label(item)}: ${have} of ${have + short}. Put ${short} more in." }
+        },
+    }
+}
+
+/// Seconds until the mask that is being written is done.
+pub fn MaskDesk.seconds_left(d: MaskDesk) -> u64 {
+    seconds_to(d.work, DESK_TICKS)
+}
+
+/// The colour that goes with what a Mask Writer is doing.
+pub fn DeskState.color(s: DeskState) -> u32 {
+    match s {
+        .Working => UI_OK,
+        .NoChoice => UI_DIM,
+        .NoBlank | .WrongBlank(_) | .Lacks(_) | .Full | .NoEnergy => UI_WARN,
+        .Offline => UI_BAD,
+    }
+}
+
+/// What better optics do for a line, in short lines for beside the pointer.
+pub const OPTICS_TEXT: str = "Finer circuits, and twice the dies\nfrom simpler ones, for more energy"
+
+/// What the mask `mask` is good for, or a set of optics.
+pub fn FabBook.used_for(b: FabBook, mask: u64, names: Names) -> str {
+    if optics_tier(mask) != 0u8 {
+        return "For a line: finer circuits, twice the dies."
+    }
+    let dies: Vec<str> = [names.label(die) for die in b.dies_with(mask)]
+    if dies.is_empty() { "No circuit uses it." } else { "For ${names_listed(dies)}." }
+}
+
+/// What a Mask Writer uses up for `m`: the blank, and then the circuits.
+pub fn FabMask.needs(m: FabMask) -> Vec<Stack> {
+    let out: Vec<Stack> = [Stack { item: m.blank, count: 1u64 }]
+    for c in m.costs {
+        if c.count > 0u64 {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// How many of `item` the player has for Mask Writer `d`: those in the inventory, and those in it already.
+pub fn Live.has_for_desk(live: Live, d: u64, item: u64) -> u64 {
+    let n: u64 = count_in([live.grid.fabs.desks[d].blank], item) + count_in(live.grid.fabs.desks[d].parts, item)
+    for h in live.inv {
+        if h.item == item {
+            n = n + h.count
+        }
+    }
+    n
+}
+
+/// True when the player has everything that Mask Writer `d` uses up for `m`.
+pub fn Live.can_write(live: Live, d: u64, m: FabMask) -> bool {
+    for st in m.needs() {
+        if live.has_for_desk(d, st.item) < st.count {
+            return false
+        }
+    }
+    true
+}
+
+/// What stands beside the pointer on the design `m` in the list of Mask Writer `d`: its name, what it is for, and of
+/// everything it takes how many the player has.
+pub fn Live.design_tip(live: Live, d: u64, m: FabMask) -> str {
+    let tip: str = "${live.names.label(m.mask)}\n${if m.fits == 0u8 { live.grid.fabs.book.used_for(m.mask, live.names) } else { "No mask, but optics for a Lithography Machine\n${OPTICS_TEXT}" }}"
+    for st in m.needs() {
+        tip = "${tip}\n${live.names.label(st.item)}: ${least(live.has_for_desk(d, st.item), st.count)} of ${st.count}"
+    }
+    tip
+}
+
+/// How the line of the machine at `pos` or the Mask Writer there is set up: what is set, and to what.
+pub fn Grid.fab_rows(g: Grid, pos: Pos, names: Names) -> Vec<(str, str)> {
+    let rows: Vec<(str, str)> = Vec.new<(str, str)>()
+    if g.fabs.desk_of.lookup(pos) is .Some(d) {
+        let want: u64 = g.fabs.desks[d].want
+        rows.push(("Writes", if want == 0u64 { "nothing" } else { names.label(want) }))
+        let made: Option<FabMask> = g.fabs.book.mask_item(want)
+        let blank: Stack = g.fabs.desks[d].blank
+        rows.push((if blank.count > 0u64 { names.label(blank.item) } else if made is .Some(m) { names.label(m.blank) } else { "Blank masks" }, "${blank.count}"))
+        if made is .Some(m) {
+            for c in m.costs {
+                if c.count > 0u64 {
+                    rows.push((names.label(c.item), "${count_in(g.fabs.desks[d].parts, c.item)} of ${c.count}"))
+                }
+            }
+        }
+        for st in g.desk_spare(d) {
+            rows.push((names.label(st.item), "${st.count}, not needed"))
+        }
+    }
+    if g.fabs.line_of.lookup(pos) is .Some(l) {
+        let line: FabLine = g.fabs.lines[l].clone()
+        rows.push(("Makes", if line.only == 0u64 { "anything" } else { names.label(line.only) }))
+        rows.push(("Masks", "${[m for m in line.masks if m != 0u64].len()} of ${line.masks.len()}"))
+        rows.push(("Optics", optics_label(line.optics).replace(" optics", "")))
+        if line.wants_parts() > 0u64 {
+            rows.push(("Power Circuits", "${line.parts} of ${line.wants_parts()}"))
+        }
+        let rate: u64 = g.line_rate(l)
+        if rate > 0u64 {
+            rows.push(("Dies a minute", "up to ${tenths_text(rate)}"))
+        }
+    }
+    rows
+}

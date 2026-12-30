@@ -1,0 +1,292 @@
+namespace bloodnet
+
+/// `UiAction.kind`: put Wireless Boosters from an inventory slot into a Wireless Access Point.
+pub const ACT_BOOST: u8 = 60u8
+/// `UiAction.kind`: hand the boosters in a Wireless Access Point back to the player.
+pub const ACT_UNBOOST: u8 = 61u8
+/// `UiAction.kind`: link the Wireless Terminal in an inventory slot to a Wireless Access Point.
+pub const ACT_LINK: u8 = 62u8
+
+/// Items to leave in the world on the next tick.
+@derive(Copy)
+pub struct Shed {
+    pub pos: Pos
+    pub item: u64
+    pub count: u64
+    /// The piece in it, if it is a spatial cell.
+    pub piece: u64
+}
+
+/// What wireless access keeps in mind between ticks. Not saved.
+pub struct ReachLive {
+    /// A click with a Wireless Terminal waits for the next tick.
+    pub tapped: bool
+    pub tap_player: u32
+    /// The item it was made with.
+    pub tap_item: u64
+    pub tap_tick: u64
+    /// The bloodnet block it was used on, if any.
+    pub tap_pos: Option<Pos>
+    /// The item whose key was pressed, until the next tick; or 0.
+    pub keyed: u64
+    /// Which of the two keys were down in the last frame.
+    pub keys_down: [bool; 2]
+    /// The Wireless Terminal the open Terminal screen is run from; 0 at a block.
+    pub handset: u64
+    /// What blocks that were taken away held.
+    pub spills: Vec<Shed>
+    pub jar: JarLive
+}
+
+/// Nothing going on.
+pub fn ReachLive.new() -> ReachLive {
+    ReachLive { tapped: false, tap_player: 0u32, tap_item: 0u64, tap_tick: 0u64, tap_pos: .None, keyed: 0u64, keys_down: [false, false], handset: 0u64, spills: Vec.new<Shed>(), jar: JarLive.new() }
+}
+
+/// Notes a click with the Wireless Terminal `item`, on the block at `pos` or in the air. A click on
+/// a block can be reported a second time without the block.
+pub fn Live.tap_handset(mut live: Live, player: u32, item: u64, pos: Option<Pos>) {
+    if !live.reach.tapped {
+        live.reach.tapped = true
+        live.reach.tap_pos = .None
+        live.reach.tap_tick = live.grid.tick
+    }
+    live.reach.tap_player = player
+    live.reach.tap_item = item
+    if pos is .Some(p) {
+        live.reach.tap_pos = .Some(p)
+    }
+}
+
+/// True for the blocks a Wireless Terminal is used on rather than opened from.
+pub fn Kind.takes_handset(k: Kind) -> bool {
+    k is .AccessPoint | .Acceptor | .EnergyCell | .DenseCell | .CoreCell | .CreativeCell
+}
+
+/// Notes when the key of a Wireless Terminal goes down. A frame can be left out while the network
+/// works, so this goes by the key being down as well as by the moment it was pressed.
+pub fn Live.watch_keys(mut live: Live) needs { marrow.Input } {
+    let items: [u64; 2] = [id_of(HANDSET_PATH), id_of(CRAFT_HANDSET_PATH)]
+    for i in 0u64..2u64 {
+        let down: bool = marrow.Input.keybind_down(items[i]) || marrow.Input.keybind_just_pressed(items[i])
+        if down && !live.reach.keys_down[i] {
+            live.reach.keyed = items[i]
+        }
+        live.reach.keys_down[i] = down
+    }
+}
+
+/// The slot of the Wireless Terminal `item` a player clicked with. Marrow names the item in the hand but
+/// not its data, and the slot it gives for the hand can be out of date, so this is the terminal
+/// in the hotbar or the off hand; with more than one, the one in the slot Marrow gives.
+priv fn slot_in_hand(player: u32, item: u64) -> Option<u16> needs { marrow.WorldRead } {
+    let out: Option<u16> = .None
+    let hand: u16 = marrow.WorldRead.player_selected_slot(player.to_u64()).to_u16()
+    for i in 0u16..10u16 {
+        let slot: u16 = if i == 9u16 { 40u16 } else { i }
+        let h: Held = held_of(marrow.WorldRead.player_slot_get(player, slot))
+        if h.count > 0u64 && h.item == item && (out is .None || slot == hand) {
+            out = .Some(slot)
+        }
+    }
+    out
+}
+
+/// The handset that the Wireless Terminal in slot `slot` stands for, as an index in the records.
+/// One that was never used gets its record now.
+priv fn handset_in(mut live: Live, player: u32, slot: u16) -> Option<u64> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let h: Held = held_of(marrow.WorldRead.player_slot_get(player, slot))
+    if h.count == 0u64 || !is_handset(h.item) {
+        return .None
+    }
+    if h.carried() is .Some(c) {
+        if c.what == CARRY_HANDSET {
+            if live.grid.handset_at(c.id) is .Some(at) {
+                return .Some(at)
+            }
+        }
+    }
+    let c: Carried = Carried { what: CARRY_HANDSET, id: live.grid.new_handset() }
+    live.dirty = true
+    if !c.teach() || !put_carried(player, slot, h.item, c) {
+        return .None
+    }
+    live.grid.handset_at(c.id)
+}
+
+/// Links the handset at index `at` to the Access Point at `node`.
+priv fn link_handset(mut live: Live, at: u64, node: u64) {
+    live.grid.reach.handsets[at].link = live.grid.graph.nodes[node].pos
+    live.grid.reach.handsets[at].linked = true
+    live.dirty = true
+    let charge: u64 = live.grid.reach.handsets[at].charge
+    live.say(if charge == 0u64 { "Linked. Now use the terminal on an Energy Cell or an Energy Acceptor to charge it." } else { "Linked. The battery holds ${bu(charge)} BU." })
+}
+
+priv fn feed_handset(mut live: Live, at: u64, node: u64) {
+    let most_of_it: u64 = live.grid.reach.handsets[at].capacity(live.grid.graph.tuning)
+    if live.grid.reach.handsets[at].charge >= most_of_it {
+        live.say("The battery is full: ${bu(most_of_it)} BU.")
+        return
+    }
+    let got: u64 = live.grid.charge_handset(at, node)
+    if got == 0u64 {
+        live.say(if live.grid.graph.online(node) { "This network has no energy to spare." } else { live.grid.offline_text(node) })
+        return
+    }
+    live.dirty = true
+    live.say("Charged. The battery holds ${bu(live.grid.reach.handsets[at].charge)} of ${bu(most_of_it)} BU.")
+}
+
+/// Opens what the handset at index `at`, which is the item `item`, is for. When it has no network
+/// it stays closed and this returns why.
+priv fn open_handset(mut live: Live, player: u32, item: u64, at: u64) -> Option<NoSignal> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let eye: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+    let h: Handset = live.grid.reach.handsets[at]
+    match live.grid.signal(h, marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID), eye.x, eye.y, eye.z) {
+        .Err(why) => .Some(why),
+        .Ok(s) => {
+            let door: Pos = live.grid.graph.nodes[s.node].pos
+            if live.show(if item == id_of(CRAFT_HANDSET_PATH) { Screen.CraftDesk } else { Screen.Console }, door, player) {
+                live.reach.handset = h.id
+            }
+            .None
+        }
+    }
+}
+
+/// Opens the Wireless Terminal whose key was pressed, wherever in the inventory it is. With more
+/// than one it is the first that has a network.
+pub fn Live.run_key(mut live: Live) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let item: u64 = live.reach.keyed
+    live.reach.keyed = 0u64
+    if item == 0u64 || live.want_open || live.screen != Screen.Closed {
+        return
+    }
+    let player: u32 = marrow.LOCAL_PLAYER_ID
+    let first: Option<NoSignal> = .None
+    for slot in 0u16..41u16 {
+        // The four slots in between are for armour.
+        if (slot >= 36u16 && slot < 40u16) || held_of(marrow.WorldRead.player_slot_get(player, slot)).item != item {
+            continue
+        }
+        let .Some(at) = handset_in(mut live, player, slot) else { continue }
+        let .Some(why) = open_handset(mut live, player, item, at) else { return }
+        first = .Some(first ?? why)
+    }
+    if first is .Some(why) {
+        live.say(live.grid.no_signal_text(why))
+    }
+}
+
+/// Carries out a click with a Wireless Terminal: links it, charges it or opens the network.
+pub fn Live.run_tap(mut live: Live) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !live.reach.tapped || live.grid.tick <= live.reach.tap_tick + 1u64 {
+        return
+    }
+    live.reach.tapped = false
+    if live.want_open || live.screen != Screen.Closed {
+        return
+    }
+    let player: u32 = live.reach.tap_player
+    let .Some(slot) = slot_in_hand(player, live.reach.tap_item) else { return }
+    let .Some(at) = handset_in(mut live, player, slot) else { return }
+    if live.reach.tap_pos is .Some(pos) {
+        let .Some(node) = live.grid.graph.find(pos) else { return }
+        if live.grid.graph.nodes[node].kind == Kind.AccessPoint {
+            link_handset(mut live, at, node)
+        } else {
+            feed_handset(mut live, at, node)
+        }
+        return
+    }
+    if open_handset(mut live, player, live.reach.tap_item, at) is .Some(why) {
+        live.say(live.grid.no_signal_text(why))
+    }
+}
+
+/// Why the Wireless Terminal that the open screen belongs to stays where it is.
+pub const HANDSET_IN_USE: str = "You are using this Wireless Terminal. Another Terminal can store it."
+
+/// True when `h` is the Wireless Terminal that the open screen belongs to.
+pub fn Live.is_in_use(live: Live, h: Held) -> bool {
+    let .Some(c) = h.carried() else { return false }
+    live.reach.handset != 0u64 && c == (Carried { what: CARRY_HANDSET, id: live.reach.handset })
+}
+
+/// Keeps the screens of a Wireless Terminal going, the Terminal and what is opened from it: takes its energy, follows the player
+/// from one Access Point to the next, and closes it with the reason once there is none.
+pub fn Live.run_handset(mut live: Live) needs { marrow.WorldRead } {
+    if live.reach.handset == 0u64 || live.screen == Screen.Closed || live.want_close {
+        return
+    }
+    let .Some(at) = live.grid.handset_at(live.reach.handset) else { return }
+    let eye: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+    let h: Handset = live.grid.reach.handsets[at]
+    match live.grid.signal(h, marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID), eye.x, eye.y, eye.z) {
+        .Err(why) => {
+            live.say(live.grid.no_signal_text(why))
+            live.want_close = true
+        }
+        .Ok(s) => {
+            live.screen_pos = live.grid.graph.nodes[s.node].pos
+            live.grid.reach.handsets[at].charge = minus(h.charge, live.grid.graph.tuning.handset_draw(s.distance))
+            live.dirty = true
+        }
+    }
+}
+
+/// Carries out what the player did on the screen of the Access Point at `node`.
+pub fn reach_action(mut live: Live, node: u64, a: UiAction) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let player: u32 = live.screen_player
+    let booster: u64 = id_of("wireless_booster")
+    if a.kind == ACT_LINK {
+        if handset_in(mut live, player, inv_slot(a.slot)) is .Some(at) {
+            link_handset(mut live, at, node)
+        }
+        return
+    }
+    let have: u64 = live.grid.graph.nodes[node].boosters
+    if a.kind == ACT_BOOST {
+        let slot: u16 = inv_slot(a.slot)
+        let h: Held = held_of(marrow.WorldRead.player_slot_get(player, slot))
+        if h.count == 0u64 || h.item != booster {
+            return
+        }
+        live.grid.note_stack(h.item, h.count)
+        let add: u64 = least(if a.one { 1u64 } else { h.count }, BOOSTERS_MAX - have)
+        if add == 0u64 {
+            live.say("It holds ${BOOSTERS_MAX} boosters at most.")
+            return
+        }
+        if marrow.WorldWrite.set_player_slot(player, slot, stack_of(h.item, h.count - add)) {
+            live.grid.graph.nodes[node].boosters = have + add
+            live.grid.rebuild()
+            live.dirty = true
+        }
+    } else if a.kind == ACT_UNBOOST && have > 0u64 {
+        let want: u64 = if a.one { 1u64 } else { have }
+        let got: u64 = hand_over(mut live, booster, want)
+        if got == 0u64 {
+            live.say("Your inventory has no room for the boosters.")
+            return
+        }
+        live.grid.graph.nodes[node].boosters = have - got
+        live.grid.rebuild()
+        live.dirty = true
+    }
+}
+
+/// Leaves what blocks held lying where they stood.
+pub fn Live.run_spills(mut live: Live) needs { marrow.WorldWrite } {
+    for s in live.reach.spills {
+        if s.piece != 0u64 {
+            drop_carried(s.pos, s.item, Carried { what: CARRY_JAR, id: s.piece })
+            continue
+        }
+        let at: marrow.Vec3d = marrow.Vec3d { x: s.pos.x.to_f64() + 0.5f64, y: s.pos.y.to_f64() + 0.5f64, z: s.pos.z.to_f64() + 0.5f64 }
+        let key: resource.ResourceKey = resource.key_new(.Item, content.canonical_fold_id28(s.item), 0u32)
+        let _: ai.EntityId = marrow.WorldWrite.drop_item(s.pos.dim, at, resource.stack_new(key, to_delta(s.count)))
+    }
+    live.reach.spills.clear()
+}

@@ -1,0 +1,74 @@
+namespace bloodnet
+
+priv fn dp(x: i32) -> Pos {
+    Pos.at(0i32, x, 64i32, 0i32)
+}
+
+test "a Drive does not connect through its front" {
+    let g: Grid = Grid.unmetered()
+    assert g.place(dp(0i32), Kind.Drive) && g.place(dp(1i32), Kind.Vein) && g.place(dp(-1i32), Kind.Vein)
+    assert g.graph.nets.len() == 1u64
+    assert g.set_front(0u64, FACE_EAST)
+    assert g.graph.nets.len() == 2u64
+    assert g.graph.across(0u64, FACE_WEST) != NONE && g.graph.across(1u64, FACE_WEST) == NONE
+    // Nothing new, so nothing to do.
+    assert !g.set_front(0u64, FACE_EAST)
+}
+
+test "the way a Drive faces is read from its state number and kept in the save" {
+    let s: Shapes = Shapes.new()
+    let .Some(first) = s.turns.lookup(Kind.Drive.code()) else { assert false; return }
+    assert s.front(Kind.Drive, first) == .Some(FACE_NORTH)
+    assert s.front(Kind.Drive, first + 1u32) == .Some(FACE_SOUTH)
+    assert s.front(Kind.Drive, first + 2u32) == .Some(FACE_WEST)
+    assert s.front(Kind.Drive, first + 3u32) == .Some(FACE_EAST)
+    assert s.front(Kind.Drive, first + 4u32) == .None && s.front(Kind.Drive, 0u32) == .None
+    assert s.front(Kind.Vein, first) == .None
+    let g: Grid = Grid.unmetered()
+    assert g.place(dp(0i32), Kind.Drive) && g.set_front(0u64, FACE_WEST)
+    let .Some(back) = Grid.decode(g.encode().view_of()) else { assert false; return }
+    assert back.graph.nodes[0u64].front == FACE_WEST
+}
+
+test "taking the cells out of a Drive keeps what is in them" {
+    let g: Grid = Grid.unmetered()
+    assert g.place(dp(0i32), Kind.Drive)
+    for bay in 0u64..DRIVE_SLOTS {
+        assert g.graph.free_slot(0u64) == .Some(bay)
+        assert g.slot_put(0u64, bay, g.new_cell(0u8, Stuff.Items)) != 0u64
+    }
+    assert g.graph.free_slot(0u64) is .None
+    assert g.store(0u64, 77u64, 40u64).stored == 40u64
+    let ids: Vec<u64> = g.strip_slots(0u64)
+    assert ids.len() == DRIVE_SLOTS
+    assert g.remove(dp(0i32)) == .Some(Kind.Drive)
+    let held: u64 = 0u64
+    for c in g.cells {
+        held = held + c.count(77u64)
+    }
+    assert held == 40u64
+}
+
+test "bays run from the top left: two to a row in a Drive, down each side in an IO Port" {
+    // Seen from the front, a Drive that faces north has east on its left.
+    let (x0, y0): (f32, f32) = bay_corner(Kind.Drive, 0u64)
+    let (x1, y1): (f32, f32) = bay_corner(Kind.Drive, 1u64)
+    let (_, y2): (f32, f32) = bay_corner(Kind.Drive, 2u64)
+    assert x0 > x1 && y0 == y1 && y2 < y0
+    let (p0, q0): (f32, f32) = bay_corner(Kind.IoPort, 0u64)
+    let (p5, q5): (f32, f32) = bay_corner(Kind.IoPort, 5u64)
+    let (p6, q6): (f32, f32) = bay_corner(Kind.IoPort, 6u64)
+    assert p0 == p5 && p6 < p0 && q6 == q0 && q5 == -0.5f32
+}
+
+test "a new Drive faces the player, and its state says so" {
+    assert face_toward(180.0f32) == FACE_SOUTH && face_toward(-180.0f32) == FACE_SOUTH && face_toward(130.0f32) == FACE_EAST
+    assert face_toward(0.0f32) == FACE_NORTH && face_toward(-30.0f32) == FACE_NORTH && face_toward(-90.0f32) == FACE_WEST
+    assert face_toward(270.0f32) == FACE_WEST && face_toward(725.0f32) == FACE_NORTH
+    let s: Shapes = Shapes.new()
+    for face in [FACE_NORTH, FACE_EAST, FACE_SOUTH, FACE_WEST] {
+        let .Some(state) = s.turned(Kind.IoPort, face) else { assert false; return }
+        assert s.front(Kind.IoPort, state) == .Some(face)
+    }
+    assert s.turned(Kind.Vein, FACE_NORTH) is .None
+}

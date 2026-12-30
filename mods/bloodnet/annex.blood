@@ -1,0 +1,238 @@
+namespace bloodnet
+
+// Storage outside the cells: what a Storage Bus faces. The network lists it and uses it as it uses
+// a cell, by priority. A container can only be asked and changed through the world, so a move has
+// three steps: ask what fits or fetch what is wanted (annex_world.blood), move it as from any cell,
+// and put away what the bus has in hand. What is in a bus's hand counts as stock all the time, so
+// nothing is lost or counted twice in between.
+
+/// One way into what a Storage Bus faces: to its items, or to its fluids.
+@derive(Copy, Eq)
+pub struct Door {
+    pub stuff: Stuff
+    /// The side of the container that is touched.
+    pub face: u8
+    /// True for a container of the game itself, false for one of another mod.
+    pub slots: bool
+    /// True when others may put things in, and take things out.
+    pub takes: bool
+    pub gives: bool
+}
+
+/// What one Storage Bus knows of what it faces. None of it is saved.
+pub struct Annex {
+    /// The Storage Bus, and its index in `Graph.nodes`.
+    pub pos: Pos
+    pub node: u64
+    /// Index in `Grid.states` of its network, or `NONE` while it has no channel.
+    pub state: u64
+    /// The block or part of bloodnet's own it faces, as an index in `Graph.nodes`, or `NONE`.
+    pub own: u64
+    pub doors: Vec<Door>
+    /// What the network counts as being in there.
+    pub seen: Bag
+    /// How much more it has just said it takes, for the move that is being made.
+    pub room: Vec<Stack>
+    /// What did not fit at all when it was last tried.
+    pub shut: Map<u64, bool>
+    /// Marrow's number for the contents when they were last counted, and the tick that was.
+    pub mark: u64
+    pub counted: u64
+    /// Ticks between two looks, and the tick of the next one.
+    pub nap: u64
+    pub wake: u64
+    /// While what it has in hand finds no place: the tick it tries again.
+    pub retry: u64
+}
+
+/// A Storage Bus that has not looked yet.
+pub fn Annex.new(pos: Pos) -> Annex {
+    Annex {
+        pos
+        node: NONE
+        state: NONE
+        own: NONE
+        doors: Vec.new<Door>()
+        seen: Bag.new()
+        room: Vec.new<Stack>()
+        shut: Map.new<u64, bool>()
+        mark: 0u64
+        counted: 0u64
+        nap: 0u64
+        wake: 0u64
+        retry: 0u64
+    }
+}
+
+/// The way in for `stuff`, if there is one.
+pub fn Annex.door(a: Annex, stuff: Stuff) -> Option<Door> {
+    for d in a.doors {
+        if d.stuff == stuff {
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+/// Tells every Storage Bus which network it is in now. New ones are added, and those that are gone
+/// are forgotten.
+pub fn Grid.fit_annexes(mut g: Grid) {
+    let i: u64 = 0u64
+    while i < g.annexes.len() {
+        let pos: Pos = g.annexes[i].pos
+        let node: u64 = g.graph.find(pos) ?? NONE
+        if node != NONE && g.graph.nodes[node].kind == Kind.StorageBus {
+            g.seat_annex(i, node)
+            i = i + 1u64
+            continue
+        }
+        let last: u64 = g.annexes.len() - 1u64
+        if i != last {
+            let moved: Pos = g.annexes[last].pos
+            g.annexes.swap(i, last)
+            g.annex_of.insert(moved, i)
+        }
+        g.annexes.truncate(last)
+        let _: Option<u64> = g.annex_of.remove(pos)
+    }
+    for node in 0u64..g.graph.nodes.len() {
+        if g.graph.nodes[node].kind != Kind.StorageBus || g.annex_of.contains(g.graph.nodes[node].pos) {
+            continue
+        }
+        let pos: Pos = g.graph.nodes[node].pos
+        let at: u64 = g.annexes.len()
+        g.annex_of.insert(pos, at)
+        g.annexes.push(Annex.new(pos))
+        g.seat_annex(at, node)
+    }
+}
+
+priv fn Grid.seat_annex(mut g: Grid, k: u64, node: u64) {
+    let net: u64 = g.graph.nodes[node].net
+    let state: u64 = if net != NONE && g.graph.nodes[node].fed { g.graph.nets[net].state } else { NONE }
+    if g.annexes[k].state == NONE && state != NONE {
+        g.annexes[k].mark = 0u64
+        g.annexes[k].counted = 0u64
+        g.annexes[k].wake = 0u64
+    }
+    g.annexes[k].node = node
+    g.annexes[k].state = state
+    let pos: Pos = g.annexes[k].pos
+    g.annexes[k].own = g.graph.nook_at(pos.block().step(pos.side), face_opposite(pos.side)) ?? NONE
+}
+
+/// Everything Storage Bus `k` adds to the list of its network.
+pub fn Grid.annex_stock(g: Grid, k: u64) -> Vec<Stack> {
+    let out: Vec<Stack> = g.annexes[k].seen.stacks.clone()
+    for st in g.graph.nodes[g.annexes[k].node].depot.hold {
+        out.push(st)
+    }
+    out
+}
+
+/// Whether the filter of Storage Bus `k` lets `item` through. An empty one lets everything through,
+/// and one with an Inverter Card everything that is not in it.
+pub fn Grid.annex_filter(g: Grid, k: u64, item: u64) -> bool {
+    let node: u64 = g.annexes[k].node
+    g.graph.nodes[node].bus.is_open() || g.depot_covers(node, item) != g.graph.nodes[node].upgrades.has(Upgrade.Inverter)
+}
+
+/// True when `item` is in the filter of the Storage Bus at `node`, or a Fuzzy Card makes it so.
+priv fn Grid.depot_covers(g: Grid, node: u64, item: u64) -> bool {
+    g.graph.nodes[node].bus.covers(g.specials, item)
+}
+
+/// Whether the network may put `item` in through Storage Bus `k`.
+pub fn Grid.annex_takes(g: Grid, k: u64, item: u64) -> bool {
+    g.graph.nodes[g.annexes[k].node].depot.puts && g.annex_filter(k, item)
+}
+
+/// Whether the network may take `item` out through Storage Bus `k`.
+pub fn Grid.annex_gives(g: Grid, k: u64, item: u64) -> bool {
+    let node: u64 = g.annexes[k].node
+    g.graph.nodes[node].depot.gets && (!g.graph.nodes[node].depot.strict || g.annex_filter(k, item))
+}
+
+/// Whether the network lists `item` when it is behind Storage Bus `k` and can be taken out there.
+pub fn Grid.annex_lists(g: Grid, k: u64, item: u64) -> bool {
+    g.graph.nodes[g.annexes[k].node].depot.shows || g.annex_gives(k, item)
+}
+
+/// Whether Storage Bus `k` destroys what does not fit of `item`.
+pub fn Grid.annex_voids(g: Grid, k: u64, item: u64) -> bool {
+    g.graph.nodes[g.annexes[k].node].upgrades.has(Upgrade.Overflow) && g.annex_takes(k, item) && !(g.annexes[k].door(g.stuff_of(item)) is .None)
+}
+
+/// Whether `item` goes to Storage Bus `k` before it goes to others of the same priority: it is in
+/// its filter, or in what it faces.
+pub fn Grid.annex_prefers(g: Grid, k: u64, item: u64) -> bool {
+    let node: u64 = g.annexes[k].node
+    (g.depot_covers(node, item) && !g.graph.nodes[node].upgrades.has(Upgrade.Inverter)) || g.annexes[k].seen.count(item) > 0u64
+}
+
+/// How many more of `item` Storage Bus `k` has just said it takes.
+pub fn Grid.annex_room(g: Grid, k: u64, item: u64) -> u64 {
+    count_in(g.annexes[k].room, item)
+}
+
+/// Hands up to `amount` of `item` to Storage Bus `k`: as much as it said fits. Returns how many it
+/// took.
+pub fn Grid.annex_put(mut g: Grid, k: u64, item: u64, amount: u64) -> u64 {
+    let put: u64 = take_from(mut g.annexes[k].room, item, amount)
+    let node: u64 = g.annexes[k].node
+    add_to(mut g.graph.nodes[node].depot.hold, item, put)
+    put
+}
+
+/// Takes up to `amount` of `item` that Storage Bus `k` has fetched. Returns how many it had.
+pub fn Grid.annex_take(mut g: Grid, k: u64, item: u64, amount: u64) -> u64 {
+    let node: u64 = g.annexes[k].node
+    take_from(mut g.graph.nodes[node].depot.hold, item, amount)
+}
+
+/// Leaves `amount` of `item` with a Storage Bus of network `state` whatever it has room for. For a
+/// network without a cell to put it in. Returns false when there is no such bus.
+pub fn Grid.annex_force(mut g: Grid, state: u64, item: u64, amount: u64) -> bool {
+    let stuff: Stuff = g.stuff_of(item)
+    for m in 0u64..g.states[state].mounts.len() {
+        let k: u64 = g.states[state].mounts[m].annex
+        if k == NONE || g.annexes[k].door(stuff) is .None {
+            continue
+        }
+        let node: u64 = g.annexes[k].node
+        add_to(mut g.graph.nodes[node].depot.hold, item, amount)
+        return true
+    }
+    false
+}
+
+/// Storage Buses that network `state` can use.
+pub fn Grid.annex_count(g: Grid, state: u64) -> u64 {
+    minus(g.states[state].mounts.len(), g.states[state].ledger.cells)
+}
+
+/// Notes that Storage Bus `k` counted `fresh` in what it faces.
+pub fn Grid.recount_annex(mut g: Grid, k: u64, fresh: Bag) {
+    let state: u64 = g.annexes[k].state
+    if state != NONE {
+        for i in 0u64..g.annexes[k].seen.stacks.len() {
+            let was: Stack = g.annexes[k].seen.stacks[i]
+            g.states[state].ledger.sub(was.item, minus(was.count, fresh.count(was.item)))
+        }
+        for st in fresh.stacks {
+            g.states[state].ledger.add(st.item, minus(st.count, g.annexes[k].seen.count(st.item)))
+        }
+    }
+    g.annexes[k].seen = fresh.clone()
+}
+
+/// Drops the items a Storage Bus at `node` still has in hand where it was.
+pub fn Grid.spill_depot(mut g: Grid, node: u64) {
+    let pos: Pos = g.graph.nodes[node].pos
+    let hold: Vec<Stack> = std.mem.replace<Vec<Stack>>(mut g.graph.nodes[node].depot.hold, Vec.new<Stack>())
+    for st in hold {
+        if g.stuff_of(st.item) == Stuff.Items {
+            g.crafts.spill.push(Spill { pos: pos.block(), item: st.item, count: st.count })
+        }
+    }
+}

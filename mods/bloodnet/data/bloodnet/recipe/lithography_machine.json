@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "IGI",
+    "FLF",
+    "III"
+  ],
+  "key": {
+    "I": "minecraft:iron_ingot",
+    "G": "minecraft:glass",
+    "F": "bloodnet:filament",
+    "L": "minecraft:redstone_lamp"
+  },
+  "result": {
+    "id": "bloodnet:lithography_machine",
+    "count": 1
+  }
+}

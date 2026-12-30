@@ -1,0 +1,511 @@
+namespace bloodnet
+
+// Lines between the blocks around them: Pattern Providers, Interfaces, hoppers, and what is left when one is broken.
+
+priv const FW_CHIP: u64 = 301u64
+
+priv fn fw_mc(path: str) -> u64 {
+    marrow.channel_hash("minecraft:${path}")
+}
+
+priv fn fw_row(mut g: Grid, at: Pos, front: u8) {
+    let (left, right): (Pos, Pos) = (at.step(left_of(front)), at.step(face_opposite(left_of(front))))
+    for (pos, kind) in [(left, Kind.Etcher), (at, Kind.Litho), (right, Kind.Deposition)] {
+        assert g.place(pos, kind) && g.set_front(g.graph.find(pos) ?? NONE, front)
+    }
+}
+
+/// The pattern for circuit `i` in slot `slot` of the Provider at `at`.
+priv fn fw_card(mut g: Grid, at: Pos, slot: u64, i: u64) {
+    let takes: Vec<Stack> = g.fabs.book.takes(i)
+    let gives: Stack = g.fabs.book.recipes[i].gives
+    let _: u64 = ct_card(mut g, at, slot, PatternKind.Processing, takes, [gives])
+}
+
+/// The Provider below the line, and the one beside it below the Deposition Chamber.
+priv fn fw_giver() -> Pos {
+    cw(1i32, 1i32, 0i32)
+}
+
+priv fn fw_second() -> Pos {
+    cw(0i32, 1i32, 0i32)
+}
+
+/// The Lithography Machine; the Etcher is east of it, the Deposition Chamber west.
+priv fn fw_line() -> Pos {
+    cw(1i32, 2i32, 0i32)
+}
+
+/// A free network with a Drive, a CPU, a line that has the masks for logic and memory dies, a Provider with the
+/// pattern for logic dies below it, and one with an Assembler that makes a chip of one die of each.
+priv fn fw_grid() -> Grid {
+    let g: Grid = Grid.unmetered()
+    g.fabs.book = FabBook.sample()
+    for (pos, kind) in [(cw(0i32, 0i32, 0i32), Kind.Heart), (cw(1i32, 0i32, 0i32), Kind.Vein), (cw(-1i32, 0i32, 0i32), Kind.Drive), (cw(2i32, 0i32, 0i32), Kind.Memory1k), (fw_giver(), Kind.Provider), (cw(1i32, -1i32, 0i32), Kind.Provider), (cw(1i32, -2i32, 0i32), Kind.Workcell)] {
+        assert g.place(pos, kind)
+    }
+    fw_row(mut g, fw_line(), FACE_NORTH)
+    let cell: u64 = g.new_cell(3u8, Stuff.Items)
+    assert g.slot_put(g.graph.find(cw(-1i32, 0i32, 0i32)) ?? NONE, 0u64, cell) != 0u64
+    assert g.line_mask(0u64, 0u64, id_of("mask_logic")) is .Some(_) && g.line_mask(0u64, 4u64, id_of("mask_memory")) is .Some(_)
+    fw_card(mut g, fw_giver(), 0u64, 0u64)
+    let parts: Vec<Stack> = [Stack { item: id_of("die_logic"), count: 1u64 }, Stack { item: id_of("die_memory"), count: 1u64 }]
+    let _: u64 = ct_card(mut g, cw(1i32, -1i32, 0i32), 0u64, PatternKind.Crafting, parts, [Stack { item: FW_CHIP, count: 1u64 }])
+    g
+}
+
+/// Ingredients for `n` wafers of circuit `i` in storage.
+priv fn fw_stock(mut g: Grid, i: u64, n: u64) {
+    for st in g.fabs.book.takes(i) {
+        assert g.store(ct_state(g), st.item, st.count * n).stored == st.count * n
+    }
+}
+
+priv fn fw_run(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid, ticks: u64) {
+    for _ in 0u64..ticks {
+        g.begin_tick()
+        let _: bool = provide { marrow.SimHost(s) } { g.run_docks() }
+    }
+}
+
+priv fn fw_order(mut g: Grid, item: u64, amount: u64) {
+    let plan: Plan = ct_plan(g, item, amount)
+    assert plan.ready() && g.start_job(0u64, plan) is .None
+}
+
+/// Every one of `item` anywhere, what is in lines and Interfaces included.
+priv fn fw_all(g: Grid, item: u64) -> u64 {
+    let sum: u64 = ct_all(g, item)
+    for l in g.fabs.lines {
+        sum = sum + count_in(g.fabs.book.all_in(l), item)
+    }
+    for n in g.graph.nodes {
+        if n.kind.is_interface() {
+            sum = sum + count_in(n.shelf.have, item)
+        }
+    }
+    sum
+}
+
+/// Everything of `item` that lies on the ground.
+priv fn fw_ground(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item: u64) -> u64 {
+    let key: resource.ResourceKey = resource.key_new(.Item, content.canonical_fold_id28(item), 0u32)
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
+        let sum: u64 = 0u64
+        for d in st.dropped_items {
+            sum = sum + (if d.stack.key == key { to_count(d.stack.amount) } else { 0u64 })
+        }
+        sum
+    })
+}
+
+test "an order for dies goes through a line and the dies come back into the network" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = fw_grid()
+    // The Provider also has a pattern that uses the dies.
+    let _: u64 = ct_card(mut g, fw_giver(), 1u64, PatternKind.Crafting, [Stack { item: id_of("die_logic"), count: 1u64 }], [Stack { item: FW_CHIP + 1u64, count: 1u64 }])
+    fw_stock(mut g, 0u64, 12u64)
+    fw_order(mut g, id_of("die_logic"), 20u64)
+    for _ in 0u64..60u64 {
+        fw_run(s, mut g, 200u64)
+        // Nothing is lost on the way, and a wafer always comes with all that goes on it.
+        let dies: u64 = fw_all(g, id_of("die_logic"))
+        for st in g.fabs.book.takes(0u64) {
+            assert fw_all(g, st.item) == 12u64 - dies / 2u64
+        }
+        let stock: Vec<Stack> = g.fabs.lines[0u64].stock.clone()
+        assert count_in(stock, fw_mc("redstone")) == count_in(stock, id_of("silicon_wafer"))
+    }
+    assert !g.crafts.cpus[0u64].busy && ct_count(g, id_of("die_logic")) == 20u64
+    assert ct_count(g, id_of("silicon_wafer")) == 2u64 && g.fabs.lines[0u64].out.is_empty() && g.fabs.lines[0u64].wafers.is_empty()
+}
+
+test "a circuit is ordered, its dies are made in a line first, and then the circuit" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = fw_grid()
+    // Two Providers at two machines of one line, each with one of the dies.
+    assert g.place(fw_second(), Kind.Provider)
+    fw_card(mut g, fw_second(), 0u64, 1u64)
+    fw_stock(mut g, 0u64, 5u64)
+    fw_stock(mut g, 1u64, 5u64)
+    fw_order(mut g, FW_CHIP, 9u64)
+    fw_run(s, mut g, 15000u64)
+    assert !g.crafts.cpus[0u64].busy && ct_count(g, FW_CHIP) == 9u64
+    // Five wafers of each gave ten dies, one of each is left over.
+    assert ct_count(g, id_of("die_logic")) == 1u64 && ct_count(g, id_of("die_memory")) == 1u64
+    for item in [id_of("silicon_wafer"), fw_mc("copper_ingot"), id_of("etchant"), fw_mc("redstone"), fw_mc("quartz")] {
+        assert fw_all(g, item) == 0u64
+    }
+    assert fw_all(g, id_of("die_logic")) == 1u64
+}
+
+test "two Providers with the same pattern never put half a craft into a line that is nearly full" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = fw_grid()
+    assert g.place(fw_second(), Kind.Provider)
+    fw_card(mut g, fw_second(), 0u64, 0u64)
+    // This CPU hands out more than one craft in a tick.
+    for x in 3i32..10i32 {
+        assert g.place(cw(x, 0i32, 0i32), Kind.CoProcessor)
+    }
+    // Room for one more of the redstone, as much as anybody likes of the rest.
+    assert g.line_put(0u64, fw_mc("redstone"), 63u64, false) == 63u64
+    fw_stock(mut g, 0u64, 10u64)
+    fw_order(mut g, id_of("die_logic"), 20u64)
+    fw_run(s, mut g, 3u64)
+    // One craft went in, and no part of another waits in a Provider or in the line.
+    assert count_in(g.fabs.lines[0u64].stock, id_of("silicon_wafer")) + g.fabs.lines[0u64].wafers.len() <= 2u64
+    for x in g.crafts.supplies {
+        assert x.out.is_empty()
+    }
+    fw_run(s, mut g, 12000u64)
+    assert !g.crafts.cpus[0u64].busy && ct_count(g, id_of("die_logic")) == 20u64
+    assert fw_all(g, fw_mc("redstone")) == 63u64 && fw_all(g, id_of("silicon_wafer")) == 0u64
+}
+
+test "a Provider waits in front of a full line, and goes on when there is room" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = fw_grid()
+    assert g.line_put(0u64, fw_mc("redstone"), 100u64, false) == LINE_STOCK
+    fw_stock(mut g, 0u64, 3u64)
+    fw_order(mut g, id_of("die_logic"), 6u64)
+    fw_run(s, mut g, 600u64)
+    assert count_in(g.fabs.lines[0u64].stock, id_of("silicon_wafer")) == 0u64 && g.crafts.cpus[0u64].held.count(id_of("silicon_wafer")) == 3u64
+    assert g.line_unload(0u64, fw_mc("redstone"), 60u64, false) == 60u64
+    fw_run(s, mut g, 5000u64)
+    assert !g.crafts.cpus[0u64].busy && ct_count(g, id_of("die_logic")) == 6u64
+}
+
+test "a Provider in blocking mode gives a line one craft at a time" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = fw_grid()
+    let p: u64 = g.crafts.supply_of.lookup(fw_giver()) ?? NONE
+    g.crafts.supplies[p].blocking = true
+    fw_stock(mut g, 0u64, 6u64)
+    fw_order(mut g, id_of("die_logic"), 12u64)
+    let most_seen: u64 = 0u64
+    for _ in 0u64..9000u64 {
+        fw_run(s, mut g, 1u64)
+        most_seen = most(most_seen, count_in(g.fabs.lines[0u64].stock, id_of("silicon_wafer")))
+    }
+    assert most_seen <= 1u64 && !g.crafts.cpus[0u64].busy && ct_count(g, id_of("die_logic")) == 12u64
+}
+
+test "a Provider that waits for its result is let go by dies that another one fetched" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = fw_grid()
+    // The first Provider has no pattern for the line, but it is the first to look for results.
+    assert g.place(fw_second(), Kind.Provider)
+    fw_card(mut g, fw_second(), 0u64, 0u64)
+    g.crafts.supplies[g.crafts.supply_of.lookup(fw_giver()) ?? NONE].cards[0u64] = 0u64
+    let p: u64 = g.crafts.supply_of.lookup(fw_second()) ?? NONE
+    g.crafts.supplies[p].lock = Lock.UntilResult
+    fw_stock(mut g, 0u64, 4u64)
+    fw_order(mut g, id_of("die_logic"), 8u64)
+    fw_run(s, mut g, 12000u64)
+    assert !g.crafts.cpus[0u64].busy && ct_count(g, id_of("die_logic")) == 8u64
+}
+
+test "a Provider of another network in front of a line gets what it ordered, and no more" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = fw_grid()
+    // Before the window of the Lithography Machine nothing connects.
+    let far: Pos = fw_line().step(FACE_NORTH)
+    let (heart, vein): (Pos, Pos) = (cw(1i32, 2i32, -3i32), cw(1i32, 2i32, -2i32))
+    for (pos, kind) in [(far, Kind.Provider), (vein, Kind.Vein), (heart, Kind.Heart), (cw(0i32, 2i32, -3i32), Kind.Drive), (cw(2i32, 2i32, -3i32), Kind.Memory1k)] {
+        assert g.place(pos, kind)
+    }
+    let theirs: u64 = g.state_at(far) ?? NONE
+    assert theirs != NONE && theirs != ct_state(g) && g.state_at(fw_line()) == .Some(ct_state(g))
+    let cell: u64 = g.new_cell(3u8, Stuff.Items)
+    assert g.slot_put(g.graph.find(cw(0i32, 2i32, -3i32)) ?? NONE, 0u64, cell) != 0u64
+    fw_card(mut g, far, 0u64, 0u64)
+    for st in g.fabs.book.takes(0u64) {
+        assert g.store(theirs, st.item, 3u64).stored == 3u64
+    }
+    fw_stock(mut g, 0u64, 3u64)
+    // Both order the same dies at the same time.
+    let c: u64 = NONE
+    for i in 0u64..g.crafts.cpus.len() {
+        if g.crafts.cpus[i].home == theirs {
+            c = i
+        }
+    }
+    let p: Planner = g.plan_for(theirs, id_of("die_logic"), 6u64)
+    while !p.run(1000u64) {
+    }
+    let plan: Plan = p.plan(g.fluids)
+    assert plan.ready() && g.start_job(c, plan) is .None
+    // Dies of theirs that happen to wait in the line are not given to the network the line is in.
+    fw_run(s, mut g, 3u64)
+    assert g.all_due(theirs).count(id_of("die_logic")) > 0u64
+    add_to(mut g.fabs.lines[0u64].out, id_of("die_logic"), 2u64)
+    for _ in 0u64..5u64 {
+        g.begin_tick()
+        let gone: bool = provide { marrow.SimHost(s) } { g.send_dies() }
+        assert !gone
+    }
+    g.fabs.lines[0u64].out.clear()
+    let own: Plan = ct_plan(g, id_of("die_logic"), 6u64)
+    assert own.ready() && g.start_job(if c == 0u64 { 1u64 } else { 0u64 }, own) is .None
+    fw_run(s, mut g, 9000u64)
+    assert !g.crafts.cpus[0u64].busy && !g.crafts.cpus[1u64].busy
+    assert g.states[theirs].ledger.count(id_of("die_logic")) == 6u64 && ct_count(g, id_of("die_logic")) == 6u64
+    // What nobody ordered never goes to the other network while the line's own has a Provider here, but does without.
+    add_to(mut g.fabs.lines[0u64].out, id_of("die_logic"), 7u64)
+    fw_run(s, mut g, 10u64)
+    assert g.states[theirs].ledger.count(id_of("die_logic")) == 6u64 && ct_count(g, id_of("die_logic")) == 13u64
+    assert g.remove(fw_giver()) == .Some(Kind.Provider)
+    add_to(mut g.fabs.lines[0u64].out, id_of("die_logic"), 5u64)
+    fw_run(s, mut g, 10u64)
+    assert g.states[theirs].ledger.count(id_of("die_logic")) == 11u64 && ct_count(g, id_of("die_logic")) == 13u64
+}
+
+test "dies that nobody ordered go to the network the line is in" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = fw_grid()
+    // A hopper brought the ingredients.
+    for st in g.fabs.book.takes(0u64) {
+        assert g.line_put(0u64, st.item, 5u64, false) == 5u64
+    }
+    fw_run(s, mut g, 6000u64)
+    assert ct_count(g, id_of("die_logic")) == 10u64 && g.fabs.lines[0u64].out.is_empty()
+    // Without any helper they wait in the line.
+    let h: Grid = Grid.unmetered()
+    h.fabs.book = FabBook.sample()
+    fw_row(mut h, fw_line(), FACE_NORTH)
+    assert h.line_mask(0u64, 0u64, id_of("mask_logic")) is .Some(_)
+    for st in h.fabs.book.takes(0u64) {
+        assert h.line_put(0u64, st.item, 2u64, false) == 2u64
+    }
+    fw_run(s, mut h, 4000u64)
+    assert count_in(h.fabs.lines[0u64].out, id_of("die_logic")) == 4u64
+}
+
+test "an Interface beside a line feeds it with what it is set to keep, and takes its dies" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = fw_grid()
+    assert g.remove(fw_giver()) == .Some(Kind.Provider) && g.place(fw_second(), Kind.Interface)
+    let node: u64 = g.graph.find(fw_second()) ?? NONE
+    fw_stock(mut g, 0u64, 7u64)
+    assert g.store(ct_state(g), fw_mc("dirt"), 9u64).stored == 9u64
+    let slot: u64 = 0u64
+    for st in g.fabs.book.takes(0u64) {
+        g.shelf_set(node, slot, st.item, 4u64)
+        slot = slot + 1u64
+    }
+    g.shelf_set(node, slot, fw_mc("dirt"), 9u64)
+    for _ in 0u64..12000u64 {
+        g.begin_tick()
+        let _: bool = provide { marrow.SimHost(s) } { g.run_shelves(small_game(false)) || g.run_docks() }
+        if g.tick % 100u64 == 0u64 {
+            assert fw_all(g, id_of("silicon_wafer")) == 7u64 - fw_all(g, id_of("die_logic")) / 2u64
+        }
+    }
+    let _: bool = provide { marrow.SimHost(s) } { g.run_shelves(small_game(false)) }
+    assert ct_count(g, id_of("die_logic")) == 14u64 && fw_all(g, fw_mc("copper_ingot")) == 0u64
+    assert fw_all(g, fw_mc("dirt")) == 9u64 && count_in(g.fabs.lines[0u64].stock, fw_mc("dirt")) == 0u64
+}
+
+test "hoppers bring ingredients and masks to any machine of a line and take only dies" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    // No Controller, no cable.
+    let g: Grid = Grid.unmetered()
+    g.fabs.book = FabBook.sample()
+    fw_row(mut g, fw_line(), FACE_NORTH)
+    let (etcher, chamber): (Pos, Pos) = (fw_line().step(FACE_EAST), fw_line().step(FACE_WEST))
+    let (put, pull): (u8, u8) = (marrow.PORT_IO_OP_INSERT, marrow.PORT_IO_OP_EXTRACT)
+    let (logic, red): (u64, u64) = (id_of("mask_logic"), fw_mc("redstone"))
+    // Without a mask nothing is of use. Asking puts nothing in.
+    assert n_move(s, mut g, put, etcher, FACE_UP, red, 0u32, 1i64, false) == 0i64
+    assert n_move(s, mut g, put, etcher, FACE_UP, logic, 0u32, 1i64, true) == 1i64 && !g.fabs.lines[0u64].masks.contains(logic)
+    assert n_move(s, mut g, put, etcher, FACE_UP, logic, 0u32, 1i64, false) == 1i64 && g.fabs.lines[0u64].masks[0u64] == logic
+    assert n_move(s, mut g, put, chamber, FACE_WEST, logic, 0u32, 1i64, false) == 0i64
+    assert n_move(s, mut g, put, chamber, FACE_WEST, id_of("mask_power"), 0u32, 1i64, false) == 1i64 && g.fabs.lines[0u64].masks[1u64] == id_of("mask_power")
+    assert n_move(s, mut g, put, chamber, FACE_WEST, fw_mc("dirt"), 0u32, 1i64, false) == 0i64
+    for st in g.fabs.book.takes(0u64) {
+        assert n_move(s, mut g, put, chamber, FACE_UP, st.item, 0u32, 3i64, false) == 3i64
+    }
+    // Neither what waits nor a mask comes out.
+    for item in [red, id_of("silicon_wafer"), logic] {
+        assert n_move(s, mut g, pull, etcher, FACE_DOWN, item, 0u32, 1i64, false) == 0i64
+    }
+    fw_run(s, mut g, 4000u64)
+    let die: u64 = id_of("die_logic")
+    let seen: Vec<marrow.PortSlotView> = n_look(s, mut g, etcher, FACE_DOWN)
+    assert seen[0u64].resource_hash == die && seen[0u64].amount == 6i64 && seen[seen.len() - 1u64].amount == 0i64
+    for v in seen {
+        assert v.resource_hash != logic
+    }
+    assert n_move(s, mut g, pull, etcher, FACE_DOWN, die, 0u32, 4i64, true) == 4i64 && n_move(s, mut g, pull, etcher, FACE_DOWN, die, 0u32, 4i64, false) == 4i64
+    assert n_move(s, mut g, pull, fw_line(), FACE_DOWN, die, 0u32, 4i64, false) == 2i64 && n_move(s, mut g, pull, chamber, FACE_DOWN, die, 0u32, 4i64, false) == 0i64
+    // An Etcher that is in no line has no slots.
+    let lone: Pos = cw(9i32, 0i32, 0i32)
+    assert g.place(lone, Kind.Etcher) && n_move(s, mut g, put, lone, FACE_UP, id_of("mask_memory"), 0u32, 1i64, false) == 0i64
+}
+
+test "hoppers bring blanks to a Mask Writer and take the masks" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = Grid.unmetered()
+    g.fabs.book = FabBook.sample()
+    let at: Pos = cw(0i32, 0i32, 0i32)
+    assert g.place(at, Kind.MaskWriter)
+    let (put, pull): (u8, u8) = (marrow.PORT_IO_OP_INSERT, marrow.PORT_IO_OP_EXTRACT)
+    let (blank, mask): (u64, u64) = (id_of("blank_mask"), id_of("mask_sensor"))
+    g.desk_want(0u64, mask)
+    assert n_move(s, mut g, put, at, FACE_UP, mask, 0u32, 1i64, false) == 0i64
+    assert n_move(s, mut g, put, at, FACE_UP, blank, 0u32, 64i64, false) == DESK_BLANKS.to_i64() && n_move(s, mut g, put, at, FACE_UP, blank, 0u32, 1i64, false) == 0i64
+    assert n_move(s, mut g, pull, at, FACE_DOWN, blank, 0u32, 1i64, false) == 0i64
+    fw_run(s, mut g, DESK_TICKS + 5u64)
+    assert n_look(s, mut g, at, FACE_DOWN)[0u64].resource_hash == mask
+    assert n_move(s, mut g, pull, at, FACE_DOWN, mask, 0u32, 1i64, false) == 1i64 && n_move(s, mut g, pull, at, FACE_DOWN, mask, 0u32, 1i64, false) == 0i64
+}
+
+test "hoppers bring a Mask Writer the circuits of the chosen design, and never optics into a line" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = Grid.unmetered()
+    g.fabs.book = FabBook.sample_tiers()
+    fw_row(mut g, fw_line(), FACE_NORTH)
+    let at: Pos = cw(9i32, 0i32, 9i32)
+    assert g.place(at, Kind.MaskWriter)
+    let (put, pull): (u8, u8) = (marrow.PORT_IO_OP_INSERT, marrow.PORT_IO_OP_EXTRACT)
+    let (power, set): (u64, u64) = (id_of("circuit_power"), optics_item(1u8))
+    let desk: u64 = g.fabs.desk_of.lookup(at) ?? NONE
+    assert n_move(s, mut g, put, at, FACE_UP, power, 0u32, 9i64, false) == 0i64
+    g.desk_want(desk, id_of("mask_routing"))
+    assert n_move(s, mut g, put, at, FACE_UP, power, 0u32, 9i64, true) == 9i64 && n_move(s, mut g, put, at, FACE_UP, power, 0u32, 9i64, false) == 9i64
+    // What waits in it does not come out below.
+    assert n_move(s, mut g, pull, at, FACE_DOWN, power, 0u32, 1i64, false) == 0i64 && count_in(g.fabs.desks[desk].parts, power) == 9u64
+    assert n_move(s, mut g, put, fw_line(), FACE_UP, set, 0u32, 1i64, false) == 0i64 && g.fabs.lines[0u64].optics == 0u8
+}
+
+test "breaking a line in the middle of work drops what it held, once" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let live: Live = live_fresh()
+    live.shapes = Shapes.new()
+    live.grid = fw_grid()
+    fw_stock(mut live.grid, 0u64, 8u64)
+    fw_order(mut live.grid, id_of("die_logic"), 16u64)
+    fw_run(s, mut live.grid, 1500u64)
+    assert live.grid.fabs.lines[0u64].wafers.len() >= 2u64
+    let wafers: u64 = fw_all(live.grid, id_of("silicon_wafer"))
+    let dies: u64 = fw_all(live.grid, id_of("die_logic"))
+    // The Etcher holds nothing: a wafer in it waits for another one.
+    let etcher: Pos = fw_line().step(FACE_EAST)
+    live.screen = Screen.Line
+    live.screen_pos = fw_line().step(FACE_WEST)
+    let _: bool = provide { marrow.SimHost(s) } { live.hear_gone(etcher, .Some(Ware { kind: Kind.Etcher, tint: TINT_PLAIN }), false); true }
+    assert t_dropped(s) == 0u64 && fw_all(live.grid, id_of("silicon_wafer")) == wafers && !live.want_close
+    fw_run(s, mut live.grid, 5u64)
+    // The Lithography Machine holds everything, and the screen of the line goes with it wherever it was opened.
+    let _: bool = provide { marrow.SimHost(s) } { live.hear_gone(fw_line(), .Some(Ware { kind: Kind.Litho, tint: TINT_PLAIN }), false); true }
+    assert live.want_close && live.grid.fabs.lines.is_empty()
+    fw_run(s, mut live.grid, 5u64)
+    assert fw_ground(s, id_of("mask_logic")) == 1u64 && fw_ground(s, id_of("mask_memory")) == 1u64
+    assert fw_ground(s, id_of("silicon_wafer")) > 0u64
+    for st in live.grid.fabs.book.takes(0u64) {
+        assert fw_ground(s, st.item) + fw_all(live.grid, st.item) == wafers
+    }
+    assert fw_ground(s, id_of("die_logic")) + fw_all(live.grid, id_of("die_logic")) == dies
+}
+
+test "a Storage Bus on a line shows nothing" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = fw_grid()
+    assert g.place(fw_second(), Kind.Capillary) && g.place(fw_second().on(FACE_UP), Kind.StorageBus)
+    for st in g.fabs.book.takes(0u64) {
+        assert g.line_put(0u64, st.item, 5u64, false) == 5u64
+    }
+    l_run(s, mut g, 30u64)
+    assert ct_count(g, id_of("silicon_wafer")) == 0u64 && ct_count(g, id_of("die_logic")) == 0u64
+    assert g.store(ct_state(g), id_of("silicon_wafer"), 5u64).stored == 5u64
+    l_run(s, mut g, 30u64)
+    assert count_in(g.fabs.lines[0u64].stock, id_of("silicon_wafer")) == 5u64
+}
+
+test "power that reaches any machine of a line runs all of it, without a Controller" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let live: Live = live_fresh()
+    live.grid = Grid.new()
+    live.grid.fabs.book = FabBook.sample()
+    fw_row(mut live.grid, fw_line(), FACE_NORTH)
+    assert live.grid.line_mask(0u64, 0u64, id_of("mask_logic")) is .Some(_)
+    for st in live.grid.fabs.book.takes(0u64) {
+        assert live.grid.line_put(0u64, st.item, 1u64, false) == 1u64
+    }
+    let shapes: Shapes = Shapes.new()
+    let node: u64 = live.grid.graph.find(fw_line()) ?? NONE
+    // Another mod's cable at the Deposition Chamber.
+    let there: Pos = fw_line().step(FACE_WEST)
+    let given: u64 = 0u64
+    for t in 0u64..4000u64 {
+        live.grid.begin_tick()
+        given = given + provide { marrow.SimHost(s) } {
+            live.run_power()
+            if t < 20u64 { 0u64 } else { to_count(marrow.WorldWrite.port_insert(there.dim, there.x, there.y, there.z, FACE_ANY, marrow.PORT_DOMAIN_ENERGY, fe_key(), 0u32, 1000i64, false)) }
+        }
+        let _: bool = live.grid.run_fabs()
+        if t == 10u64 {
+            assert !live.grid.machine_lit(node)
+        } else if t > 30u64 {
+            assert live.grid.machine_lit(node)
+        }
+        let _: Vec<Reshape> = live.grid.reshape(shapes, fw_line(), false)
+        assert live.grid.stale_moods(shapes).is_empty()
+    }
+    assert given > 0u64 && count_in(live.grid.fabs.lines[0u64].out, id_of("die_logic")) == 2u64
+    // One that is gone is no port any more.
+    let left: bool = provide { marrow.SimHost(s) } {
+        live.hear_gone(there, .Some(Ware { kind: Kind.Deposition, tint: TINT_PLAIN }), false)
+        live.run_power()
+        acceptor_port(there).present
+    }
+    assert !left
+}
+
+test "an Import Bus takes the dies of a line, an Export Bus brings ingredients and masks" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let red: u64 = fw_mc("redstone")
+    for kind in [Kind.Intake, Kind.Outlet] {
+        let g: Grid = c_world(kind)
+        g.fabs.book = FabBook.sample()
+        // The bus is on the Etcher.
+        fw_row(mut g, c_pos(3i32, 0i32), FACE_SOUTH)
+        assert g.graph.nodes[g.graph.find(c_pos(2i32, 0i32)) ?? NONE].kind == Kind.Etcher
+        let state: u64 = g.state_at(c_pos(0i32, 0i32)) ?? NONE
+        if kind == Kind.Intake {
+            assert g.line_mask(0u64, 0u64, id_of("mask_logic")) is .Some(_) && g.line_put(0u64, red, 3u64, false) == 3u64
+            add_to(mut g.fabs.lines[0u64].out, id_of("die_logic"), 5u64)
+            assert c_run(s, mut g) == 5u64 && c_run(s, mut g) == 0u64
+            assert c_stored(g, id_of("die_logic")) == 5u64 && c_stored(g, red) == 0u64 && count_in(g.fabs.lines[0u64].stock, red) == 3u64
+            continue
+        }
+        assert g.store(state, red, 70u64).stored == 70u64 && g.store(state, id_of("mask_logic"), 2u64).stored == 2u64
+        assert g.graph.nodes[c_bus(g)].bus.set(0u64, id_of("mask_logic")) == 0u64
+        assert c_run(s, mut g) == 1u64 && g.fabs.lines[0u64].masks[0u64] == id_of("mask_logic")
+        g.graph.nodes[c_bus(g)].bus.wake = 0u64
+        assert c_run(s, mut g) == 0u64 && c_stored(g, id_of("mask_logic")) == 1u64
+        g.graph.nodes[c_bus(g)].bus.clear(0u64)
+        assert g.graph.nodes[c_bus(g)].bus.set(0u64, red) == 0u64
+        for _ in 0u64..60u64 {
+            let _: u64 = c_run(s, mut g)
+        }
+        assert count_in(g.fabs.lines[0u64].stock, red) == LINE_STOCK && c_stored(g, red) == 70u64 - LINE_STOCK
+    }
+}

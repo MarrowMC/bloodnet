@@ -1,0 +1,22 @@
+{
+  "replace": false,
+  "values": [
+    "bloodnet:artery",
+    "bloodnet:white_dyed_artery",
+    "bloodnet:orange_dyed_artery",
+    "bloodnet:magenta_dyed_artery",
+    "bloodnet:light_blue_dyed_artery",
+    "bloodnet:yellow_dyed_artery",
+    "bloodnet:lime_dyed_artery",
+    "bloodnet:pink_dyed_artery",
+    "bloodnet:gray_dyed_artery",
+    "bloodnet:light_gray_dyed_artery",
+    "bloodnet:cyan_dyed_artery",
+    "bloodnet:purple_dyed_artery",
+    "bloodnet:blue_dyed_artery",
+    "bloodnet:brown_dyed_artery",
+    "bloodnet:green_dyed_artery",
+    "bloodnet:red_dyed_artery",
+    "bloodnet:black_dyed_artery"
+  ]
+}

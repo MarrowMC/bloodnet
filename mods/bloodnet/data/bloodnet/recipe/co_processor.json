@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "FLF",
+    "LUL",
+    "FLF"
+  ],
+  "key": {
+    "F": "bloodnet:filament",
+    "L": "bloodnet:circuit_processor",
+    "U": "bloodnet:cortex"
+  },
+  "result": {
+    "id": "bloodnet:co_processor",
+    "count": 1
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    " B ",
+    "FLF",
+    "III"
+  ],
+  "key": {
+    "B": "bloodnet:wireless_booster",
+    "F": "bloodnet:filament",
+    "L": "bloodnet:circuit_radio",
+    "I": "minecraft:iron_ingot"
+  },
+  "result": {
+    "id": "bloodnet:access_point",
+    "count": 1
+  }
+}

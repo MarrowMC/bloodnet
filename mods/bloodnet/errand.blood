@@ -1,0 +1,185 @@
+namespace bloodnet
+
+// What a Spatial IO Port can do with its cell, and why it cannot. Everything here is known
+// without looking at the world; see spatial_live.blood for the rest.
+
+/// What a player can ask of a Spatial IO Port.
+@derive(Copy, Eq)
+pub enum Errand {
+    /// Move what is inside the pylons into the empty cell.
+    Lift,
+    /// Set down what is in the cell.
+    Lay,
+    /// Do both: what is inside the pylons and what is in the cell change places.
+    Swap,
+}
+
+/// Longest side of a piece that can be turned or carried to another dimension. The game takes
+/// no larger pictures.
+pub const TURN_SIDE: i32 = 48i32
+/// Blocks between a port and the piece it sets down when no pylons say where.
+priv const APART: i32 = 2i32
+/// How far from its port a piece can be set down.
+pub const LAY_REACH: i32 = 160i32
+
+/// The lowest height a block can be at in `dim`, and the first above the highest. Nothing in a
+/// dimension that is not one of the game's own.
+pub fn world_heights(dim: i32) -> Option<(i32, i32)> {
+    match dim {
+        0i32 => .Some((-64i32, 320i32)),
+        -1i32 | 1i32 => .Some((0i32, 256i32)),
+        _ => .None,
+    }
+}
+
+/// The size of the piece in a port's cell the way it is turned on the port's screen.
+pub fn Spatial.size_in(s: Spatial, b: Berth) -> Bounds {
+    let at: u64 = s.piece_at(b.piece)
+    if at == NONE { Bounds.none() } else { s.pieces[at].size.turned(b.turn) }
+}
+
+/// The box where the piece in a port's cell would land.
+pub fn Spatial.landing(s: Spatial, b: Berth) -> Bounds {
+    let size: Bounds = s.size_in(b)
+    Bounds { dim: b.corner.dim, x: b.corner.x, y: b.corner.y, z: b.corner.z, ..size }
+}
+
+/// Quarter turns that the piece in a port's cell still needs to lie as its screen shows. A move
+/// that was called off may have turned it before.
+pub fn Spatial.turn_left(s: Spatial, b: Berth) -> u8 {
+    let at: u64 = s.piece_at(b.piece)
+    if at == NONE { 0u8 } else { (b.turn + 4u8 - (s.pieces[at].turned & 3u8)) & 3u8 }
+}
+
+/// Picks a place to set the piece down: inside the pylons if they fit it, else on the far side of
+/// the port, seen from a player at `(x, z)`.
+pub fn Grid.aim_landing(mut g: Grid, berth: u64, frame: PylonFrame, x: f64, z: f64) {
+    let b: Berth = g.reach.spatial.berths[berth]
+    let size: Bounds = g.reach.spatial.size_in(b)
+    let corner: Pos = if frame.fault == FrameFault.None && frame.inner.bare() == size.bare() {
+        Pos.at(frame.inner.dim, frame.inner.x, frame.inner.y, frame.inner.z)
+    } else {
+        let dx: f64 = b.pos.x.to_f64() + 0.5f64 - x
+        let dz: f64 = b.pos.z.to_f64() + 0.5f64 - z
+        let mid_x: i32 = b.pos.x - size.w / 2i32
+        let mid_z: i32 = b.pos.z - size.d / 2i32
+        if dx.abs() >= dz.abs() {
+            Pos.at(b.pos.dim, if dx >= 0.0f64 { b.pos.x + APART } else { b.pos.x + 1i32 - APART - size.w }, b.pos.y, mid_z)
+        } else {
+            Pos.at(b.pos.dim, mid_x, b.pos.y, if dz >= 0.0f64 { b.pos.z + APART } else { b.pos.z + 1i32 - APART - size.d })
+        }
+    }
+    g.reach.spatial.berths[berth].corner = corner
+    g.reach.spatial.berths[berth].aimed = true
+}
+
+/// Turns the piece in a port's cell a quarter clockwise, about its middle.
+pub fn Spatial.turn_berth(mut s: Spatial, berth: u64) {
+    let old: Bounds = s.size_in(s.berths[berth])
+    s.berths[berth].turn = (s.berths[berth].turn + 1u8) & 3u8
+    let new: Bounds = s.size_in(s.berths[berth])
+    let c: Pos = s.berths[berth].corner
+    // Halves are rounded so that four turns end where they began.
+    let half: i32 = if s.berths[berth].turn & 1u8 == 1u8 { 0i32 } else { 1i32 }
+    let dx: i32 = old.w - new.w
+    let dz: i32 = old.d - new.d
+    s.berths[berth].corner = Pos { x: c.x + half_of(dx, half), z: c.z + half_of(dz, half), ..c }
+}
+
+/// Half of `n`, rounded down, or up when `up` is 1.
+priv fn half_of(n: i32, up: i32) -> i32 {
+    (n + up) >> 1i32
+}
+
+/// Energy it takes a port to do `what`. A piece that is set down outside the pylons costs what it
+/// would with the best of them; a swap costs one move.
+pub fn Grid.errand_cost(g: Grid, b: Berth, frame: PylonFrame, what: Errand) -> u64 {
+    if what == Errand.Lay { g.graph.tuning.move_cost_of(g.reach.spatial.size_in(b), 1000u64) } else { g.graph.tuning.move_cost_of(frame.inner, frame.efficiency()) }
+}
+
+priv fn size_text(s: Bounds) -> str {
+    "${s.w} x ${s.h} x ${s.d}"
+}
+
+/// Why the port at node `node`, whose record is `berth`, cannot do `what`. Nothing when all that
+/// is left is to look at the world.
+pub fn Grid.errand_fault(g: Grid, node: u64, berth: u64, frame: PylonFrame, what: Errand) -> Option<str> {
+    let b: Berth = g.reach.spatial.berths[berth]
+    if g.reach.spatial.haul is .Some {
+        return .Some("Another piece is being moved. There can only be one at a time.")
+    }
+    if b.tier == 0u8 {
+        return .Some("Put in a spatial cell first.")
+    }
+    if (b.piece == 0u64) != (what == Errand.Lift) {
+        return .Some(if b.piece == 0u64 { "The cell is empty." } else { "The cell is not empty. Set down what is in it first." })
+    }
+    if !g.graph.online(node) {
+        return .Some(g.offline_text(node))
+    }
+    if world_heights(b.pos.dim) is .None {
+        return .Some("Spatial storage does not work in this dimension.")
+    }
+    if what != Errand.Lay {
+        if frame.fault != FrameFault.None {
+            return .Some(frame.fault.text())
+        }
+        let side: i32 = jar_side(b.tier)
+        if frame.inner.longest() > side {
+            return .Some("The pylons frame ${size_text(frame.inner)} blocks. This cell takes ${side} on each side at most.")
+        }
+        if in_strip(Pos.at(frame.inner.dim, frame.inner.x + frame.inner.w, 0i32, frame.inner.z + frame.inner.d)) {
+            return .Some("This place is kept for what is in spatial cells.")
+        }
+        for n in g.graph.nodes {
+            if n.kind == Kind.SpatialPort && frame.inner.has(n.pos) {
+                return .Some("There is a Spatial IO Port in the box, at ${n.pos.x} ${n.pos.y} ${n.pos.z}. It cannot be moved.")
+            }
+        }
+    }
+    if what != Errand.Lift {
+        let at: u64 = g.reach.spatial.piece_at(b.piece)
+        let size: Bounds = g.reach.spatial.pieces[at].size
+        if size.longest() > TURN_SIDE && b.turn != 0u8 {
+            return .Some("A piece of more than ${TURN_SIDE} blocks on a side cannot be turned.")
+        }
+        if size.longest() > TURN_SIDE && g.reach.spatial.pieces[at].dim != b.pos.dim {
+            return .Some("A piece of more than ${TURN_SIDE} blocks on a side stays in the dimension it is from.")
+        }
+        if what == Errand.Swap && size.turned(b.turn) != frame.inner.bare() {
+            return .Some("What is in the cell is ${size_text(size.turned(b.turn))}, and the pylons frame ${size_text(frame.inner)}. They must be the same.")
+        }
+    }
+    if what == Errand.Lay {
+        let to: Bounds = g.reach.spatial.landing(b)
+        let (low, high): (i32, i32) = world_heights(b.pos.dim) ?? (0i32, 0i32)
+        if to.y < low || to.y + to.h > high {
+            return .Some("That is outside the world: blocks can be from ${low} to ${high - 1i32} high.")
+        }
+        if in_strip(Pos.at(to.dim, to.x + to.w, 0i32, to.z + to.d)) {
+            return .Some("This place is kept for what is in spatial cells.")
+        }
+        if to.has(b.pos) {
+            return .Some("The Spatial IO Port itself is in the way.")
+        }
+    }
+    let need: u64 = g.errand_cost(b, frame, what)
+    let state: u64 = g.graph.nets[g.graph.nodes[node].net].state
+    if !g.endless(state) && g.energy_of(state) < need {
+        return .Some("This takes ${bu(need)} BU at once. The network has ${bu(g.energy_of(state))}.")
+    }
+    .None
+}
+
+/// What to say about a block that keeps a box from being moved. `name` is what it is called.
+pub fn Unfit.text(u: Unfit, box: Bounds, name: str) -> str {
+    match u {
+        .Never { at } => "${name} at ${box.x + at.x} ${box.y + at.y} ${box.z + at.z} cannot be moved.",
+        .Halved { at } => "The ${name} at ${box.x + at.x} ${box.y + at.y} ${box.z + at.z} is only half inside the box.",
+    }
+}
+
+/// What a spatial cell holds, for the player.
+pub fn Piece.text(p: Piece, turn: u8) -> str {
+    "${size_text(p.size.turned(turn))}, ${group(p.solid)} blocks"
+}

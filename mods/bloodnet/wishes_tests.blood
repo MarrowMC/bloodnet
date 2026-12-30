@@ -1,0 +1,212 @@
+namespace bloodnet
+
+priv fn wish_pos(x: i32, y: i32, z: i32) -> Pos {
+    Pos.at(0i32, x, 64i32 + y, z)
+}
+
+priv fn wish_item(name: str) -> u64 {
+    marrow.channel_hash("minecraft:${name}")
+}
+
+/// An Export Bus with a Crafting Card above a chest, on a network with a CPU, a Provider and an
+/// Assembler that make four planks out of a log and four sticks out of two planks.
+priv fn wish_world() -> Grid {
+    let g: Grid = Grid.unmetered()
+    assert g.place(wish_pos(-1i32, 0i32, 0i32), Kind.Drive)
+    assert g.place(wish_pos(0i32, 0i32, 0i32), Kind.Capillary)
+    assert g.place(wish_pos(0i32, 0i32, 1i32), Kind.Provider)
+    assert g.place(wish_pos(0i32, 0i32, 2i32), Kind.Workcell)
+    assert g.place(wish_pos(1i32, 0i32, 0i32), Kind.Memory1k)
+    assert g.place(wish_pos(0i32, 0i32, 0i32).on(FACE_DOWN), Kind.Outlet)
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    assert g.slot_put(g.graph.find(wish_pos(-1i32, 0i32, 0i32)) ?? NONE, 0u64, id) == id
+    g.rebuild()
+    let s: u64 = g.crafts.supply_of.lookup(wish_pos(0i32, 0i32, 1i32)) ?? NONE
+    for (slot, from, gives) in [(0u64, Stack { item: wish_item("oak_log"), count: 1u64 }, Stack { item: wish_item("oak_planks"), count: 4u64 }),
+        (1u64, Stack { item: wish_item("oak_planks"), count: 2u64 }, Stack { item: wish_item("stick"), count: 4u64 })]
+    {
+        g.crafts.supplies[s].cards[slot] = g.crafts.book.write(Pattern { id: 0u64, kind: PatternKind.Crafting, slots: [from], swaps: false, inputs: lines_of([from], []), outputs: [gives] })
+    }
+    g.graph.nodes[wish_bus(g)].set_cards(Upgrade.Crafting, 1u64)
+    g
+}
+
+priv fn wish_bus(g: Grid) -> u64 {
+    g.graph.find(wish_pos(0i32, 0i32, 0i32).on(FACE_DOWN)) ?? NONE
+}
+
+priv fn wish_stored(g: Grid, item: u64) -> u64 {
+    g.states[g.graph.nets[g.graph.nodes[wish_bus(g)].net].state].ledger.count(item)
+}
+
+/// A chest with one slot under the bus, which is all the room there is.
+priv fn wish_chest(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    marrow.sim_set_container(s, 0i32, 0i32, 63i32, 0i32, 1u32, 0u32, "")
+}
+
+priv fn wish_sent(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    let it: marrow.StackHandle = provide { marrow.SimHost(s) } { marrow.WorldRead.container_slot_get(0i32, 0i32, 63i32, 0i32, 0u16) }
+    to_count(it.amount)
+}
+
+priv fn wish_run(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid, ticks: u64) {
+    for _ in 0u64..ticks {
+        g.begin_tick()
+        let _: u64 = provide { marrow.SimHost(s) } { g.run_valves(small_game(false)) }
+        let docks: Vec<Dock> = Vec.new<Dock>()
+        provide { marrow.SimHost(s) } { g.work_crafts(mut docks) }
+    }
+}
+
+test "an Export Bus with a Crafting Card sends the stock first and then has more made" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = wish_world()
+    let bus: u64 = wish_bus(g)
+    wish_chest(s)
+    assert g.receive(bus, wish_item("oak_log"), 30u64) == 0u64 && g.receive(bus, wish_item("stick"), 2u64) == 0u64
+    assert g.graph.nodes[bus].bus.set(3u64, wish_item("stick")) == 3u64
+    wish_run(s, mut g, 6u64)
+    assert wish_sent(s) == 2u64
+    // Sticks need planks, and planks a log: 20 ticks of work for four of them.
+    wish_run(s, mut g, 12u64)
+    assert g.graph.nodes[bus].bus.note == BusNote.Crafting && g.crafts.cpus[0u64].busy
+    wish_run(s, mut g, 60u64)
+    assert wish_sent(s) >= 6u64 && wish_stored(g, wish_item("stick")) == 0u64
+    // The chest fills up and then the bus asks for no more. What did not fit is in storage.
+    wish_run(s, mut g, 1500u64)
+    assert wish_sent(s) == 64u64 && !g.crafts.cpus[0u64].busy && g.crafts.wishes.is_empty()
+    assert g.graph.nodes[bus].bus.note == BusNote.Refused
+    let logs: u64 = 30u64 - wish_stored(g, wish_item("oak_log"))
+    assert logs * 8u64 + 2u64 == 64u64 + wish_stored(g, wish_item("stick")) + wish_stored(g, wish_item("oak_planks")) * 2u64
+    // These jobs are not for the log that players read.
+    for i in 0u64..50u64 {
+        assert !(g.log.at(i) is .Some(Event { kind: .JobStarted | .JobDone, .. }))
+    }
+}
+
+test "set to craft only, it leaves the stock alone" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = wish_world()
+    let bus: u64 = wish_bus(g)
+    wish_chest(s)
+    assert g.receive(bus, wish_item("oak_log"), 1u64) == 0u64 && g.receive(bus, wish_item("oak_planks"), 9u64) == 0u64
+    assert g.graph.nodes[bus].bus.set(0u64, wish_item("oak_planks")) == 0u64
+    g.graph.nodes[bus].bus.craft_only = true
+    wish_run(s, mut g, 40u64)
+    assert wish_sent(s) == 4u64 && wish_stored(g, wish_item("oak_planks")) == 9u64
+    // Without the card it is a plain Export Bus again.
+    g.graph.nodes[bus].set_cards(Upgrade.Crafting, 0u64)
+    wish_run(s, mut g, 60u64)
+    assert wish_sent(s) == 13u64
+}
+
+test "an order that cannot be made says why and is tried again" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = wish_world()
+    let bus: u64 = wish_bus(g)
+    wish_chest(s)
+    let names: Names = Names.build()
+    assert g.graph.nodes[bus].bus.set(0u64, wish_item("diamond")) == 0u64
+    wish_run(s, mut g, 30u64)
+    assert g.graph.nodes[bus].bus.note == BusNote.NoPattern
+    assert g.graph.nodes[bus].bus.clear(0u64) && g.graph.nodes[bus].bus.set(1u64, wish_item("stick")) == 1u64
+    wish_run(s, mut g, 40u64)
+    assert g.graph.nodes[bus].bus.note == BusNote.NoParts && g.bus_text(bus, names).contains("Oak Log")
+    assert g.receive(bus, wish_item("oak_log"), 1u64) == 0u64
+    g.crafts.cpus[0u64].audience = Audience.Players
+    wish_run(s, mut g, 80u64)
+    assert g.graph.nodes[bus].bus.note == BusNote.NoCpu && wish_sent(s) == 0u64
+    g.crafts.cpus[0u64].audience = Audience.Machines
+    wish_run(s, mut g, 120u64)
+    // One log is four planks, and those are eight sticks.
+    assert wish_sent(s) == 8u64
+}
+
+test "an order goes on after the world was closed, and ends with its bus" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = wish_world()
+    let bus: u64 = wish_bus(g)
+    wish_chest(s)
+    assert g.receive(bus, wish_item("oak_log"), 5u64) == 0u64
+    assert g.graph.nodes[bus].bus.set(0u64, wish_item("oak_planks")) == 0u64
+    g.graph.nodes[bus].bus.craft_only = true
+    wish_run(s, mut g, 8u64)
+    assert g.crafts.cpus[0u64].busy && g.crafts.wishes.len() == 1u64
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    back.free_power = true
+    back.rebuild()
+    assert back.crafts.wishes.len() == 1u64 && back.graph.nodes[wish_bus(back)].crafts_only()
+    wish_run(s, mut back, 12u64)
+    assert wish_sent(s) == 4u64
+    wish_run(s, mut back, 5u64)
+    assert back.crafts.cpus[0u64].busy
+    assert back.remove(wish_pos(0i32, 0i32, 0i32).on(FACE_DOWN)) is .Some
+    wish_run(s, mut back, 40u64)
+    assert back.crafts.wishes.is_empty() && !back.crafts.cpus[0u64].busy && wish_sent(s) == 4u64
+}
+
+test "with ingredients for a part of an order, that part is made" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = wish_world()
+    let bus: u64 = wish_bus(g)
+    wish_chest(s)
+    // A turn is for eight pistons, and there is iron for seven.
+    let supply: u64 = g.crafts.supply_of.lookup(wish_pos(0i32, 0i32, 1i32)) ?? NONE
+    let inputs: Vec<Stack> = [Stack { item: wish_item("iron_ingot"), count: 1u64 }, Stack { item: wish_item("oak_planks"), count: 3u64 }]
+    g.crafts.supplies[supply].cards[2u64] = g.crafts.book.write(Pattern { id: 0u64, kind: PatternKind.Crafting, slots: inputs.clone(), swaps: false, inputs: lines_of(inputs, []), outputs: [Stack { item: wish_item("piston"), count: 1u64 }] })
+    g.graph.nodes[bus].set_cards(Upgrade.Speed, 1u64)
+    assert g.graph.nodes[bus].bus.set(0u64, wish_item("piston")) == 0u64
+    assert g.receive(bus, wish_item("iron_ingot"), 7u64) == 0u64 && g.receive(bus, wish_item("oak_log"), 20u64) == 0u64
+    wish_run(s, mut g, 10u64)
+    assert g.crafts.wishes.len() == 1u64 && g.crafts.wishes[0u64].amount == 7u64 && g.crafts.cpus[0u64].job.amount == 7u64
+    wish_run(s, mut g, 300u64)
+    assert wish_sent(s) == 7u64 && wish_stored(g, wish_item("iron_ingot")) == 0u64
+    assert g.graph.nodes[bus].bus.note == BusNote.NoParts && g.crafts.wishes[0u64].lacks == wish_item("iron_ingot")
+}
+
+test "an order is made from what lies in a chest on a Storage Bus" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = wish_world()
+    let bus: u64 = wish_bus(g)
+    wish_chest(s)
+    let depot: Pos = wish_pos(0i32, 0i32, 0i32).on(FACE_UP)
+    let log: marrow.StackHandle = marrow.StackHandle { key: resource.key_from_bits(wish_item("oak_log")), amount: 5i64, aux_val: 0u64 }
+    marrow.sim_set_container(s, 0i32, 0i32, 65i32, 0i32, 3u32, 0u32, "")
+    marrow.sim_set_container_slot(s, 0i32, 0i32, 65i32, 0i32, 1u16, log, "", 64i64, true, true)
+    assert g.place(depot, Kind.StorageBus)
+    provide { marrow.SimHost(s) } { g.run_annexes(small_game(false)) }
+    assert wish_stored(g, wish_item("oak_log")) == 5u64
+    assert g.graph.nodes[bus].bus.set(0u64, wish_item("oak_planks")) == 0u64
+    wish_run(s, mut g, 800u64)
+    assert wish_sent(s) == 20u64 && wish_stored(g, wish_item("oak_log")) == 0u64
+    let chest: marrow.StackHandle = provide { marrow.SimHost(s) } { marrow.WorldRead.container_slot_get(0i32, 0i32, 65i32, 0i32, 1u16) }
+    assert marrow.stack_handle_is_empty(chest)
+    assert g.graph.nodes[bus].bus.note == BusNote.NoParts
+}
+
+test "an order whose ingredients are listed and do not come out rests in between" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let g: Grid = wish_world()
+    let bus: u64 = wish_bus(g)
+    wish_chest(s)
+    let depot: Pos = wish_pos(0i32, 0i32, 0i32).on(FACE_UP)
+    let log: marrow.StackHandle = marrow.StackHandle { key: resource.key_from_bits(wish_item("oak_log")), amount: 5i64, aux_val: 0u64 }
+    marrow.sim_set_container(s, 0i32, 0i32, 65i32, 0i32, 3u32, 0u32, "")
+    marrow.sim_set_container_slot(s, 0i32, 0i32, 65i32, 0i32, 1u16, log, "", 64i64, true, true)
+    assert g.place(depot, Kind.StorageBus)
+    let k: u64 = g.graph.find(depot) ?? NONE
+    g.graph.nodes[k].depot.gets = false
+    g.graph.nodes[k].depot.shows = true
+    provide { marrow.SimHost(s) } { g.run_annexes(small_game(false)) }
+    assert g.graph.nodes[bus].bus.set(0u64, wish_item("oak_planks")) == 0u64
+    wish_run(s, mut g, 30u64)
+    assert g.crafts.wishes.len() == 1u64 && g.crafts.wishes[0u64].stage == WishStage.Refused
+    assert wish_sent(s) == 0u64 && wish_stored(g, wish_item("oak_log")) == 5u64
+}

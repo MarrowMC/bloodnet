@@ -1,0 +1,138 @@
+namespace bloodnet
+
+// Plays the machines that are made in Blockbench (tools/art/blockbench): bones that turn, move and stretch as the keys
+// of their clips say. Bones and keys are in rigs_gen.blood. Lengths are in pixels of a block that looks north, times in
+// ticks, and turns in degrees round x, then y, then z.
+
+/// Everything as it is when nothing moves it.
+priv const STILL: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+priv const WHOLE: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+
+/// Where a bone is: how it is turned, where its pivot is, and how much it is stretched.
+@derive(Copy)
+pub struct Joint {
+    pub quat: [f32; 4]
+    pub at: [f32; 3]
+    pub size: [f32; 3]
+}
+
+/// The bones of all machines while one of them is posed. One is enough for all, one after the other.
+pub struct Puppet {
+    pub turn: Vec<[f32; 3]>
+    pub shift: Vec<[f32; 3]>
+    pub size: Vec<[f32; 3]>
+    pub joints: Vec<Joint>
+}
+
+pub fn Puppet.new() -> Puppet {
+    let n: u64 = BONES.len()
+    Puppet {
+        turn: Vec.filled<[f32; 3]>(n, STILL), shift: Vec.filled<[f32; 3]>(n, STILL), size: Vec.filled<[f32; 3]>(n, WHOLE)
+        joints: Vec.filled<Joint>(n, Joint { quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32], at: STILL, size: WHOLE })
+    }
+}
+
+/// What the `n` keys from `first` on say for tick `t`.
+priv fn keyed(first: u64, n: u64, t: f32) -> [f32; 3] {
+    let last: [f32; 10] = KEYS[first]
+    if t > last[0] {
+        for k in first + 1u64..first + n {
+            let next: [f32; 10] = KEYS[k]
+            if t < next[0] {
+                let s: f32 = (t - last[0]) / (next[0] - last[0])
+                return [curve(last, next, 0u64, s), curve(last, next, 1u64, s), curve(last, next, 2u64, s)]
+            }
+            last = next
+        }
+    }
+    [last[1], last[2], last[3]]
+}
+
+/// Number `i` at `s` of the way from key `a` to key `b`, 0 to 1: a cubic curve with a handle at each end.
+priv fn curve(a: [f32; 10], b: [f32; 10], i: u64, s: f32) -> f32 {
+    let r: f32 = 1.0f32 - s
+    let (from, to): (f32, f32) = (a[1u64 + i], b[1u64 + i])
+    r * r * r * from + 3.0f32 * s * r * r * (from + a[7u64 + i]) + 3.0f32 * s * s * r * (to + b[4u64 + i]) + s * s * s * to
+}
+
+/// Puts machine `rig` as `clip` has it at tick `t`. `join` has to follow, once whatever else moves is moved.
+pub fn Puppet.play(mut p: Puppet, rig: u64, clip: u64, t: f32) {
+    for b in RIG_FIRST[rig]..RIG_FIRST[rig + 1u64] {
+        p.turn[b] = STILL
+        p.shift[b] = STILL
+        p.size[b] = WHOLE
+    }
+    for k in CLIP_FIRST[clip]..CLIP_FIRST[clip + 1u64] {
+        let track: [u64; 4] = TRACKS[k]
+        let v: [f32; 3] = keyed(track[2], track[3], t)
+        if track[1] == 0u64 {
+            p.turn[track[0]] = v
+        } else if track[1] == 1u64 {
+            p.shift[track[0]] = v
+        } else {
+            p.size[track[0]] = v
+        }
+    }
+}
+
+/// Hangs every bone of machine `rig` on the one it belongs to.
+pub fn Puppet.join(mut p: Puppet, rig: u64) {
+    for b in RIG_FIRST[rig]..RIG_FIRST[rig + 1u64] {
+        let (up, own): (u64, [f32; 4]) = (BONES[b][0], euler(p.turn[b]))
+        let s: [f32; 3] = p.shift[b]
+        if up >= BONES.len() {
+            let at: [f32; 3] = [PIVOTS[b][0] + s[0], PIVOTS[b][1] + s[1], PIVOTS[b][2] + s[2]]
+            p.joints[b] = Joint { quat: own, at, size: p.size[b] }
+        } else {
+            let on: Joint = p.joints[up]
+            let way: [f32; 3] = [PIVOTS[b][0] - PIVOTS[up][0] + s[0], PIVOTS[b][1] - PIVOTS[up][1] + s[1], PIVOTS[b][2] - PIVOTS[up][2] + s[2]]
+            p.joints[b] = Joint { quat: turned_by(on.quat, own), at: on.along(way), size: p.size[b] }
+        }
+    }
+}
+
+/// The place `way` from the pivot as the bone has it.
+pub fn Joint.along(j: Joint, way: [f32; 3]) -> [f32; 3] {
+    let d: [f32; 3] = swung(j.quat, way)
+    [j.at[0] + d[0], j.at[1] + d[1], j.at[2] + d[2]]
+}
+
+/// The number that a track without a bone stands for.
+pub fn Puppet.number(p: Puppet, bone: u64) -> f32 {
+    p.shift[bone][0]
+}
+
+/// The rotation of a turn in degrees round x, then y, then z.
+pub fn euler(turn: [f32; 3]) -> [f32; 4] {
+    let half: f32 = 0.008726646f32
+    let (a, b, c): (f32, f32, f32) = (turn[0] * half, turn[1] * half, turn[2] * half)
+    let x: [f32; 4] = [sin_of(a), 0.0f32, 0.0f32, cos_of(a)]
+    if turn[1] == 0.0f32 && turn[2] == 0.0f32 {
+        return x
+    }
+    turned_by([0.0f32, 0.0f32, sin_of(c), cos_of(c)], turned_by([0.0f32, sin_of(b), 0.0f32, cos_of(b)], x))
+}
+
+/// The rotation that comes from doing `b` first and then `a`.
+pub fn turned_by(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1]
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0]
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3]
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]
+    ]
+}
+
+/// `v` after the rotation `q`.
+pub fn swung(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let (x, y, z): (f32, f32, f32) = (2.0f32 * (q[1] * v[2] - q[2] * v[1]), 2.0f32 * (q[2] * v[0] - q[0] * v[2]), 2.0f32 * (q[0] * v[1] - q[1] * v[0]))
+    [v[0] + q[3] * x + q[1] * z - q[2] * y, v[1] + q[3] * y + q[2] * x - q[0] * z, v[2] + q[3] * z + q[0] * y - q[1] * x]
+}
+
+pub fn sin_of(a: f32) -> f32 {
+    std.f64.sin(a.to_f64()).to_f32()
+}
+
+pub fn cos_of(a: f32) -> f32 {
+    std.f64.cos(a.to_f64()).to_f32()
+}

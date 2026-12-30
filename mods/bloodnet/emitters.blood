@@ -1,0 +1,188 @@
+namespace bloodnet
+
+// Level Emitters: flat parts that give redstone on their side while the network holds as much of
+// something as they are set to, or while it holds less. A Level Emitter goes by an item, a fluid or
+// everything in storage, an Energy Level Emitter by the energy of the network. With a Crafting Card
+// a Level Emitter gives redstone while its item is being crafted.
+
+/// The largest amount an emitter can be set to.
+pub const LEVEL_MAX: u64 = 1000000000000u64
+
+/// What an emitter is set to.
+pub struct Level {
+    /// The item or fluid it counts; 0 for all there is.
+    pub item: u64
+    /// It gives redstone from this amount on: items, thousandths of a bucket, or BU.
+    pub amount: u64
+    /// It gives redstone below that amount instead.
+    pub below: bool
+    /// With a Crafting Card: crafting may count on its item, which something outside brings while the
+    /// emitter gives redstone.
+    pub calls: bool
+    /// True while it gives redstone. Saved, so that a lamp does not blink when the world opens.
+    pub on: bool
+    /// With a Fuzzy Card, what the item stands for. Not saved, like what follows.
+    pub near: Vec<Kin>
+    /// True until `near` fits the setting as it is now.
+    pub vague: bool
+}
+
+/// The setting of a new emitter.
+pub fn Level.new() -> Level {
+    Level { item: 0u64, amount: 0u64, below: false, calls: false, on: false, near: Vec.new<Kin>(), vague: true }
+}
+
+/// True for the parts that give redstone by what a network holds.
+pub fn Kind.is_emitter(k: Kind) -> bool {
+    k is .LevelEmitter | .EnergyEmitter
+}
+
+/// True for a Level Emitter that crafting may count on for its item.
+pub fn Node.calls(n: Node) -> bool {
+    n.kind == Kind.LevelEmitter && n.level.calls && n.level.item != 0u64 && n.upgrades.has(Upgrade.Crafting)
+}
+
+/// The setting as it goes into the save.
+pub fn Level.encode(l: Level, fluids: Map<u64, bool>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push_u64_le(l.item)
+    out.push_u64_le(l.amount)
+    out.push((if l.below { 1u8 } else { 0u8 }) | (if l.on { 2u8 } else { 0u8 }) | (if fluids.contains(l.item) { 4u8 } else { 0u8 }) | (if l.calls { 8u8 } else { 0u8 }))
+    out
+}
+
+/// Reads back what `Level.encode` wrote, and notes its fluid in `fluids`.
+pub fn Level.decode(data: [u8], mut fluids: Map<u64, bool>) -> Option<Level> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    let item: u64 = r.u64_le()?
+    let amount: u64 = r.u64_le()?
+    let flags: u8 = r.u8()?
+    if (flags & 4u8) != 0u8 {
+        fluids.insert(item, true)
+    }
+    .Some(Level { item, amount: least(amount, LEVEL_MAX), below: (flags & 1u8) != 0u8, calls: (flags & 8u8) != 0u8, on: (flags & 2u8) != 0u8, ..Level.new() })
+}
+
+/// How much there is of what the emitter at `node` goes by.
+pub fn Grid.level_of(g: Grid, node: u64) -> u64 {
+    let state: u64 = g.graph.nets[g.graph.nodes[node].net].state
+    if g.graph.nodes[node].kind == Kind.EnergyEmitter {
+        return if g.endless(state) { LEVEL_MAX } else { g.energy_of(state) / MILLI }
+    }
+    let item: u64 = g.graph.nodes[node].level.item
+    if item == 0u64 {
+        return g.states[state].ledger.total
+    }
+    if g.graph.nodes[node].level.near.is_empty() {
+        return g.states[state].ledger.count(item)
+    }
+    let sum: u64 = 0u64
+    for other in g.specials.covered(g.graph.nodes[node].level.near[0u64]) {
+        sum = sum + g.states[state].ledger.count(other)
+    }
+    sum
+}
+
+/// Works out what a Fuzzy Card adds to the item of an emitter. Returns false while the game's lists,
+/// which it takes for that, are not there yet.
+priv fn Node.refine_level(mut n: Node, c: Catalog, s: Specials) -> bool {
+    let fuzzy: bool = n.upgrades.has(Upgrade.Fuzzy) && n.level.item != 0u64
+    if fuzzy && !c.ready() {
+        return false
+    }
+    n.level.near = if fuzzy { [s.kin(c, [n.level.item], n.wear)] } else { Vec.new<Kin>() }
+    n.level.vague = false
+    true
+}
+
+/// Whether the emitter at `node` has to give redstone now. Without a running network it gives none.
+/// With a Crafting Card it goes by what is being crafted, and the amount does not count.
+pub fn Grid.emits(g: Grid, node: u64) -> bool {
+    if !g.graph.online(node) {
+        return false
+    }
+    if g.graph.nodes[node].upgrades.has(Upgrade.Crafting) {
+        return g.awaits(g.graph.nets[g.graph.nodes[node].net].state, g.graph.nodes[node].level.item)
+    }
+    (g.level_of(node) < g.graph.nodes[node].level.amount) == g.graph.nodes[node].level.below
+}
+
+/// Makes the emitter at `node` go by `item`, or by all there is for 0.
+pub fn Grid.count_for(mut g: Grid, node: u64, item: u64) {
+    g.graph.nodes[node].level.item = item
+    g.graph.nodes[node].level.vague = true
+}
+
+/// Switches every emitter whose amount was crossed. Returns true when there was one.
+pub fn Grid.run_emitters(mut g: Grid, c: Catalog) -> bool {
+    let changed: bool = false
+    for node in 0u64..g.graph.nodes.len() {
+        if !g.graph.nodes[node].kind.is_emitter() {
+            continue
+        }
+        // Until it is known what a Fuzzy Card covers, it stays as it was.
+        if g.graph.nodes[node].level.vague && !g.graph.nodes[node].refine_level(c, g.specials) {
+            continue
+        }
+        let on: bool = g.emits(node)
+        if on != g.graph.nodes[node].level.on {
+            g.graph.nodes[node].level.on = on
+            changed = true
+        }
+    }
+    changed
+}
+
+/// The faces of each block on which an emitter gives redstone, one bit per face.
+pub fn Graph.lit_faces(g: Graph) -> Map<Pos, u8> {
+    let out: Map<Pos, u8> = Map.new<Pos, u8>()
+    for node in 0u64..g.nodes.len() {
+        if g.nodes[node].kind.is_emitter() && g.nodes[node].level.on {
+            let pos: Pos = g.nodes[node].pos
+            out.insert(pos.block(), (out.lookup(pos.block()) ?? 0u8) | (1u8 << pos.side))
+        }
+    }
+    out
+}
+
+/// Tells the game about every block whose emitters give redstone on other faces than it knows of.
+/// A block that is not loaded has to wait.
+pub fn Live.tell_redstone(mut live: Live) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let lit: Map<Pos, u8> = live.grid.graph.lit_faces()
+    if lit.len() == 0u64 && live.lit.len() == 0u64 {
+        return
+    }
+    let blocks: Vec<Pos> = lit.keys()
+    for pos in live.lit.keys() {
+        if !lit.contains(pos) {
+            blocks.push(pos)
+        }
+    }
+    for pos in blocks {
+        let faces: u8 = lit.lookup(pos) ?? 0u8
+        if faces == (live.lit.lookup(pos) ?? 0u8) || marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z) == marrow.BLOCK_UNLOADED {
+            continue
+        }
+        let power: [u8; 6] = [0u8; 6]
+        for face in 0u8..6u8 {
+            if (faces & (1u8 << face)) != 0u8 {
+                power[face.to_u64()] = 15u8
+            }
+        }
+        marrow.WorldWrite.redstone_set_sided(pos.dim, pos.x, pos.y, pos.z, power, power)
+        if faces == 0u8 {
+            let _: Option<u8> = live.lit.remove(pos)
+        } else {
+            live.lit.insert(pos, faces)
+        }
+    }
+}
+
+/// One step of all emitters. The game hears of a change a tick later. So after a world was opened
+/// it first hears what was saved, and a lamp that has to go out since then notices.
+pub fn Live.run_emitters(mut live: Live) needs { marrow.WorldRead, marrow.WorldWrite } {
+    live.tell_redstone()
+    if live.grid.run_emitters(live.catalog) {
+        live.dirty = true
+    }
+}

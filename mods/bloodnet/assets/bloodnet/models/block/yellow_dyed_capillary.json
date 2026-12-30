@@ -1,0 +1,7 @@
+{
+  "parent": "bloodnet:block/capillary",
+  "textures": {
+    "skin": "bloodnet:block/yellow_dyed_capillary",
+    "particle": "bloodnet:block/yellow_dyed_capillary"
+  }
+}

@@ -1,0 +1,91 @@
+namespace bloodnet
+
+priv const T_PLAYER: u32 = 7u32
+
+/// Puts `h` into slot `ui` of the player's inventory.
+priv fn t_give(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ui: u64, item: u64, count: u64, aux: u64) {
+    let ok: bool = provide { marrow.SimHost(s) } {
+        marrow.WorldWrite.set_player_slot(T_PLAYER, inv_slot(ui), marrow.StackHandle { key: resource.key_from_bits(item), amount: to_delta(count), aux_val: aux })
+    }
+    assert ok
+}
+
+/// Sneaks and uses what is in the first slot of the hotbar.
+priv fn t_use(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut live: Live) {
+    let _: bool = provide { marrow.SimHost(s) } { live.take_cell_apart(T_PLAYER); true }
+}
+
+/// How many of `item` the player has in their inventory.
+priv fn t_have(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut live: Live, item: u64) -> u64 {
+    let slots: Vec<Held> = provide { marrow.SimHost(s) } { live.grid.read_slots(T_PLAYER) }
+    let n: u64 = 0u64
+    for h in slots {
+        n = n + (if h.item == item { h.count } else { 0u64 })
+    }
+    n
+}
+
+priv fn t_dropped(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
+        st.dropped_items.len()
+    })
+}
+
+/// A world with a player who holds `count` new cells.
+priv fn t_world(tier: u8, stuff: Stuff, count: u64) -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let _: ai.EntityId = marrow.sim_add_player(s, T_PLAYER, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    t_give(s, INV_MAIN, id_of(cell_path(tier, stuff)), count, 0u64)
+    s
+}
+
+test "every empty storage cell comes apart into its component and housing" {
+    let copper: u64 = marrow.channel_hash("minecraft:copper_ingot")
+    for tier in 0u8..CELL_TIERS {
+        for stuff in [Stuff.Items, Stuff.Fluids] {
+            let live: Live = live_fresh()
+            let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = t_world(tier, stuff, 1u64)
+            t_use(s, mut live)
+            assert t_have(s, mut live, id_of(cell_path(tier, stuff))) == 0u64 && t_dropped(s) == 0u64
+            assert t_have(s, mut live, id_of(component_path(tier))) == 1u64 && t_have(s, mut live, id_of("cell_housing")) == 1u64
+            assert t_have(s, mut live, copper) == (if stuff == Stuff.Fluids { 1u64 } else { 0u64 })
+            marrow.sim_close(move s)
+        }
+    }
+    // One at a time off a stack.
+    let live: Live = live_fresh()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = t_world(0u8, Stuff.Items, 3u64)
+    defer marrow.sim_close(move s)
+    t_use(s, mut live)
+    assert t_have(s, mut live, id_of("item_cell_1k")) == 2u64 && t_have(s, mut live, id_of("cell_housing")) == 1u64
+}
+
+test "a cell that is set but empty gives its cards back, and one with something in it stays whole" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = t_world(1u8, Stuff.Items, 1u64)
+    defer marrow.sim_close(move s)
+    let live: Live = live_fresh()
+    let id: u64 = live.grid.new_cell(1u8, Stuff.Items)
+    let at: u64 = live.grid.cell_of.lookup(id) ?? NONE
+    let coal: u64 = marrow.channel_hash("minecraft:coal")
+    live.grid.cells[at].set_card(Card.Inverter, true)
+    live.grid.cells[at].set_card(Card.Fuzzy, true)
+    assert live.grid.cells[at].insert(coal, 5u64) == 5u64
+    let c: Carried = Carried { what: CARRY_CELL, id }
+    let item: u64 = id_of("item_cell_4k")
+    let taught: bool = provide { marrow.SimHost(s) } { c.teach() }
+    assert taught
+    t_give(s, INV_MAIN, item, 1u64, c.meta().to_u64())
+    t_use(s, mut live)
+    assert t_have(s, mut live, item) == 1u64 && live.toast == CELL_NOT_EMPTY && live.grid.cell_of.contains(id)
+    assert live.grid.cells[at].extract(coal, 5u64) == 5u64
+    // The rest of the inventory is full: what comes out first gets the cell's place.
+    for ui in 0u64..INV_SLOTS {
+        if ui != INV_MAIN {
+            t_give(s, ui, marrow.channel_hash("minecraft:stone"), 64u64, 0u64)
+        }
+    }
+    t_use(s, mut live)
+    assert t_have(s, mut live, item) == 0u64 && !live.grid.cell_of.contains(id)
+    assert t_have(s, mut live, id_of("cell_component_4k")) == 1u64 && t_dropped(s) == 3u64
+    assert t_have(s, mut live, marrow.channel_hash("minecraft:stone")) == 35u64 * 64u64
+}

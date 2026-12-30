@@ -1,0 +1,20 @@
+{
+  "type": "bloodnet:mask",
+  "design": "bloodnet:routing",
+  "blank": "bloodnet:blank_mask",
+  "lays": "minecraft:iron_ingot",
+  "costs": [
+    {
+      "id": "bloodnet:circuit_memory",
+      "count": 8
+    },
+    {
+      "id": "bloodnet:circuit_power",
+      "count": 8
+    }
+  ],
+  "result": {
+    "id": "bloodnet:mask_routing",
+    "count": 1
+  }
+}

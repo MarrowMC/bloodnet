@@ -1,0 +1,124 @@
+namespace bloodnet
+
+priv fn along(x: i32) -> Pos {
+    Pos.at(0i32, x, 0i32, 0i32)
+}
+
+test "the part in front is the one a player points at" {
+    let pos: Pos = along(0i32)
+    let on: u8 = (1u8 << FACE_SOUTH) | (1u8 << FACE_NORTH)
+    // From the south, looking north through the middle.
+    let front: Ray = Ray.look(0.5f64, 0.5f64, 3.0f64, 180.0f32, 0.0f32)
+    assert front.aim(pos, on, 0u8, true) == Aim.Part { face: FACE_SOUTH }
+    let back: Ray = Ray.look(0.5f64, 0.5f64, -3.0f64, 0.0f32, 0.0f32)
+    assert back.aim(pos, on, 0u8, true) == Aim.Part { face: FACE_NORTH }
+    // From the west, level with the core, then level with each plate's edge.
+    let core: Ray = Ray.look(-2.0f64, 0.5f64, 0.5f64, -90.0f32, 0.0f32)
+    assert core.aim(pos, on, 0u8, true) == Aim.Cable
+    assert Ray.look(-2.0f64, 0.5f64, 0.05f64, -90.0f32, 0.0f32).aim(pos, on, 0u8, true) == Aim.Part { face: FACE_NORTH }
+    assert Ray.look(-2.0f64, 0.5f64, 0.95f64, -90.0f32, 0.0f32).aim(pos, on, 0u8, true) == Aim.Part { face: FACE_SOUTH }
+    // Between a plate and the core there is nothing but air.
+    assert Ray.look(-2.0f64, 0.9f64, 0.8f64, -90.0f32, 0.0f32).aim(pos, on, 0u8, true) == Aim.Nothing
+    // A Hub has no core: the line goes through its middle.
+    assert core.aim(pos, on, 0u8, false) == Aim.Nothing
+    assert front.aim(pos, on, 0u8, false) == Aim.Part { face: FACE_SOUTH }
+}
+
+test "every part is an item of its own and never a block" {
+    assert part_kinds().len() == PART_SKINS
+    for k in part_kinds() {
+        assert kind_of_hash(id_of(k.path())) == .Some(k)
+        assert plain_item_label(k.path()) == k.label()
+        for look in all_looks() {
+            assert look.path != k.path()
+        }
+    }
+}
+
+test "a part goes on the clicked face, or else in front of it" {
+    let g: Graph = Graph.new()
+    assert g.add(along(0i32), Kind.Vein)
+    // On the cable, as long as the face is free.
+    assert g.seat(along(0i32), FACE_NORTH, Kind.Intake, true) == .Some((along(0i32).on(FACE_NORTH), false))
+    assert g.add(along(0i32).on(FACE_NORTH), Kind.Console)
+    // A taken face, like a plain wall, gets a Hub in front of it that looks back at it.
+    let front: Pos = along(0i32).step(FACE_NORTH)
+    assert g.seat(along(0i32), FACE_NORTH, Kind.Intake, true) == .Some((front.on(FACE_SOUTH), true))
+    assert g.seat(along(0i32), FACE_NORTH, Kind.Intake, false) is .None
+    assert g.seat(along(5i32), FACE_UP, Kind.Intake, true) == .Some((along(5i32).step(FACE_UP).on(FACE_DOWN), true))
+    // A screen looks away from the wall.
+    assert g.seat(along(5i32), FACE_UP, Kind.Console, true) == .Some((along(5i32).step(FACE_UP).on(FACE_UP), true))
+    // A wall with a cable or a Hub in front of it: the part joins that one.
+    assert g.seat(along(1i32), FACE_WEST, Kind.Intake, false) == .Some((along(0i32).on(FACE_EAST), false))
+    assert g.add(along(9i32), Kind.Hub)
+    assert g.seat(along(8i32), FACE_EAST, Kind.Intake, false) == .Some((along(9i32).on(FACE_WEST), false))
+    assert g.add(along(9i32).on(FACE_WEST), Kind.Intake)
+    assert g.seat(along(8i32), FACE_EAST, Kind.Intake, false) is .None
+    // A machine in front leaves no room.
+    assert g.add(along(20i32), Kind.Heart)
+    assert g.seat(along(19i32), FACE_EAST, Kind.Intake, false) is .None
+}
+
+test "the look-at line tells a part from its cable" {
+    let g: Graph = Graph.new()
+    let pos: Pos = Pos.at(0i32, 0i32, 65i32, 3i32)
+    assert g.add(pos, Kind.Vein)
+    assert g.add(pos.on(FACE_NORTH), Kind.Console)
+    assert g.looked_at(0i32, 0.5f64, 65.5f64, 0.5f64, 0.0f32, 0.0f32) == .Some(pos.on(FACE_NORTH))
+    // Past the edge of everything on it, the line carries on to what is behind.
+    assert g.looked_at(0i32, 0.02f64, 65.98f64, 0.5f64, 0.0f32, 0.0f32) is .None
+    assert g.add(Pos.at(0i32, 0i32, 65i32, 4i32), Kind.Heart)
+    assert g.looked_at(0i32, 0.02f64, 65.98f64, 0.5f64, 0.0f32, 0.0f32) == .Some(Pos.at(0i32, 0i32, 65i32, 4i32))
+}
+
+test "a cable placed against a Hub goes into it" {
+    let live: Live = live_fresh()
+    let hub: Pos = Pos.at(0i32, 0i32, 65i32, 0i32)
+    let front: Pos = hub.step(FACE_NORTH)
+    assert live.grid.place(hub, Kind.Hub)
+    assert live.grid.place(hub.on(FACE_SOUTH), Kind.Intake)
+    assert !live.thread_placed(7u32, front, Ware { kind: Kind.Vein, tint: TINT_PLAIN })
+    live.tap = .Some(Tap { pos: hub, face: FACE_NORTH, player: 7u32, tick: live.grid.tick })
+    assert !live.thread_placed(8u32, front, Ware { kind: Kind.Vein, tint: TINT_PLAIN })
+    assert !live.thread_placed(7u32, front, Ware { kind: Kind.Heart, tint: TINT_PLAIN })
+    assert live.thread_placed(7u32, front, Ware { kind: Kind.Vein, tint: TINT_PLAIN })
+    let .Some(at) = live.grid.graph.find(hub) else { assert false; return }
+    assert live.grid.graph.nodes[at].kind == Kind.Vein
+    assert live.grid.graph.nodes[at].parts == 1u8 << FACE_SOUTH
+    // The block the game placed goes away again.
+    assert live.hung.len() == 1u64 && live.hung[0].pos == front && live.hung[0].state == 0u32
+    // A second cable in the same place is an ordinary one.
+    assert !live.thread_placed(7u32, front, Ware { kind: Kind.Vein, tint: TINT_PLAIN })
+}
+
+test "a dense cable refuses parts and says why" {
+    let live: Live = live_fresh()
+    let pos: Pos = Pos.at(0i32, 0i32, 65i32, 0i32)
+    assert live.grid.place(pos, Kind.Artery)
+    assert live.grid.graph.seat(pos, FACE_UP, Kind.Intake, true) is .None
+    let .Some(why) = live.grid.graph.refusal(pos, Kind.Intake) else { assert false; return }
+    assert why == "A Dense Cable takes Cable Anchors only. Put the Import Bus on a thinner cable."
+    assert live.grid.graph.refusal(pos, Kind.Anchor) is .None
+    assert live.grid.graph.seat(pos, FACE_UP, Kind.Anchor, true) == .Some((pos.on(FACE_UP), false))
+    // Nor does it go into a Hub with other parts.
+    let hub: Pos = Pos.at(0i32, 5i32, 65i32, 0i32)
+    assert live.grid.place(hub, Kind.Hub)
+    assert live.grid.place(hub.on(FACE_SOUTH), Kind.Intake)
+    live.tap = .Some(Tap { pos: hub, face: FACE_NORTH, player: 7u32, tick: live.grid.tick })
+    assert !live.thread_placed(7u32, hub.step(FACE_NORTH), Ware { kind: Kind.Artery, tint: TINT_PLAIN })
+    assert live.thread_placed(7u32, hub.step(FACE_NORTH), Ware { kind: Kind.Nerve, tint: TINT_PLAIN })
+}
+
+test "a point on the outline belongs to one part or to the cable" {
+    let g: Graph = Graph.new()
+    let pos: Pos = Pos.at(0i32, -3i32, 64i32, 7i32)
+    assert g.add(pos, Kind.Vein) && g.add(pos.on(FACE_UP), Kind.Console) && g.add(pos.on(FACE_WEST), Kind.Anchor)
+    // The top of the screen, its rim, its neck, and the plate of the anchor.
+    assert g.aim_point(0u64, 0.5f64, 1.0f64, 0.3f64) == Aim.Part { face: FACE_UP }
+    assert g.aim_point(0u64, 0.875f64, 0.9f64, 0.5f64) == Aim.Part { face: FACE_UP }
+    assert g.aim_point(0u64, 0.625f64, 0.8f64, 0.5f64) == Aim.Part { face: FACE_UP }
+    assert g.aim_point(0u64, 0.0f64, 0.5f64, 0.5f64) == Aim.Part { face: FACE_WEST }
+    // The east side of the core, and a place with nothing.
+    assert g.aim_point(0u64, 0.6875f64, 0.5f64, 0.5f64) == Aim.Cable
+    assert g.aim_point(0u64, 1.0f64, 0.5f64, 0.5f64) == Aim.Nothing
+}

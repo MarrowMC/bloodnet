@@ -1,0 +1,29 @@
+namespace bloodnet
+
+test "a signal opens a toggle bus and closes an inverted one" {
+    let g: Graph = Graph.new()
+    let a: Pos = Pos.at(0i32, 0i32, 64i32, 0i32)
+    let b: Pos = a.step(FACE_EAST)
+    assert g.add(a, Kind.Vein) && g.add(b, Kind.Vein)
+    assert g.add(a.on(FACE_EAST), Kind.Toggle)
+    let at: u64 = g.find(a.on(FACE_EAST)) ?? NONE
+    g.rebuild()
+    assert g.nets.len() == 2u64
+    // No signal is what it starts with.
+    assert !g.signal(at, false)
+    assert g.signal(at, true) && !g.signal(at, true)
+    g.rebuild()
+    assert g.nets.len() == 1u64
+
+    assert g.remove(a.on(FACE_EAST)) == .Some(Kind.Toggle)
+    assert g.add(a.on(FACE_EAST), Kind.ToggleInverted)
+    at = g.find(a.on(FACE_EAST)) ?? NONE
+    g.rebuild()
+    assert g.nets.len() == 1u64
+    assert g.signal(at, true)
+    g.rebuild()
+    assert g.nets.len() == 2u64
+    assert g.signal(at, false)
+    // Nothing else listens to redstone.
+    assert !g.signal(g.find(a) ?? NONE, true)
+}

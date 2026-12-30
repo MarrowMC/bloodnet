@@ -1,0 +1,8 @@
+{
+  "type": "minecraft:stonecutting",
+  "ingredient": "bloodnet:silicon_boule",
+  "result": {
+    "id": "bloodnet:silicon_wafer",
+    "count": 4
+  }
+}

@@ -1,0 +1,92 @@
+namespace bloodnet
+
+priv const JS_PISTON: u64 = 7001u64
+
+priv fn js(x: i32, y: i32) -> Pos {
+    Pos.at(0i32, x, 64i32 + y, 0i32)
+}
+
+/// A finished CPU of two blocks, storage at the west and a Crafting Monitor east of it.
+priv fn js_grid() -> Grid {
+    let g: Grid = Grid.unmetered()
+    assert g.place(js(0i32, 0i32), Kind.Memory1k)
+    assert g.place(js(1i32, 0i32), Kind.Readout)
+    g
+}
+
+priv fn js_screen(g: Grid) -> u64 {
+    g.graph.find(js(1i32, 0i32)) ?? NONE
+}
+
+priv fn js_order(mut g: Grid, amount: u64) {
+    g.crafts.cpus[0u64].busy = true
+    g.crafts.cpus[0u64].job = CraftJob { id: 1u64, item: JS_PISTON, amount, done: 0u64, tasks: Vec.new<Task>(), crafts: amount, bytes: 8u64, age: 0u64, owner: NOBODY }
+}
+
+test "a Crafting Monitor shows what was ordered and how many are left" {
+    let g: Grid = js_grid()
+    assert g.job_sight(js_screen(g)) == JobSight.Idle
+    js_order(mut g, 64u64)
+    assert g.job_sight(js_screen(g)) == JobSight.Making { item: JS_PISTON, left: 64u64 }
+    g.crafts.cpus[0u64].job.done = 63u64
+    assert g.job_sight(js_screen(g)) == JobSight.Making { item: JS_PISTON, left: 1u64 }
+    // More can come out than was asked for.
+    g.crafts.cpus[0u64].job.done = 66u64
+    assert g.job_sight(js_screen(g)) == JobSight.Making { item: JS_PISTON, left: 0u64 }
+    g.empty_cpu(0u64, false)
+    assert g.job_sight(js_screen(g)) == JobSight.Idle
+}
+
+test "a Crafting Monitor is dark without energy, and outside a finished CPU" {
+    let g: Grid = js_grid()
+    js_order(mut g, 64u64)
+    let net: u64 = g.graph.nodes[js_screen(g)].net
+    g.graph.nets[net].powered = false
+    assert g.job_sight(js_screen(g)) == JobSight.Dark
+    g.graph.nets[net].powered = true
+    assert g.job_sight(js_screen(g)) != JobSight.Dark
+    // One more block spoils the box.
+    assert g.place(js(1i32, 1i32), Kind.Cortex)
+    assert g.job_sight(js_screen(g)) == JobSight.Dark
+    let h: Grid = Grid.unmetered()
+    assert h.place(js(1i32, 0i32), Kind.Readout)
+    assert h.job_sight(js_screen(h)) == JobSight.Dark
+}
+
+test "each Crafting Monitor shows the job of its own CPU" {
+    let g: Grid = js_grid()
+    assert g.place(js(5i32, 0i32), Kind.Memory1k)
+    assert g.place(js(6i32, 0i32), Kind.Readout)
+    let .Some(mine) = g.cpu_at(js(6i32, 0i32)) else { assert false; return }
+    g.crafts.cpus[mine].busy = true
+    g.crafts.cpus[mine].job.item = JS_PISTON
+    g.crafts.cpus[mine].job.amount = 3u64
+    assert g.job_sight(js_screen(g)) == JobSight.Idle
+    assert g.job_sight(g.graph.find(js(6i32, 0i32)) ?? NONE) == JobSight.Making { item: JS_PISTON, left: 3u64 }
+}
+
+test "a Crafting Monitor has a screen on every side but those inside the CPU" {
+    let g: Grid = js_grid()
+    let sides: Vec<u8> = g.graph.outer_faces(js_screen(g))
+    assert sides.len() == 5u64 && !sides.contains(FACE_WEST)
+    // A block beside it that is not of its CPU covers nothing.
+    assert g.place(js(2i32, 0i32), Kind.Vein)
+    assert g.graph.outer_faces(js_screen(g)).len() == 5u64
+}
+
+test "a face lies on the side of its block, with the text under the item" {
+    for side in 0u8..6u8 {
+        let f: Face = Face.at(js(0i32, 0i32).on(side), 0.45f32, 0.1f32, -0.2f32, 1u64, 0u32, "64", 0.02f32)
+        let ahead: Pos = js(0i32, 0i32).step(side)
+        let out: [f64; 3] = [ahead.x.to_f64(), (ahead.y - 64i32).to_f64(), ahead.z.to_f64()]
+        let mid: [f64; 3] = [0.5f64, 64.5f64, 0.5f64]
+        let far: f64 = 0.0f64
+        for k in 0u64..3u64 {
+            far += (f.text_at[k] - mid[k]) * out[k]
+        }
+        assert (far - 0.45f64).abs() < 0.0001f64
+        if side >= 2u8 {
+            assert f.icon_at[1u64] - f.text_at[1u64] > 0.299f64
+        }
+    }
+}
