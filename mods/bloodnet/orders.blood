@@ -104,8 +104,8 @@ priv fn place_in(dim: i32) -> str {
     "execute in ${dim_name(dim)}"
 }
 
-const MARK: str = "bloodnet:spatial_pylon"
-const PICTURE: str = "bloodnet_turn"
+priv const MARK: str = "bloodnet:spatial_pylon"
+priv const PICTURE: str = "bloodnet_turn"
 
 /// Where a picture has to be put down so that it fills the box `to` after `turn` quarter turns.
 /// The game turns it about its own corner.
@@ -170,7 +170,7 @@ pub fn Order.commands(o: Order) -> Vec<str> {
     }
 }
 
-const SCORE: str = "bloodnet"
+priv const SCORE: str = "bloodnet"
 
 /// The commands that take away the mark at `mark` if the answer is yes.
 pub fn Question.commands(q: Question, mark: Pos) -> Vec<str> {

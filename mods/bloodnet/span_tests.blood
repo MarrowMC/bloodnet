@@ -84,8 +84,8 @@ test "a box packs into runs and out again" {
     assert r.unpack() == cells
 }
 
-const DOOR_UPPER: u32 = 7243u32
-const DOOR_LOWER: u32 = 7251u32
+priv const DOOR_UPPER: u32 = 7243u32
+priv const DOOR_LOWER: u32 = 7251u32
 
 /// Looks at a box that is air but for the blocks in `put`.
 priv fn survey(s: Bounds, put: Vec<Snag>) -> Survey {
