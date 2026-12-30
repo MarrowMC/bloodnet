@@ -133,22 +133,37 @@ pub fn Grid.lay_in(mut g: Grid, b: u64, item: u64, amount: u64, dry: bool) -> u6
     done
 }
 
-/// One tick of work of the Assembler at `b` for itself.
+/// Clears the squares of the Assembler at `b` of all that the pattern at `plan` has no use for there; without
+/// a pattern that is everything. It waits to go out, like what the Assembler makes. Returns how many there were.
+priv fn Grid.clear_squares(mut g: Grid, b: u64, plan: u64) -> u64 {
+    let strays: Bag = Bag.new()
+    for i in 0u64..GRID_SLOTS {
+        let item: u64 = g.crafts.benches[b].squares[i]
+        let fits: bool = plan != NONE && g.crafts.book.all[plan].takes(i, item)
+        if item != 0u64 && !fits {
+            strays.add(item, 1u64)
+            g.crafts.benches[b].squares[i] = 0u64
+        }
+    }
+    let sum: u64 = 0u64
+    for st in strays.stacks {
+        sum = sum + st.count
+        g.crafts.benches[b].out.push(st)
+    }
+    sum
+}
+
+/// One tick of work of the Assembler at `b` for itself. It starts on nothing new until what it made is gone.
 pub fn Grid.work_alone(mut g: Grid, b: u64) {
-    if !g.crafts.benches[b].out.is_empty() || !g.crafts.benches[b].owns() {
+    if !g.crafts.benches[b].owns() || !g.crafts.benches[b].out.is_empty() {
         return
     }
     let plan: u64 = g.own_plan(b) ?? NONE
-    for i in 0u64..GRID_SLOTS {
-        // What the pattern has no use for goes out.
-        let item: u64 = g.crafts.benches[b].squares[i]
-        if item != 0u64 && (plan == NONE || !g.crafts.book.all[plan].takes(i, item)) {
-            g.crafts.benches[b].squares[i] = 0u64
-            g.crafts.benches[b].out.push(Stack { item, count: 1u64 })
-            return
-        }
+    if g.clear_squares(b, plan) > 0u64 || plan == NONE {
+        return
     }
-    if plan == NONE || g.crafts.book.all[plan].lacks(g.crafts.benches[b].squares) != NONE || !g.bench_step(b) {
+    let complete: bool = g.crafts.book.all[plan].lacks(g.crafts.benches[b].squares) == NONE
+    if !complete || !g.bench_step(b) {
         return
     }
     let made: Vec<Stack> = g.crafts.book.all[plan].outputs.clone()
