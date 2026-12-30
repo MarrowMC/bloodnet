@@ -2,9 +2,9 @@
 
     python scripts/get_minecraft.py 26.4.1 <folder>
 
-Every file is checked against the SHA-1 Mojang lists for it. Files that PrismLauncher already
-has are hard-linked, which takes no extra space and changes nothing there. Running it again
-only fetches what is missing.
+Every file is checked against the SHA-1 Mojang lists for it, comes from one of Mojang's own
+hosts, and stays inside the folder. Files that PrismLauncher already has are copied, which
+changes nothing there. Running it again only fetches what is missing.
 
 The folder then holds libraries/, assets/ and version.json, with the class path and the
 arguments play.ps1 needs in launch.json.
@@ -12,18 +12,51 @@ arguments play.ps1 needs in launch.json.
 import hashlib
 import json
 import os
+import re
+import shutil
 import sys
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit
 
 MANIFEST = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
 OBJECTS = "https://resources.download.minecraft.net"
+HOSTS = {
+    "piston-meta.mojang.com", "piston-data.mojang.com", "launchermeta.mojang.com", "launcher.mojang.com",
+    "libraries.minecraft.net", "resources.download.minecraft.net",
+}
 PRISM = os.path.join(os.environ.get("APPDATA", ""), "PrismLauncher")
 
 
+def trusted(url):
+    """The address, if it is an https one of Mojang's hosts. The lists name most of them."""
+    parts = urlsplit(url)
+    if parts.scheme != "https" or parts.netloc not in HOSTS:
+        raise SystemExit(f"{url} is not one of Mojang's addresses")
+    return url
+
+
+class Trusted(urllib.request.HTTPRedirectHandler):
+    """Goes along with a redirect only when it stays with those hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return super().redirect_request(req, fp, code, msg, headers, trusted(newurl))
+
+
+OPENER = urllib.request.build_opener(Trusted)
+
+
+def inside(*names):
+    """A relative path made of names from a list. Each has to be a plain file or folder name."""
+    for name in names:
+        if not re.fullmatch(r"[A-Za-z0-9_+][A-Za-z0-9._+-]*", name) or name.endswith("."):
+            raise SystemExit(f"{'/'.join(names)} is not a path this script writes to")
+    return os.path.join(*names)
+
+
 def get(url):
-    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(request, timeout=60) as answer:
+    request = urllib.request.Request(trusted(url), headers={"User-Agent": "Mozilla/5.0"})
+    with OPENER.open(request, timeout=60) as answer:
         return answer.read()
 
 
@@ -43,11 +76,10 @@ def place(job):
     if os.path.exists(path):
         os.remove(path)
     if twin and matches(twin, sha1):
-        try:
-            os.link(twin, path)
+        shutil.copyfile(twin, path + ".part")
+        if matches(path + ".part", sha1):
+            os.replace(path + ".part", path)
             return 0
-        except OSError:
-            pass
     data = get(url)
     if hashlib.sha1(data).hexdigest() != sha1:
         raise SystemExit(f"{url} does not match its SHA-1")
@@ -96,21 +128,21 @@ def main(version, folder):
             continue
         if lib["name"].endswith((":natives-windows-x86", ":natives-windows-arm64")):
             continue
-        rel = os.path.join("libraries", *artifact["path"].split("/"))
+        rel = inside("libraries", *artifact["path"].split("/"))
         class_path.append(rel)
         jobs.append((os.path.join(folder, rel), artifact["url"], artifact["sha1"], os.path.join(PRISM, rel)))
     client = meta["downloads"]["client"]
-    rel = os.path.join("libraries", "com", "mojang", "minecraft", version, f"minecraft-{version}-client.jar")
+    rel = inside("libraries", "com", "mojang", "minecraft", version, f"minecraft-{version}-client.jar")
     class_path.append(rel)
     jobs.append((os.path.join(folder, rel), client["url"], client["sha1"], os.path.join(PRISM, rel)))
 
     index = meta["assetIndex"]
-    index_path = os.path.join(folder, "assets", "indexes", index["id"] + ".json")
+    index_path = os.path.join(folder, inside("assets", "indexes", index["id"] + ".json"))
     fetched = place((index_path, index["url"], index["sha1"], None))
     with open(index_path, encoding="utf-8") as f:
         objects = json.load(f)["objects"]
     for sha1 in {o["hash"] for o in objects.values()}:
-        rel = os.path.join("assets", "objects", sha1[:2], sha1)
+        rel = inside("assets", "objects", sha1[:2], sha1)
         jobs.append((os.path.join(folder, rel), f"{OBJECTS}/{sha1[:2]}/{sha1}", sha1, os.path.join(PRISM, rel)))
 
     with ThreadPoolExecutor(16) as pool:
