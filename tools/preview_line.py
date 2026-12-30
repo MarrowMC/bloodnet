@@ -8,7 +8,7 @@ code does, and nothing is played twice. Only the camera and the light are this f
     python tools/preview_line.py line desk  some of them
     --sheet N                               a sheet of every Nth frame instead of a film
     --yaw 30 --pitch 20 --far 4 --at 1 --size 480x300 --night
-Needs numpy and Pillow, and Marrow as for the tests (scripts/env.ps1).
+Needs numpy and Pillow, and a shell set up for the tests (scripts/env.ps1).
 """
 import argparse
 import math
@@ -179,7 +179,7 @@ def shoot(name, path):
     with open(pack, encoding="utf-8") as f:
         text = f.read()
     with open(pack, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text.replace("    caps: []\n", "    caps: []\n    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]\n", 1))
+        f.write(text.replace("    caps: []\n", "    caps: []\n    test_caps: [.Fs]\n", 1))
     test = TEST
     for key, value in (("KINDS", ", ".join(KINDS[k][0] for k in kinds)), ("WAFERS", count), ("SCENES", ", ".join(f"({start}, {ticks}u64)" for _, start, ticks in scenes)), ("PARTS", parts),
                        ("WAKE", {"wake": "frame.to_f32().min(WAKE_TICKS)", "cut": "(if frame < 20u64 { WAKE_TICKS } else if frame < 80u64 { 46.0f32 - frame.to_f32() } else { frame.to_f32() - 80.0f32 }).max(0.0f32).min(WAKE_TICKS)"}.get(name.rstrip("2"), "WAKE_TICKS")),
@@ -189,9 +189,8 @@ def shoot(name, path):
         f.write(test)
     if os.path.exists(path):
         os.remove(path)
-    env = os.path.join(ROOT, "scripts", "env.ps1")
-    run = subprocess.run(["powershell", "-NoProfile", "-Command", f"Set-Location '{ROOT}'; . '{env}'; Set-Location '{FILM}'; marrow test mods\\bloodnet -k 'film:'"],
-                         capture_output=True, text=True)
+    marrow = shutil.which("marrow") or sys.exit("no marrow on PATH: run . .\\scripts\\env.ps1 in this shell first")
+    run = subprocess.run([marrow, "test", os.path.join("mods", "bloodnet"), "-k", "film:"], cwd=FILM, capture_output=True, text=True)
     if not os.path.exists(path):
         sys.exit(run.stdout[-3000:] + run.stderr[-1500:])
 
