@@ -2,10 +2,11 @@ Mod {
     id: "bloodnet"
     name: "Bloodnet"
     version: "0.1.0"
+    license: "MIT"
     side: .Both
     sdk: "^0.3.1"
     mc: ["26.4.1"]
-    caps: [.WorldRead, .WorldWrite, .Hud, .Input, .Render, .Assets, .Host, .Net]
+    caps: [.WorldRead, .WorldWrite, .Hud, .Input, .Render, .Assets, .Host, .Net, .Save]
     hooks: [
         .Init,
         .Shutdown,
