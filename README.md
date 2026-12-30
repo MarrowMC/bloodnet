@@ -7,7 +7,8 @@ All code and art are original.
 The look is a dark machine with hints of red: the Controller is a block of dark steel with fine
 glowing circuits, and thin cables carry a red seam from it to every machine. A block's shape says
 what it does: a Drive is a server rack with a slot and a light for every cell, the Assembler a dark room
-with the item it makes in the middle, the Pattern Provider a cube with a mint hatch on every side it sends to, and the
+with the item it makes in the middle, the Pattern Provider a cube with a mint hatch on every side it sends to, the
+Interface one with two red plates and a lit slot between them, and the
 Crafting CPU one framed machine with light in its seams and a screen that shows the job. Creative-only blocks are plain purple cubes. The
 design language every model is held to is written at the top of `tools/art/blocks.py`.
 

@@ -15,8 +15,8 @@ be able to name what a block is for from across a room.
                      with the size, chips, and a screen with the job on it
     Pattern Provider hands out work: the Interface's cube with a mint hatch on every side, open where
                      it sends to and shut where it does not
-    Interface        where other machines meet the network: a full cube with the same blue pad of
-                     nested squares on every side, the one thing here that is as cool as the Controller
+    Interface        where other machines meet the network: the Provider's cube with two deep red
+                     plates on every side and a lit slot between them, for things to go in and out by
     Assembler        crafts: a dark room in the same cube with a window on every side, where the mod shows
                      what is being made, and a line of light round the windows while it is
     Fabrication line makes chips: up to sixteen machines that are one long showcase, with a table and a line of
