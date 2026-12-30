@@ -218,27 +218,39 @@ pub fn Bus.first(b: Bus) -> u64 {
     0u64
 }
 
-/// The filter slots in use, in the order an Export Bus tries them in its turn at `tick`. At random,
-/// it may come to a slot more than once and miss another.
-pub fn Bus.tries(b: Bus, tick: u64) -> Vec<u64> {
-    let slots: u64 = b.list.len()
-    let out: Vec<u64> = Vec.new<u64>()
-    for i in 0u64..slots {
-        let slot: u64 = if b.order == Rota.Turns { (b.next + i) % slots } else { i }
-        if b.list[slot] != 0u64 {
-            out.push(slot)
+/// The filter slots in use, in the order an Export Bus serves them in its turn at `tick`. Each of them is there
+/// once.
+pub fn Bus.queue(b: Bus, tick: u64) -> Vec<u64> {
+    let used: Vec<u64> = [i for i in 0u64..b.list.len() if b.list[i] != 0u64]
+    match b.order {
+        .First => used,
+        .Turns => {
+            let out: Vec<u64> = [i for i in used if i >= b.next]
+            for i in used {
+                if i < b.next {
+                    out.push(i)
+                }
+            }
+            out
+        }
+        .Random => {
+            shuffle(mut used, tick)
+            used
         }
     }
-    if b.order != Rota.Random || out.is_empty() {
-        return out
+}
+
+/// Puts `xs` into another order, which only depends on `seed`.
+priv fn shuffle(mut xs: Vec<u64>, seed: u64) {
+    let n: u64 = seed
+    for done in 0u64..xs.len() {
+        n = (n ^ (n >> 31u64) ^ (done + 1u64)).wrapping_mul(0x9E3779B97F4A7C15u64)
+        let last: u64 = xs.len() - 1u64 - done
+        let pick: u64 = (n >> 33u64) % (last + 1u64)
+        if pick != last {
+            xs.swap(pick, last)
+        }
     }
-    let n: u64 = (tick + 1u64).wrapping_mul(0x9E3779B97F4A7C15u64)
-    let picked: Vec<u64> = Vec.new<u64>()
-    for _ in out {
-        n = (n ^ (n >> 29u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
-        picked.push(out[(n >> 32u64) % out.len()])
-    }
-    picked
 }
 
 /// True when `item` is in one of the filter slots.

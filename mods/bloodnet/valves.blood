@@ -13,8 +13,6 @@ pub fn Stuff.step(s: Stuff) -> u64 {
 priv struct Turn {
     /// What it may still move, counted in items.
     pub left: u64
-    /// What it ordered, counted in the same way. It counts as moved.
-    pub asked: u64
     pub note: BusNote
     pub item: u64
 }
@@ -106,44 +104,105 @@ priv fn pull_in(mut g: Grid, node: u64, front: Front, mut t: Turn) needs { marro
     }
 }
 
-/// Sends `item` into `front` for the Export Bus at `node`, as much as this turn still may.
-priv fn send_out(mut g: Grid, node: u64, front: Front, item: u64, mut t: Turn) needs { marrow.WorldWrite } {
-    let state: u64 = g.graph.nets[g.graph.nodes[node].net].state
-    let step: u64 = front.stuff.step()
-    let (may, note): (u64, BusNote) = g.outlet_may(node, item, t.left * step)
-    let fits: u64 = front.fits(mut g, item, may)
-    if fits == 0u64 {
-        t.say(if may > 0u64 { BusNote.Refused } else { note }, item)
-        return
-    }
-    g.ready_out(state, item, fits)
-    let taken: u64 = g.take(state, item, fits, true)
-    let sent: u64 = front.put(mut g, item, taken)
-    // What the container did not take after all goes back into storage.
-    let _: u64 = g.restore(state, item, taken - sent)
-    g.put_away(state)
-    t.left = minus(t.left, (sent + step - 1u64) / step)
-    g.trace_device(node, item, sent, true)
-    t.say(if sent > 0u64 { BusNote.Moving } else { BusNote.Refused }, item)
+/// What an Export Bus is going to send for one of its filter slots.
+@derive(Copy)
+priv struct Lot {
+    pub slot: u64
+    pub item: u64
+    pub count: u64
 }
 
-/// Orders what is in filter slot `slot` of the Export Bus at `node`: as much as fits into `front` and
-/// this turn is for. A slot waits for its order before it asks for more.
-priv fn ask_for(mut g: Grid, node: u64, front: Front, slot: u64, mut t: Turn) needs { marrow.WorldWrite } {
-    let here: Pos = g.graph.nodes[node].pos
-    let item: u64 = g.graph.nodes[node].bus.list[slot]
+/// Turns of the bus that one order of its is for: a second, at the usual pace.
+priv const ORDER_TURNS: u64 = 4u64
+
+/// What filter slot `slot` of the bus at `node` stands for: its own item, and with a Fuzzy Card all that the
+/// network has of what is nearly the same.
+priv fn Grid.slot_items(g: Grid, node: u64, slot: u64) -> Vec<u64> {
+    let own: u64 = g.graph.nodes[node].bus.list[slot]
+    let out: Vec<u64> = [own]
+    if slot < g.graph.nodes[node].bus.near.len() {
+        let state: u64 = g.state_of(node)
+        for like in g.specials.covered(g.graph.nodes[node].bus.near[slot]) {
+            if like != own && g.states[state].ledger.available(like, true) > 0u64 {
+                out.push(like)
+            }
+        }
+    }
+    out
+}
+
+/// Decides what the Export Bus at `node` sends into `front` in this turn: for the filter slots in their order,
+/// what the network has and there is room for, until the turn is full. Nothing is moved yet.
+priv fn Grid.plan_lots(mut g: Grid, node: u64, front: Front, mut t: Turn) -> Vec<Lot> needs { marrow.WorldWrite } {
+    let lots: Vec<Lot> = Vec.new<Lot>()
     let step: u64 = front.stuff.step()
-    let fits: u64 = front.fits(mut g, item, t.left * step)
-    if fits > 0u64 && g.order(here, slot, item, fits) {
-        let asked: u64 = least((fits + step - 1u64) / step, t.left)
-        t.left = t.left - asked
-        t.asked = t.asked + asked
+    let room: u64 = t.left
+    for slot in g.graph.nodes[node].bus.queue(g.tick) {
+        if g.stuff_of(g.graph.nodes[node].bus.list[slot]) != front.stuff {
+            continue
+        }
+        for item in g.slot_items(node, slot) {
+            if room == 0u64 {
+                return lots
+            }
+            let (may, note): (u64, BusNote) = g.outlet_may(node, item, room * step)
+            let count: u64 = if may == 0u64 { 0u64 } else { front.fits(mut g, item, may) }
+            if count == 0u64 {
+                t.say(if may == 0u64 { note } else { BusNote.Refused }, item)
+                continue
+            }
+            lots.push(Lot { slot, item, count })
+            room = minus(room, (count + step - 1u64) / step)
+        }
     }
-    let .Some(w) = g.crafts.wish_for(here, slot) else {
-        t.say(BusNote.Refused, item)
-        return
+    lots
+}
+
+/// Sends `lot` from the network of the Export Bus at `node` into `front`. Returns whether anything went. What the
+/// container does not take after all goes back into storage.
+priv fn Grid.send_lot(mut g: Grid, node: u64, front: Front, lot: Lot, mut t: Turn) -> bool needs { marrow.WorldWrite } {
+    let state: u64 = g.state_of(node)
+    let step: u64 = front.stuff.step()
+    g.ready_out(state, lot.item, lot.count)
+    let taken: u64 = g.take(state, lot.item, lot.count, true)
+    let sent: u64 = front.put(mut g, lot.item, taken)
+    let _: u64 = g.restore(state, lot.item, taken - sent)
+    g.put_away(state)
+    t.left = minus(t.left, (sent + step - 1u64) / step)
+    g.trace_device(node, lot.item, sent, true)
+    t.say(if sent > 0u64 { BusNote.Moving } else { BusNote.Refused }, lot.item)
+    sent > 0u64
+}
+
+/// Has more made for those filter slots of the Export Bus at `node` that the network has nothing for, or for all
+/// of them when it leaves the stock alone. An order is for what the bus sends in `ORDER_TURNS` turns, as far as
+/// `front` has room, and a slot waits for its order before it asks for more.
+priv fn Grid.order_more(mut g: Grid, node: u64, front: Front, mut t: Turn) needs { marrow.WorldWrite } {
+    let here: Pos = g.graph.nodes[node].pos
+    let state: u64 = g.state_of(node)
+    let much: u64 = bus_step(g.graph.nodes[node].upgrades.count(Upgrade.Speed)) * ORDER_TURNS * front.stuff.step()
+    for slot in g.graph.nodes[node].bus.queue(g.tick) {
+        let item: u64 = g.graph.nodes[node].bus.list[slot]
+        if g.stuff_of(item) != front.stuff {
+            continue
+        }
+        let stocked: bool = false
+        for one in g.slot_items(node, slot) {
+            stocked = stocked || g.states[state].ledger.available(one, true) > 0u64
+        }
+        if stocked && !g.graph.nodes[node].crafts_only() {
+            continue
+        }
+        let fits: u64 = front.fits(mut g, item, much)
+        if fits > 0u64 {
+            let _: bool = g.order(here, slot, item, fits)
+        }
+        if g.crafts.wish_for(here, slot) is .Some(w) {
+            t.say(w.note(), w.item)
+        } else {
+            t.say(BusNote.Refused, item)
+        }
     }
-    t.say(w.note(), w.item)
 }
 
 /// Puts what was made for the Export Bus at `node` into what it faces, whatever its redstone says.
@@ -175,39 +234,22 @@ priv fn deliver(mut g: Grid, node: u64) -> u64 needs { marrow.WorldRead, marrow.
     sum
 }
 
-/// Sends what the Export Bus at `node` is set to into `front`.
+/// Sends what the Export Bus at `node` is set to into `front`, and orders what is missing if it can.
 priv fn push_out(mut g: Grid, node: u64, front: Front, mut t: Turn) needs { marrow.WorldWrite } {
-    let state: u64 = g.graph.nets[g.graph.nodes[node].net].state
-    let had: u64 = t.left
-    let last: u64 = 0u64
-    for slot in g.graph.nodes[node].bus.tries(g.tick) {
-        let item: u64 = g.graph.nodes[node].bus.list[slot]
-        if t.left == 0u64 {
-            break
-        }
-        if g.stuff_of(item) != front.stuff {
-            continue
-        }
-        last = slot
-        let before: u64 = t.left
-        if g.graph.nodes[node].crafts_only() {
-            ask_for(mut g, node, front, slot, mut t)
-            continue
-        }
-        send_out(mut g, node, front, item, mut t)
-        if slot < g.graph.nodes[node].bus.near.len() {
-            for other in g.specials.covered(g.graph.nodes[node].bus.near[slot]) {
-                if other != item && t.left > 0u64 && g.states[state].ledger.count(other) > 0u64 {
-                    send_out(mut g, node, front, other, mut t)
-                }
-            }
-        }
-        if t.left == before && g.graph.nodes[node].upgrades.has(Upgrade.Crafting) {
-            ask_for(mut g, node, front, slot, mut t)
+    if g.graph.nodes[node].upgrades.has(Upgrade.Crafting) {
+        g.order_more(node, front, mut t)
+    }
+    if g.graph.nodes[node].crafts_only() {
+        return
+    }
+    let after: Option<u64> = .None
+    for lot in g.plan_lots(node, front, mut t) {
+        if g.send_lot(node, front, lot, mut t) {
+            after = .Some(lot.slot + 1u64)
         }
     }
-    if t.left < had {
-        g.graph.nodes[node].bus.next = (last + 1u64) % g.graph.nodes[node].bus.list.len()
+    if after is .Some(slot) {
+        g.graph.nodes[node].bus.next = slot % g.graph.nodes[node].bus.list.len()
     }
 }
 
@@ -233,7 +275,7 @@ priv fn run_bus(mut g: Grid, node: u64) -> u64 needs { marrow.WorldRead, marrow.
     let inward: bool = g.graph.nodes[node].kind == Kind.Intake
     let online: bool = g.graph.online(node)
     let step: u64 = bus_step(g.graph.nodes[node].upgrades.count(Upgrade.Speed))
-    let t: Turn = Turn { left: step, asked: 0u64, note: BusNote.Alone, item: 0u64 }
+    let t: Turn = Turn { left: step, note: BusNote.Alone, item: 0u64 }
     let fronts: u32 = 0u32
     for stuff in [Stuff.Items, Stuff.Fluids] {
         let front: Front = front_of(mut g, here, here.side, stuff)
@@ -260,7 +302,7 @@ priv fn run_bus(mut g: Grid, node: u64) -> u64 needs { marrow.WorldRead, marrow.
         // It is set to items and faces a tank, or the other way round.
         t.say(BusNote.Refused, g.graph.nodes[node].bus.first())
     }
-    let moved: u64 = step - t.left - t.asked
+    let moved: u64 = step - t.left
     g.graph.nodes[node].ports = fronts
     g.graph.nodes[node].probed = true
     g.graph.nodes[node].bus.settle_turn(g.graph.tuning, g.tick, t.note, t.item, moved)
