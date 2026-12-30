@@ -4,7 +4,7 @@ Mod {
     version: "0.1.0"
     license: "MIT"
     side: .Both
-    sdk: "^0.3.1"
+    sdk: "^0.3.27"
     mc: ["26.4.1"]
     caps: [.WorldRead, .WorldWrite, .Hud, .Input, .Render, .Assets, .Host, .Net, .Save]
     hooks: [
@@ -26,9 +26,6 @@ Mod {
         .NetC2s,
         .PortIo,
         .WorldRenderInstanced,
-        // Nothing happens in it. On 1.21.1, asking for it was what made Marrow keep its copy of the
-        // loaded world, and without that copy every block read as air. Not yet tried without on 26.4.1.
-        .VesselEntityCull,
     ]
     deps: []
 }

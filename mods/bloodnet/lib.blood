@@ -581,9 +581,6 @@ pub fn on_world_render_instanced() needs { marrow.Core, marrow.Data, marrow.Gpu,
     }
 }
 
-/// `.VesselEntityCull`: nothing to do. See marrow.blood for why bloodnet asks for it.
-pub fn on_vessel_entity_cull() {}
-
 /// `.ItemTooltip`: the game shows what an item is. Cells say what is in them.
 pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui } {
     add_tip()
