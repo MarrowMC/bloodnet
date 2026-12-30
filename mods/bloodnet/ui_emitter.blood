@@ -81,7 +81,7 @@ priv fn draw_level_choices(mut live: Live, th: kit_vanilla.VanillaTheme, node: u
         count = count + 1u64
     } else if live.grid.graph.nodes[node].level.item != 0u64 {
         let calls: bool = live.grid.graph.nodes[node].level.calls
-        let tip: str = if calls { "Crafting counts on the redstone to bring the item, for example from a farm, and needs no pattern for it" } else { "Redstone is on while the item is being crafted from a pattern" }
+        let tip: str = if calls { "Crafting calls for the item with the redstone, for example from a farm, when it is neither stored nor can be made" } else { "Redstone is on while the item is being crafted from a pattern" }
         if side_choice(th, "bloodnet.emitter.calls", if calls { "To craft" } else { "In crafting" }, "Crafting Card\n${tip}", ox, oy, count) {
             live.grid.graph.nodes[node].level.calls = !calls
             live.dirty = true

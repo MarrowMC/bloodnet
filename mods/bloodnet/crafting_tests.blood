@@ -123,6 +123,13 @@ test "an Assembler crafts step after step until the job is done" {
     assert ct_count(g, CT_PLANK) == 2u64 && ct_count(g, CT_LOG) == 7u64
 }
 
+test "sixty-four sticks from logs are a job of 37 bytes, as the README says" {
+    let g: Grid = ct_grid()
+    assert g.store(ct_state(g), CT_LOG, 8u64).stored == 8u64
+    let plan: Plan = ct_plan(g, CT_STICK, 64u64)
+    assert plan.ready() && plan.bytes == 37u64
+}
+
 test "one craft in an Assembler takes ten ticks" {
     let g: Grid = ct_grid()
     let f: CtFurnace = CtFurnace { inside: Bag.new() }

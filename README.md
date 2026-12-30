@@ -47,7 +47,7 @@ Names follow AE2 for now. Registry ids (`bloodnet:<id>`) keep the original worki
 | Crafting CPU | `cortex`, `craft_storage_1k` to `_256k`, `co_processor`, `crafting_monitor` | A solid box of these blocks, with at least one Crafting Storage, runs one crafting job at a time. | works |
 | Pattern Provider | `pattern_provider` | Holds nine patterns. Hands the ingredients to an Assembler, machine or chest beside it and collects what comes out. Can wait for redstone or for the result, and can send to one side only. | works |
 | Flat Pattern Provider | `flat_pattern_provider` | The same as a flat part on a cable, for the one thing it sits against. Craft it from the block, and back. | works |
-| Assembler | `workcell` | Crafts the crafting, stonecutting and smithing patterns of a Pattern Provider beside it, one in half a second. With a pattern in its own slot it works alone. Up to five Acceleration Cards make it faster, down to a tenth of a second, for more energy. | works |
+| Assembler | `workcell` | Crafts the crafting, stonecutting and smithing patterns of a Pattern Provider beside it, one in half a second. With a pattern in its own slot it works alone. Up to five Acceleration Cards make it faster, down to a tenth of a second, for more energy: 100 BU for a craft without cards, 500 BU with five. | works |
 | Lithography Machine | `lithography_machine` | The head of a fabrication line: exposes wafers through up to nine masks. Takes finer optics. | works |
 | Etcher, Deposition Chamber | `etcher`, `deposition_chamber` | The rest of the line. Beside a Lithography Machine they join it. More of them make it faster. | works |
 | Mask Writer | `mask_writer` | Writes a design on a blank mask, and makes finer optics. Most of it costs circuits. | works |
@@ -139,7 +139,7 @@ with a card, or click the card in your inventory while its screen is open, to pu
 | Redstone Card | A button on the screen says when the bus works: always, with a signal, without one, or once per pulse |
 | Fuzzy Card | The filter also covers what is nearly the same: another colour of wool, a sword of another metal |
 | Inverter Card | For the Import Bus: the filter lists what it leaves alone |
-| Crafting Card | For the Export Bus: it has crafted what the network does not have. A button sets it to craft only and leave the stock alone. In a Level Emitter: redstone while the item is being crafted, whatever the amount. Its button can also let crafting count on that redstone to bring the item, for example from a farm, without a pattern |
+| Crafting Card | For the Export Bus: it has crafted what the network does not have. A button sets it to craft only and leave the stock alone. In a Level Emitter: redstone while the item is being crafted, whatever the amount. Its button can also have crafting call for the item with that redstone, for example from a farm, when it is neither stored nor can be made |
 
 An Export Bus goes through its filter in order, in turn or at random, as its button says. What it has crafted
 goes straight into what it faces, and needs a crafting CPU that works for machines.
@@ -148,7 +148,7 @@ goes straight into what it faces, and needs a crafting CPU that works for machin
 
 A Storage Bus makes what it faces part of the network. Everything in there shows in Terminals and can be used
 like what is in a cell, and what goes into storage goes in there too, by priority. Others may change the chest
-at any time: the list follows within a quarter of a second.
+at any time: the list follows within a fifth of a second, or within a second for a container of another mod.
 
 - **The filter** says what goes in. *Filter: in, out* also lets only that be seen and taken out.
 - **In and out**, *In only*, *Out only*: what the network may do with it.
@@ -162,6 +162,7 @@ at any time: the list follows within a quarter of a second.
 An Interface has nine slots. Click an item in your inventory to have it kept in the next free one, or right-click a
 full bucket for its fluid, and set how many. The Interface fills the slot from the network and sends back what is too
 much. Hoppers, pipes, buses and Pattern Providers of other networks can take from the slots and put things in.
+What the network does not have it tries again, first after less than half a second and then about every three seconds.
 
 - **With nothing set**, whatever is put in goes straight into the network.
 - **Crafting Card**: what the network runs out of is crafted. **Fuzzy Card**: worn or named items will do as well.
@@ -195,6 +196,24 @@ Hoppers, droppers and the pipes of other mods reach into bloodnet's blocks:
 | Assembler | every side | what its own pattern needs in, one item in each square; what it made out |
 | Fabrication line | every side of every machine | ingredients and masks in, finished dies out; optics only by hand |
 | Mask Writer | every side | blanks and the circuits of the chosen design in, finished masks and optics out |
+
+### Crafting jobs
+
+What you order is made from scratch, even when there is some of it in storage. For each ingredient the network goes
+through four steps:
+
+1. **Stored first.** It takes the item on the pattern out of storage. If the pattern allows substitutes, it goes on with
+   the substitute there is most of, then the next. One craft may mix them.
+2. **Then made.** All patterns for the item or a substitute stand in one list. The Provider with the higher priority comes
+   first, and at the same priority the item itself comes before a substitute. Each pattern is used as often as its
+   ingredients last, and the next one makes the rest.
+3. **Then called for.** What is still lacking, a Level Emitter with a Crafting Card can call for, from a farm for example.
+4. **Else missing.** The job shows what is missing, and cannot start.
+
+The size of a job is that of the storage cell one would need for everything that goes through it: what comes out of
+storage, all that is made on the way and what is called for. Each kind of item takes 8 bytes, and a byte more for every 8
+items. Sixty-four sticks from logs take 37 bytes: 9 for the 8 logs, 12 for the 32 planks and 16 for the sticks. How many
+crafts that takes makes no difference. The Crafting Storage of a CPU has to be at least that large.
 
 ### Pattern Providers
 
@@ -428,7 +447,7 @@ the usual values the first time a world is opened, and read again each time one 
 | `channels` | `default`, `x2`, `x3`, `x4` or `infinite` |
 | `energy.` | FE for one BU, how much everything uses, what Generators make, what a tick of fuel is worth, the tax of an energy tunnel |
 | `wireless.` | Range, what a booster adds and uses, battery and energy use of Wireless Terminals |
-| `speed.` | Ticks between two turns of a bus, ticks for one craft in an Assembler, items an IO Port moves in a tick |
+| `speed.` | Ticks between two turns of a bus, ticks for one craft in an Assembler without cards (with cards it is less in proportion), items an IO Port moves in a tick |
 | `spatial.` | Energy for a spatial move |
 
 An entry that cannot be read stays in the file, counts as the usual value, and is reported in the log.
