@@ -1,0 +1,197 @@
+namespace bloodnet
+
+// The four steps of the planner once more, written down as plainly as they can be, to compare the
+// real one with. This one tries every number of crafts from the most down, and starts over for each.
+
+priv struct Slow {
+    pub book: Vec<Pattern>
+    pub ranks: Vec<i32>
+    pub calls: Vec<u64>
+    /// What is stored or left over.
+    pub have: Map<u64, u64>
+    pub missing: Bag
+    pub called: Bag
+    /// How often each pattern runs, by its id.
+    pub runs: Bag
+}
+
+priv fn Slow.count(s: Slow, item: u64) -> u64 {
+    s.have.lookup(item) ?? 0u64
+}
+
+priv fn Slow.twin(s: Slow) -> Slow {
+    Slow {
+        book: s.book.clone()
+        ranks: s.ranks.clone()
+        calls: s.calls.clone()
+        have: s.have.clone()
+        missing: s.missing.clone()
+        called: s.called.clone()
+        runs: s.runs.clone()
+    }
+}
+
+/// How many of `set` one craft of pattern `at` gives; 0 when it needs any of them, or of `above`.
+priv fn Slow.gives(s: Slow, at: u64, set: Vec<u64>, above: Vec<u64>) -> u64 {
+    for l in s.book[at].inputs {
+        if above.contains(l.item) || set.contains(l.item) {
+            return 0u64
+        }
+    }
+    let sum: u64 = 0u64
+    for o in s.book[at].outputs {
+        if set.contains(o.item) {
+            sum = sum + o.count
+        }
+    }
+    sum
+}
+
+/// Step 1. Takes `item`, then always the one of `set` there is most of. Returns what is left to find.
+priv fn Slow.draw(mut s: Slow, item: u64, set: Vec<u64>, need: u64) -> u64 {
+    let left: u64 = need
+    while left > 0u64 {
+        let best: u64 = 0u64
+        for x in set {
+            if s.count(x) > 0u64 && best != item && (best == 0u64 || x == item || s.count(x) > s.count(best)) {
+                best = x
+            }
+        }
+        if best == 0u64 {
+            break
+        }
+        let n: u64 = least(left, s.count(best))
+        s.have.insert(best, s.count(best) - n)
+        left = left - n
+    }
+    left
+}
+
+/// Runs pattern `at` so many times. `.None` when `strict` and something is missing.
+priv fn Slow.run(s: Slow, at: u64, times: u64, above: Vec<u64>, strict: bool) -> Option<Slow> {
+    let now: Slow = s.twin()
+    for l in s.book[at].inputs {
+        let all: Vec<u64> = [l.item]
+        all.append_cloned(l.others)
+        let set: Vec<u64> = [x for x in all if !above.contains(x)]
+        let left: u64 = now.draw(l.item, set, l.count * times)
+        let .Some(next) = now.make(l.item, set, left, above, strict) else { return .None }
+        now = move next
+    }
+    for o in s.book[at].outputs {
+        now.have.insert(o.item, now.count(o.item) + o.count * times)
+    }
+    now.runs.add(s.book[at].id, times)
+    .Some(move now)
+}
+
+/// Steps 2 to 4, for `need` of `item` or anything else in `set`.
+priv fn Slow.make(s: Slow, item: u64, set: Vec<u64>, need: u64, above: Vec<u64>, strict: bool) -> Option<Slow> {
+    let now: Slow = s.twin()
+    if need == 0u64 {
+        return .Some(move now)
+    }
+    let left: u64 = need
+    let inner: Vec<u64> = above.clone()
+    for x in set {
+        inner.push(x)
+    }
+    let ways: Vec<u64> = Vec.new<u64>()
+    for rank in [2i32, 1i32, 0i32] {
+        for x in set {
+            for at in 0u64..s.book.len() {
+                if s.ranks[at] == rank && s.book[at].yields(x) > 0u64 && !ways.contains(at) && s.gives(at, set, above) > 0u64 {
+                    ways.push(at)
+                }
+            }
+        }
+    }
+    for at in ways {
+        let times: u64 = times_for(left, s.gives(at, set, above))
+        while times > 0u64 {
+            if now.run(at, times, inner, true) is .Some(next) {
+                now = next.twin()
+                left = now.draw(item, set, left)
+                break
+            }
+            times = times - 1u64
+        }
+    }
+    if left == 0u64 {
+        return .Some(move now)
+    }
+    for x in set {
+        if s.calls.contains(x) {
+            now.called.add(x, left)
+            return .Some(move now)
+        }
+    }
+    if strict {
+        return .None
+    }
+    if ways.is_empty() {
+        now.missing.add(item, left)
+        return .Some(move now)
+    }
+    let .Some(end) = now.run(ways[0u64], times_for(left, s.gives(ways[0u64], set, above)), inner, false) else { return .None }
+    let full: Slow = end.twin()
+    assert full.draw(item, set, left) == 0u64
+    .Some(move full)
+}
+
+priv fn in_order(list: Vec<Stack>) -> Vec<Stack> {
+    let out: Vec<Stack> = list.clone()
+    out.sort_by { (a: Stack, b: Stack) -> std.Ordering => a.item.cmp(b.item) }
+    out
+}
+
+test "the planner finds what trying every number of crafts finds" {
+    let seed: u64 = 777u64
+    let (ready, called, second): (u64, u64, u64) = (0u64, 0u64, 0u64)
+    for round in 0u64..3000u64 {
+        let dice: Vec<u64> = Vec.new<u64>()
+        for _ in 0u64..110u64 {
+            seed = (seed * 6364136u64 + 1013904u64) % 2147483647u64
+            dice.push(seed / 7u64)
+        }
+        let kinds: u64 = 4u64 + dice[0u64] % 5u64
+        let item: u64 = 1u64 + dice[9u64] % kinds
+        let slow: Slow = Slow { book: [], ranks: [], calls: [], have: Map.new<u64, u64>(), missing: Bag.new(), called: Bag.new(), runs: Bag.new() }
+        let stock: Vec<Stack> = [pl_st(i, minus(dice[i] % 14u64, 3u64)) for i in 1u64..kinds + 1u64]
+        for st in stock {
+            // What is stored of the item that is ordered does not count.
+            if st.item != item {
+                slow.have.insert(st.item, st.count)
+            }
+        }
+        for i in 0u64..3u64 + dice[10u64] % 6u64 {
+            let at: u64 = 12u64 + i * 12u64
+            let inputs: Vec<Stack> = [pl_st(1u64 + dice[at + n] % kinds, 1u64 + dice[at + n] / 16u64 % 3u64) for n in 0u64..1u64 + dice[at] / 64u64 % 3u64]
+            let outputs: Vec<Stack> = [pl_st(1u64 + dice[at + 4u64] % kinds, 1u64 + dice[at + 5u64] % 4u64)]
+            if dice[at + 6u64] % 6u64 == 0u64 {
+                outputs.push(pl_st(1u64 + dice[at + 7u64] % kinds, 1u64 + dice[at + 8u64] % 2u64))
+            }
+            let others: Vec<u64> = if dice[at + 9u64] % 3u64 == 0u64 { [1u64 + dice[at + 10u64] % kinds] } else { [] }
+            slow.book.push(pl_pat(i + 1u64, inputs, outputs, others))
+            slow.ranks.push((dice[at + 11u64] % 3u64).to_i32())
+        }
+        if round % 4u64 == 1u64 {
+            slow.calls.push(1u64 + dice[11u64] % kinds)
+        }
+        let amount: u64 = 1u64 + round % 12u64
+        let plan: Plan = pl_ranked(item, amount, stock, slow.book, slow.ranks, slow.calls)
+        let .Some(want) = slow.make(item, [item], amount, [], false) else { assert false; return }
+        let runs: Bag = Bag.new()
+        for t in plan.tasks {
+            runs.add(t.pattern, t.left)
+        }
+        assert in_order(runs.stacks) == in_order(want.runs.stacks)
+        assert in_order(plan.missing) == in_order(want.missing.stacks)
+        assert in_order(plan.called) == in_order(want.called.stacks)
+        ready = ready + (if plan.ready() { 1u64 } else { 0u64 })
+        called = called + (if plan.called.is_empty() { 0u64 } else { 1u64 })
+        second = second + (if runs.stacks.len() > 1u64 { 1u64 } else { 0u64 })
+    }
+    // Enough of every kind to mean something.
+    assert ready > 300u64 && called > 100u64 && second > 400u64
+}

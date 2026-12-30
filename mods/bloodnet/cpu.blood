@@ -44,6 +44,8 @@ pub struct CraftJob {
     /// How many of them reached storage so far.
     pub done: u64
     pub tasks: Vec<Task>
+    /// True when every task has to leave alone what those before it still need. See `Plan.in_turn`.
+    pub in_turn: bool = false
     /// Crafts the job started out with.
     pub crafts: u64
     /// Bytes of crafting storage it takes.

@@ -143,7 +143,7 @@ pub fn put_cpu(mut out: Vec<u8>, c: Cpu) {
     out.push(c.audience.code())
     // Who ordered the job comes last, if anyone did.
     let owned: bool = c.job.owner != NOBODY
-    out.push((if c.busy { 1u8 } else { 0u8 }) | (if owned { 2u8 } else { 0u8 }))
+    out.push((if c.busy { 1u8 } else { 0u8 }) | (if owned { 2u8 } else { 0u8 }) | (if c.job.in_turn { 4u8 } else { 0u8 }))
     put_stacks(mut out, c.held.stacks)
     put_stacks(mut out, c.due.stacks)
     out.push_u64_le(c.job.id)
@@ -175,6 +175,7 @@ pub fn get_cpu(mut r: std.bytes.Reader) -> Option<Cpu> {
     c.audience = Audience.from_code(r.u8()?)
     let flags: u8 = r.u8()?
     c.busy = (flags & 1u8) != 0u8
+    c.job.in_turn = (flags & 4u8) != 0u8
     c.held = Bag.of(get_stacks(mut r)?)
     c.due = Bag.of(get_stacks(mut r)?)
     c.job.id = r.u64_le()?

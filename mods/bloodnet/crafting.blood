@@ -159,6 +159,7 @@ pub fn Grid.start_job(mut g: Grid, c: u64, plan: Plan) -> Option<Refusal> {
         amount: plan.amount
         done: 0u64
         tasks: plan.tasks.clone()
+        in_turn: plan.in_turn
         crafts: 0u64
         bytes: plan.bytes
         age: 0u64
@@ -315,18 +316,23 @@ pub fn Grid.run_cpus(mut g: Grid, mut docks: Vec<Dock>) {
         g.crafts.cpus[c].job.age = g.crafts.cpus[c].job.age + 1u64
         let budget: u64 = minus(hands * CRAFT_TICKS, g.crafts.cpus[c].owed) / CRAFT_TICKS
         let started: u64 = 0u64
+        let kept: Bag = Bag.new()
         for t in 0u64..g.crafts.cpus[c].job.tasks.len() {
             if started >= budget {
                 break
             }
-            started = started + g.run_task(c, t, budget - started, mut docks)
+            started = started + g.run_task(c, t, budget - started, kept, mut docks)
+            if g.crafts.cpus[c].job.in_turn {
+                g.crafts.cpus[c].job.tasks[t].keep(mut kept)
+            }
         }
         g.crafts.cpus[c].owed = g.crafts.cpus[c].owed + started * CRAFT_TICKS
     }
 }
 
-/// Starts up to `most_now` crafts of task `t` of CPU `c`. Returns how many it started.
-priv fn Grid.run_task(mut g: Grid, c: u64, t: u64, most_now: u64, mut docks: Vec<Dock>) -> u64 {
+/// Starts up to `most_now` crafts of task `t` of CPU `c`, without touching what is `kept` for others.
+/// Returns how many it started.
+priv fn Grid.run_task(mut g: Grid, c: u64, t: u64, most_now: u64, kept: Bag, mut docks: Vec<Dock>) -> u64 {
     if g.crafts.cpus[c].job.tasks[t].left == 0u64 {
         return 0u64
     }
@@ -336,7 +342,7 @@ priv fn Grid.run_task(mut g: Grid, c: u64, t: u64, most_now: u64, mut docks: Vec
     let makers: Vec<u64> = Vec.new<u64>()
     let started: u64 = 0u64
     while started < most_now {
-        let .Some(batch) = g.crafts.cpus[c].job.tasks[t].next_batch(g.crafts.book.all[at], g.crafts.cpus[c].held) else { break }
+        let .Some(batch) = g.crafts.cpus[c].job.tasks[t].next_batch(g.crafts.book.all[at], g.crafts.cpus[c].held, kept) else { break }
         let cost: u64 = 0u64
         for b in batch {
             cost = cost + least(b.count, 1000000u64) * PUSH_COST

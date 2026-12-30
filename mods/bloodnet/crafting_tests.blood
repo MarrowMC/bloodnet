@@ -423,6 +423,44 @@ test "a job goes on where it was after the world is saved and read" {
     assert g.crafts.book.all.len() == 4u64 && g.crafts.book.next == 5u64
 }
 
+test "a job whose things depend on each other in a ring leaves alone what earlier crafts need, after a save too" {
+    // Dust gives ore and slag, slag gives dust again, and that makes iron. All the dust there is has to
+    // go into the first of these.
+    let (dust, ore, slag, iron, hopper): (u64, u64, u64, u64, u64) = (201u64, 202u64, 203u64, 204u64, 205u64)
+    let one: Vec<Stack> = [Stack { item: x, count: 1u64 } for x in [dust, ore, slag, iron, hopper]]
+    for careful in [true, false] {
+        let g: Grid = ct_grid()
+        let f: CtFurnace = CtFurnace { inside: Bag.new() }
+        let up: Pos = cw(1i32, 1i32, 0i32)
+        let _: u64 = ct_card(mut g, up, 3u64, PatternKind.Crafting, [one[0u64]], [one[1u64], one[2u64]])
+        let _: u64 = ct_card(mut g, up, 4u64, PatternKind.Crafting, [one[2u64]], [one[0u64]])
+        let _: u64 = ct_card(mut g, up, 5u64, PatternKind.Crafting, [one[0u64]], [one[3u64]])
+        let _: u64 = ct_card(mut g, up, 6u64, PatternKind.Crafting, [one[1u64], one[3u64]], [one[4u64]])
+        assert g.store(ct_state(g), dust, 3u64).stored == 3u64
+        let plan: Plan = ct_plan(g, hopper, 3u64)
+        assert plan.ready() && plan.in_turn
+        if !careful {
+            // The same crafts without that care, the iron before what brings back the dust.
+            plan.in_turn = false
+            plan.tasks = [plan.tasks[plan.tasks.len() - 1u64 - i].clone() for i in 0u64..plan.tasks.len()]
+        }
+        assert g.start_job(0u64, plan) is .None
+        for _ in 0u64..100u64 {
+            ct_run(mut g, mut f, 7u64)
+            let tick: u64 = g.tick
+            let .Some(next) = Grid.decode(g.encode()) else { assert false; return }
+            assert next.crafts.cpus[0u64].job.in_turn == g.crafts.cpus[0u64].job.in_turn
+            g = move next
+            g.free_power = true
+            g.tick = tick
+        }
+        assert g.crafts.cpus[0u64].busy != careful && (ct_count(g, hopper) == 3u64) == careful
+        if careful {
+            assert g.crafts.cpus[0u64].held.is_empty() && ct_count(g, dust) == 0u64 && ct_count(g, slag) == 0u64
+        }
+    }
+}
+
 test "patterns and what lies about survive a save" {
     let g: Grid = ct_grid()
     let id: u64 = g.crafts.book.write(Pattern {
