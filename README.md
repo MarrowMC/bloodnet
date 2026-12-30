@@ -173,6 +173,7 @@ Networks that are not joined by a cable work together through them:
 - A Storage Bus on an Interface with nothing set has the whole network behind it: a small network, with its own chests
   and channels, then feeds a big one. Two networks may look at each other; everything still counts once.
 - A Storage Bus on an Interface that is set has only what is in the nine slots.
+- An Interface is no storage for a Storage Bus of its own network: what it keeps was taken out for something else.
 - A Pattern Provider beside an Interface of another network sends its ingredients straight into that network. What the
   small network makes goes back into the Provider, for example with an Export Bus.
 
@@ -383,7 +384,7 @@ names every file that was left out, with the reason.
 
 ### Wireless
 
-Hang a Wireless Access Point on a cable or a machine. It reaches 16 blocks, and farther with up to
+Hang a Wireless Access Point on a cable or a machine. It reaches 16 blocks, and 8 more with each of up to
 64 Wireless Boosters in it, for more energy. Use a Wireless Terminal on it to link the two, and on
 an Energy Cell or an Energy Acceptor to charge it. Then use it in the air to open the network's
 Terminal. It has View Cell slots of its own. Two Energy Cards fit in it, and each adds another 1,600,000 BU to its battery. The farther away you are, the faster its battery drains. When it does not open, it says why.
@@ -392,7 +393,7 @@ Terminal. It has View Cell slots of its own. Two Energy Cards fit in it, and eac
 
 1. Lay Spatial Pylons along three edges of a box that meet in one corner, and join them to a network
    with a Spatial IO Port. The box is what is between them. More pylons on the other edges and sides
-   make it cheaper.
+   make it cheaper, until there are two for every block of its width, height and depth.
 2. Put a spatial cell into the port: it takes up to 2, 16 or 128 blocks on a side.
 3. Lift. Blocks, what is in them, animals and loose items go into the cell. So do bloodnet's own
    machines and cables, with their parts, facades, tunnels, storage cells, patterns and crafting
@@ -454,7 +455,7 @@ moves through it. Managed networking, with switches and server racks, and federa
 | `tools/fab_data.py` | The recipes and tooltips of chip making. |
 | `tools/check_recipes.py` | Checks in a second that every item can be got from nothing and that no two recipes clash. `--cost` says what things take, `--steps` in which order masks can be had and how long the way to each is. |
 | `tools/preview_models.py` | Renders the models without the game: every part, assembled networks (`--scenes`), inventory icons (`--icons`), and a check for sides that would flicker (`--check`). |
-| `scripts/` | `env.ps1` (shell setup), `play.ps1` (build and launch), `get_minecraft.py` (fetches Minecraft from Mojang), `build-marrow.ps1`. |
+| `scripts/` | `env.ps1` (shell setup), `play.ps1` (build and launch), `get_minecraft.py` (fetches Minecraft from Mojang), `build-marrow.ps1` (builds Marrow inside its own checkout). |
 | `build/`, `game/` | Build output and the game folder. Not tracked. |
 
 The models are ordinary Java block-model JSON, so Blockbench opens them, but the source of truth

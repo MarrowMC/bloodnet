@@ -1,6 +1,6 @@
 # bloodnet and AE2: parity
 
-State on 2026-12-28. bloodnet `lithography`, AE2 `main` at `002b0f1`, both for Minecraft 26.4.1.
+State on 2026-12-30. bloodnet `lithography`, AE2 `main` at `002b0f1`, both for Minecraft 26.4.1.
 
 This goes through every block, cable part and item that AE2's source registers, 185 in all, and says whether
 bloodnet has it. It is strict:
@@ -160,8 +160,8 @@ Every device that both mods have takes the same cards as in AE2, and as many of 
 |---|---|---|---|
 | P2P Tunnels for channels, items, fluids and energy | One P2P Tunnel with the same four modes | Yes |  |
 | P2P Tunnels for redstone and light | - | No |  |
-| ME Wireless Access Point, Wireless Booster | The same two | Yes |  |
-| Spatial Pylon | Spatial Pylon | Yes |  |
+| ME Wireless Access Point, Wireless Booster | The same two | Yes | With boosters the range and the energy use grow in another way |
+| Spatial Pylon | Spatial Pylon | Yes | A move costs another amount of energy |
 | Spatial IO Port | Spatial IO Port | Partly | Does not move blocks of other mods and does not start by redstone. Lifting a house takes two seconds and setting it down one, with the world frozen for half of that; AE2's is instant |
 | Spatial cells, 2, 16 and 128 | The same three sizes | Yes |  |
 | Spatial Anchor | - | No | Keeps a network's chunks loaded |

@@ -1,8 +1,11 @@
 # bloodnet compared with Applied Energistics 2
 
-State on 2026-12-26: bloodnet `ae2-parity` at `84a1ebd`, Minecraft 26.4.1 on Marrow.
-AE2 is its `main` branch at `002b0f1` (2026-12-20), which is for Minecraft 26.4.1 too: the guidebook, and the
-source for the list of content and for the numbers. Only facts are taken from it, no code or art.
+State on 2026-12-30, Minecraft 26.4.1 on Marrow. AE2 is its `main` branch at `002b0f1` (2026-12-20), which is for
+Minecraft 26.4.1 too.
+
+AE2's guidebook and its source were both read: for the list of content, for the rules and the numbers, and for how some
+of its parts work. Where this page says "the same", the rule or the number is the same on purpose. The art is
+bloodnet's own.
 
 Each row is one AE2 feature. The last column says where bloodnet stands on it.
 
@@ -87,9 +90,10 @@ Read from AE2's source and from bloodnet's, with AE2's default settings.
 | Assembler with 0 to 5 cards, ticks a craft | 10, 8, 6, 5, 4, 2 | the same | yes |
 | Assembler, energy a craft with 0 and 5 cards | 100, 500 | the same | yes |
 | Interface: slots, items and fluid in one | 9, 64, 4 buckets | the same | yes |
-| Wireless reach and upkeep with n boosters | 16 + n^1.5 blocks, 8 + n^(1 + n/64) a tick | the same | yes |
+| Wireless reach with n boosters | 16 + n^1.5 blocks | 16 + 8n blocks. Both reach 528 with 64 | no |
+| Wireless upkeep with n boosters | 8 + n^(1 + n/64) a tick | 8 + n + n(n - 1)/8 a tick | no |
 | Wireless Terminal battery with 0 to 2 cards | 1,600,000, 3,200,000, 4,800,000 | the same | yes |
-| Spatial storage energy | (volume x 1,250) ^ up to 1.35 | the same | yes |
+| Spatial storage energy | (volume x 1,250) ^ up to 1.35 | volume x 1,250, and up to 20 times that with next to no pylons | no |
 
 ## 1. Network and cables
 
@@ -113,7 +117,7 @@ Read from AE2's source and from bloodnet's, with AE2's default settings.
 | AE2 | What it does in AE2 | bloodnet today | Status |
 |---|---|---|---|
 | Channels | Every device uses one. A cable carries 8, a dense cable 32, each Controller face 32. Devices past the limit shut down | The same numbers. A device without a channel says which limit it hit | Works |
-| Channel routing | Channels take the shortest path to the Controller, so layout matters | The same: dense cable first, then normal cable, then machines, and the nearest devices are served first | Works |
+| Channel routing | Channels take the shortest path to the Controller, so layout matters | A route has as few machines on it as it can, then as little normal cable, and then it is as short as it can be. The devices with the shortest routes are served first | Works |
 
 ## 3. Energy
 
@@ -194,8 +198,8 @@ Read from AE2's source and from bloodnet's, with AE2's default settings.
 | P2P Tunnels | Carry items, fluids, power, redstone, light or channels between two faces | Items, fluids, energy and channels. No redstone or light | Partly |
 | Spatial Anchor | Keeps the chunks of its network loaded | None. bloodnet keeps counting a network's storage where nobody is near, but buses and Providers there cannot reach a chest or a machine. Read from the code, not tried in the game | Missing |
 | Quantum Network Bridge | Joins a network across any distance or dimension | Network Bridge: a block with a model. On hold | Placeholder |
-| Wireless Access Point, Wireless Booster | Give wireless terminals their range | The same, with AE2's range and energy use | Works |
-| Spatial storage | Pylons, a Spatial IO Port and spatial cells swap a piece of the world with the inside of a cell. A redstone signal starts it | The same blocks and three sizes of cell. The piece can also be set down anywhere, turned, with a preview, and is shown as a small model. It costs the same energy. Lifting a house takes two seconds and setting it down one, with the world frozen for half of that, where AE2's is instant. Started from the port's screen, not by redstone. Blocks of other mods are refused | Works |
+| Wireless Access Point, Wireless Booster | Give wireless terminals their range | The same without boosters. With them the range and the energy use grow in another way | Works |
+| Spatial storage | Pylons, a Spatial IO Port and spatial cells swap a piece of the world with the inside of a cell. A redstone signal starts it | The same blocks and three sizes of cell. The piece can also be set down anywhere, turned, with a preview, and is shown as a small model. What it costs goes by the size of the box and the number of pylons. Lifting a house takes two seconds and setting it down one, with the world frozen for half of that, where AE2's is instant. Started from the port's screen, not by redstone. Blocks of other mods are refused | Works |
 
 ## 9. Materials and machines
 
