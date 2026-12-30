@@ -73,8 +73,37 @@ test "an Interface keeps in stock what it is set to and gives back the rest" {
     assert i_have(g, node, coal) == 0u64 && i_have(g, node, iron) == 3u64 && i_stock(g, coal) == 90u64
     // More iron comes in from elsewhere.
     assert g.receive(node, iron, 100u64) == 0u64
-    i_run(s, mut g, 130u64)
+    i_run(s, mut g, 64u64)
     assert i_have(g, node, iron) == 64u64 && i_stock(g, iron) == 39u64
+}
+
+/// The ticks an Interface waits after each of its next `count` tries.
+priv fn i_tries(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid, node: u64, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    while out.len() < count {
+        i_run(s, mut g, most(minus(g.graph.nodes[node].bus.wake, g.tick), 1u64))
+        out.push(g.graph.nodes[node].bus.wake - g.tick)
+    }
+    out
+}
+
+test "an Interface tries again after 8 ticks, then after twice as long each time up to 64, and rests for 64" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = i_world()
+    let node: u64 = i_node(g, i_pos(0i32, 1i32))
+    let coal: u64 = i_item("coal")
+    // There is no coal.
+    g.shelf_set(node, 0u64, coal, 10u64)
+    assert i_tries(s, mut g, node, 6u64) == [8u64, 16u64, 32u64, 64u64, 64u64, 64u64]
+    // With some of it there it takes that, and is soon back for the rest.
+    assert g.receive(node, coal, 4u64) == 0u64
+    assert i_tries(s, mut g, node, 4u64) == [1u64, 8u64, 16u64, 32u64] && i_have(g, node, coal) == 4u64
+    assert g.receive(node, coal, 6u64) == 0u64
+    assert i_tries(s, mut g, node, 4u64) == [1u64, 64u64, 64u64, 64u64] && i_have(g, node, coal) == 10u64
+    // It rested, so the first try after that waits only 8 ticks for the next.
+    assert g.shelf_pull(node, NONE, coal, 3u64, false) == 3u64
+    assert i_tries(s, mut g, node, 3u64) == [8u64, 16u64, 32u64]
 }
 
 test "what is put into an Interface that is not set goes into the network" {
@@ -145,7 +174,7 @@ test "with a Fuzzy Card an Interface makes do with what is nearly the same" {
     let (red, blue): (u64, u64) = (i_item("red_wool"), i_item("blue_wool"))
     assert g.receive(node, blue, 40u64) == 0u64
     g.shelf_set(node, 0u64, red, 32u64)
-    i_run(s, mut g, 200u64)
+    i_run(s, mut g, 130u64)
     assert i_have(g, node, blue) == 0u64 && g.graph.nodes[node].bus.note == BusNote.NoneInStock
     g.graph.nodes[node].set_cards(Upgrade.Fuzzy, 1u64)
     i_run(s, mut g, 1u64)

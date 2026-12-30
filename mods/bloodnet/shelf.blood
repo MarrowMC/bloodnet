@@ -9,9 +9,12 @@ pub const SHELF_SLOTS: u64 = 9u64
 /// The most of an item in a slot, whatever its stacks, and the most of a fluid.
 pub const SHELF_ITEMS: u64 = 64u64
 pub const SHELF_FLUID: u64 = 4000u64
-/// Ticks until an Interface tries again what it could not do, at first and at most.
-priv const SHELF_EVERY: u64 = 5u64
-priv const SHELF_REST: u64 = 120u64
+/// Ticks until an Interface tries again what it could not do. It waits twice as long after every try, up to
+/// the second number, which is also how often it looks when there is nothing to do. What others put in or take
+/// out does not wait for that: then it looks in the next tick. So the first try comes soon enough to seem
+/// immediate, and one that has all it needs, or never gets it, does next to nothing.
+priv const SHELF_EVERY: u64 = 8u64
+priv const SHELF_REST: u64 = 64u64
 
 /// What an Interface holds and is set to hold. Both lists are empty on every other block.
 pub struct Shelf {
@@ -153,9 +156,10 @@ pub fn Grid.run_shelves(mut g: Grid, c: Catalog) -> bool needs { marrow.WorldWri
             short = short || g.shelf_works(node, slot)
         }
         any = any || moved
-        let nap: u64 = if moved { 1u64 } else if !short { SHELF_REST } else { least(most(g.graph.nodes[node].bus.nap * 2u64, SHELF_EVERY), SHELF_REST) }
+        // Only tries that did nothing make the next one wait longer.
+        let nap: u64 = if moved || !short { 0u64 } else { least(most(g.graph.nodes[node].bus.nap * 2u64, SHELF_EVERY), SHELF_REST) }
         g.graph.nodes[node].bus.nap = nap
-        g.graph.nodes[node].bus.wake = g.tick + nap
+        g.graph.nodes[node].bus.wake = g.tick + (if moved { 1u64 } else if !short { SHELF_REST } else { nap })
         if !moved {
             let (note, item): (BusNote, u64) = g.shelf_note(node)
             g.graph.nodes[node].bus.note = note
