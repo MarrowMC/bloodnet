@@ -368,7 +368,7 @@ SHAPED = [
     ("spatial_cell_2", 1, ["GLG", "GEG", "III"], {"G": mc("glass"), "L": MEMORY, "E": mc("ender_pearl"), "I": I}),
     ("spatial_cell_16", 1, ["GJG", "JLJ", "GJG"], {"G": mc("glass"), "J": bn("spatial_cell_2"), "L": DENSE_MEMORY}),
     ("spatial_cell_128", 1, ["GJG", "JLJ", "GJG"], {"G": mc("glass"), "J": bn("spatial_cell_16"), "L": DENSE_MEMORY}),
-    ("blank_pattern", 2, ["GDG", "DQD", "III"], {"G": mc("glass"), "D": mc("glowstone_dust"), "Q": mc("quartz"), "I": I}),
+    ("blank_pattern", 2, ["DQD", "GGG", "III"], {"G": mc("glass"), "D": mc("glowstone_dust"), "Q": mc("quartz"), "I": I}),
     ("cell_housing", 1, ["IGI", "F F", "III"], {"I": I, "G": mc("glass_pane"), "F": F}),
     ("view_cell", 1, ["FAF", "ALA", "FAF"], {"F": F, "A": mc("glass_pane"), "L": MEMORY}),
     ("card_inverter", 1, ["GRG", "ILI"], {"G": mc("gold_nugget"), "R": mc("redstone_torch"), "I": I, "L": LOGIC}),
