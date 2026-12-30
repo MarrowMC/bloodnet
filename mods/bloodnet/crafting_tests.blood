@@ -526,8 +526,12 @@ test "a Provider that waits for a pulse hands out one craft for each" {
     ct_free(mut g)
     // The signal is still on: only a new one counts.
     assert !g.crafts.supplies[s].hear(true) && !ct_hand(mut g, 0u64, log)
-    assert g.crafts.supplies[s].hear(false) && !ct_hand(mut g, 0u64, log)
+    assert !g.crafts.supplies[s].hear(false) && !ct_hand(mut g, 0u64, log)
     assert g.crafts.supplies[s].hear(true) && ct_hand(mut g, 0u64, log)
+    ct_free(mut g)
+    // One that is on when the world is opened again is not new either.
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    assert back.crafts.supplies[s].hold == Hold.Signal && !back.crafts.supplies[s].hear(true) && back.crafts.supplies[s].is_locked()
     // Setting the lock again forgets what it waited for.
     g.crafts.supplies[s].set_lock(Lock.Never)
     assert !g.crafts.supplies[s].is_locked()
@@ -604,7 +608,7 @@ test "a result counts for the Providers of its machine, whatever takes it out" {
 
 test "the lock of a Provider and what it waits for survive a save" {
     for lock in all_locks() {
-        for hold in [Hold.Nothing, Hold.Signal, Hold.Quiet, Hold.Back(CT_PLANK, 3u64)] {
+        for hold in [Hold.Nothing, Hold.Signal, Hold.Back(CT_PLANK, 3u64)] {
             let g: Grid = ct_grid()
             let s: u64 = g.crafts.supply_of.lookup(cw(1i32, 1i32, 0i32)) ?? NONE
             g.crafts.supplies[s].lock = lock

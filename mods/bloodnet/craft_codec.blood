@@ -69,7 +69,7 @@ priv fn get_pattern(mut r: std.bytes.Reader) -> Option<Pattern> {
 pub fn put_supply(mut out: Vec<u8>, s: Supply) {
     put_pos(mut out, s.pos)
     // The lock is in bits 2 to 4 and what it waits for in bits 5 and 6.
-    let hold: u8 = match s.hold { .Nothing => 0u8, .Signal => 1u8, .Quiet => 2u8, .Back(_, _) => 3u8 }
+    let hold: u8 = match s.hold { .Nothing => 0u8, .Signal => 1u8, .Back(_, _) => 3u8 }
     out.push((if s.blocking { 1u8 } else { 0u8 }) | (if s.listed { 2u8 } else { 0u8 }) | (s.lock.code() << 2u8) | (hold << 5u8))
     if s.hold is .Back(item, left) {
         out.push_u64_le(item)
@@ -95,8 +95,8 @@ pub fn get_supply(mut r: std.bytes.Reader) -> Option<Supply> {
     s.listed = (flags & 2u8) != 0u8
     s.lock = Lock.from_code((flags >> 2u8) & 7u8)
     s.hold = match (flags >> 5u8) & 3u8 {
-        1u8 => Hold.Signal,
-        2u8 => Hold.Quiet,
+        // Older saves have a 2 for one that waits while the signal is still on.
+        1u8 | 2u8 => Hold.Signal,
         3u8 => Hold.Back(r.u64_le()?, r.u64_le()?),
         _ => Hold.Nothing,
     }

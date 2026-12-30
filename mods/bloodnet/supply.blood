@@ -31,8 +31,6 @@ pub enum Hold {
     Nothing,
     /// The redstone signal coming on.
     Signal,
-    /// The signal it still had going off. After that it waits for the next one.
-    Quiet,
     /// This many of this item.
     Back(u64, u64),
 }
@@ -93,8 +91,9 @@ pub struct Supply {
     pub listed: bool
     pub lock: Lock
     pub hold: Hold
-    /// Whether its block had a redstone signal when it last looked. Not saved.
-    pub signal: bool
+    /// Whether its block had a redstone signal when it last looked. Not saved: a signal that is on when
+    /// the world is opened did not just come on.
+    pub signal: Option<bool>
     /// The side to try first next time, so that several machines take turns.
     pub turn: u8
     /// Ingredients of the last craft that a machine did not take yet.
@@ -156,7 +155,7 @@ pub fn Supply.new(pos: Pos) -> Supply {
         listed: true
         lock: Lock.Never
         hold: Hold.Nothing
-        signal: false
+        signal: .None
         turn: 0u8
         out: Vec.new<Parcel>()
         back: Bag.new()
@@ -165,12 +164,18 @@ pub fn Supply.new(pos: Pos) -> Supply {
 
 /// True while the Provider hands out nothing because of its lock.
 pub fn Supply.is_locked(s: Supply) -> bool {
-    s.hold != Hold.Nothing || (s.lock == Lock.WhileOn && s.signal) || (s.lock == Lock.WhileOff && !s.signal)
+    let on: bool = s.signal == .Some(true)
+    match s.lock {
+        .WhileOn => on,
+        .WhileOff => !on,
+        .Never | .UntilPulse | .UntilResult => s.hold != Hold.Nothing,
+    }
 }
 
-/// Sets the lock. Whatever the Provider was waiting for is forgotten.
+/// Sets the lock. Whatever the Provider was waiting for is forgotten, and so is the signal it knew of.
 pub fn Supply.set_lock(mut s: Supply, lock: Lock) {
     s.lock = lock
+    s.signal = .None
     s.hold = Hold.Nothing
 }
 
@@ -178,25 +183,22 @@ pub fn Supply.set_lock(mut s: Supply, lock: Lock) {
 /// `result`.
 pub fn Supply.handed_out(mut s: Supply, result: Stack) {
     s.hold = match s.lock {
-        .UntilPulse => if s.signal { Hold.Quiet } else { Hold.Signal },
+        .UntilPulse => Hold.Signal,
         .UntilResult => Hold.Back(result.item, result.count),
         .Never | .WhileOn | .WhileOff => Hold.Nothing,
     }
 }
 
-/// Tells the Provider whether its block has a redstone signal. Returns true when that changed what
-/// it waits for.
+/// Tells the Provider whether its block has a redstone signal. A pulse is a signal that was off when it last
+/// looked and is on now. Returns true when it waited for one.
 pub fn Supply.hear(mut s: Supply, on: bool) -> bool {
-    s.signal = on
-    if on && s.hold == Hold.Signal {
+    let pulse: bool = on && s.signal == .Some(false)
+    s.signal = .Some(on)
+    let freed: bool = pulse && s.hold == Hold.Signal
+    if freed {
         s.hold = Hold.Nothing
-        return true
     }
-    if !on && s.hold == Hold.Quiet {
-        s.hold = Hold.Signal
-        return true
-    }
-    false
+    freed
 }
 
 /// Tells the Provider that `count` of `item` came back. Returns how many of them it waited for.

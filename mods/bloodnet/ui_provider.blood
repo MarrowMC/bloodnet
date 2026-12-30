@@ -74,8 +74,7 @@ pub fn Grid.supply_trouble(g: Grid, s: u64, names: Names) -> str {
     let lock: Lock = g.crafts.supplies[s].lock
     if g.crafts.supplies[s].is_locked() {
         return match g.crafts.supplies[s].hold {
-            .Signal => "Locked until redstone comes on",
-            .Quiet => "Locked until redstone goes off and on",
+            .Signal => if g.crafts.supplies[s].signal == .Some(true) { "Locked until redstone goes off and on" } else { "Locked until redstone comes on" },
             .Back(item, left) => "Waits for ${group(left)} ${names.label(item)}",
             .Nothing => if lock == Lock.WhileOn { "Locked: redstone is on" } else { "Locked: redstone is off" },
         }
