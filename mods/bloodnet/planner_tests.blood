@@ -215,22 +215,72 @@ test "a substitute is crafted when the item on the pattern cannot be" {
     let _: Bag = pl_carry_out(p, [any.clone(), birch.clone()], false)
 }
 
-test "bytes grow with items, crafts and ingredients" {
-    // 4 tables: 4 asked for, 16 planks, 4 logs; 8 crafts; 3 ingredients in the plan.
-    let p: Plan = pl_plan_of(PL_TABLE, 4u64, [pl_st(PL_LOG, 9u64)], [pl_planks(), pl_table()])
-    assert p.bytes == 3u64 + 8u64 + 24u64
-    let big: Plan = pl_plan_of(PL_TABLE, 4000u64, [pl_st(PL_LOG, 9000u64)], [pl_planks(), pl_table()])
-    assert big.bytes == 3000u64 + 8000u64 + 24u64
+/// The bytes a smallest cell of its own has in use for `count` of something.
+priv fn pl_cell(item: u64, count: u64, stuff: Stuff) -> u64 {
+    let c: Cell = Cell.new(1u64, 0u8, stuff)
+    c.force(item, count)
+    c.used()
 }
 
-test "fluids weigh a thousandth of a byte for each eighth of a bucket" {
+test "a job is as big as the storage cell for everything that goes through it, however many crafts that takes" {
+    // 4 tables, 16 planks and 4 logs: three kinds, and 1, 2 and 1 bytes for their amounts.
+    let p: Plan = pl_plan_of(PL_TABLE, 4u64, [pl_st(PL_LOG, 9u64)], [pl_planks(), pl_table()])
+    assert p.bytes == 3u64 * 8u64 + 4u64
+    assert p.bytes == pl_cell(PL_TABLE, 4u64, Stuff.Items) + pl_cell(PL_PLANKS, 16u64, Stuff.Items) + pl_cell(PL_LOG, 4u64, Stuff.Items)
+    let big: Plan = pl_plan_of(PL_TABLE, 4000u64, [pl_st(PL_LOG, 9000u64)], [pl_planks(), pl_table()])
+    assert big.bytes == 3u64 * 8u64 + 500u64 + 2000u64 + 500u64
+    // The same planks made one by one instead of four at a time are more crafts, but not more bytes.
+    let slow: Pattern = pl_pat(20u64, [pl_st(PL_DUST, 1u64)], [pl_st(PL_PLANKS, 1u64)], [])
+    let fast: Pattern = pl_pat(21u64, [pl_st(PL_DUST, 8u64)], [pl_st(PL_PLANKS, 8u64)], [])
+    let a: Plan = pl_plan_of(PL_TABLE, 4u64, [pl_st(PL_DUST, 16u64)], [slow, pl_table()])
+    let b: Plan = pl_plan_of(PL_TABLE, 4u64, [pl_st(PL_DUST, 16u64)], [fast, pl_table()])
+    assert a.bytes == b.bytes && pl_runs(a, 20u64) == 16u64 && pl_runs(b, 21u64) == 2u64
+}
+
+test "in the size of a job a kind counts once, with what is taken, made, called for and missing together" {
+    // 5 planks from storage and 8 made are 13: 2 bytes. 3 tables and 2 logs are a byte each.
+    let p: Plan = pl_plan_of(PL_TABLE, 3u64, [pl_st(PL_PLANKS, 5u64), pl_st(PL_LOG, 10u64)], [pl_planks(), pl_table()])
+    assert p.ready() && p.bytes == 3u64 * 8u64 + 2u64 + 1u64 + 1u64
+    // 40 planks and 10 tables; of the 10 logs 3 are there and 7 are missing.
+    let q: Plan = pl_plan_of(PL_TABLE, 10u64, [pl_st(PL_LOG, 3u64)], [pl_planks(), pl_table()])
+    assert !q.ready() && q.bytes == 3u64 * 8u64 + 5u64 + 2u64 + 2u64
+    // Something that can only be called for.
+    let r: Planner = Planner.new(PL_LOG, 17u64, [], [])
+    r.on_call.insert(PL_LOG, true)
+    assert r.run(1000u64) && r.plan(Map.new<u64, bool>()).bytes == 8u64 + 3u64
+    // What is left over, and a second result nobody asked for, go through it as well.
+    let smelt: Pattern = pl_pat(5u64, [pl_st(PL_ORE, 1u64)], [pl_st(PL_IRON, 1u64), pl_st(PL_SLAG, 2u64)], [])
+    let s: Plan = pl_plan_of(PL_IRON, 8u64, [pl_st(PL_ORE, 8u64)], [smelt])
+    assert s.bytes == 3u64 * 8u64 + 1u64 + 1u64 + 2u64
+}
+
+test "fluids take their bytes in a job as in a fluid cell" {
     let mix: Pattern = pl_pat(19u64, [pl_st(PL_WATER, 1000u64), pl_st(PL_DUST, 1u64)], [pl_st(PL_SLAG, 1u64)], [])
     let fluids: Map<u64, bool> = Map.new<u64, bool>()
     fluids.insert(PL_WATER, true)
-    let p: Planner = Planner.new(PL_SLAG, 8u64, [pl_st(PL_WATER, 8000u64), pl_st(PL_DUST, 8u64)], [Offer { pattern: mix, priority: 0i32 }])
+    let p: Planner = Planner.new(PL_SLAG, 9u64, [pl_st(PL_WATER, 9000u64), pl_st(PL_DUST, 9u64)], [Offer { pattern: mix, priority: 0i32 }])
     assert p.run(1000u64)
-    // One byte each for the 8 slag, the 8 dust and the 8 buckets, 8 crafts, 3 entries.
-    assert p.plan(fluids).bytes == 3u64 + 8u64 + 24u64
+    // Two bytes each for the 9 slag, the 9 dust and the 9 buckets.
+    assert p.plan(fluids).bytes == 3u64 * 8u64 + 6u64
+    assert p.plan(fluids).bytes == 2u64 * pl_cell(PL_DUST, 9u64, Stuff.Items) + pl_cell(PL_WATER, 9000u64, Stuff.Fluids)
+}
+
+test "the size of a huge job does not overflow" {
+    let all: Vec<Pattern> = [pl_planks(), pl_sticks(), pl_table()]
+    let p: Plan = pl_plan_of(PL_TABLE, REQUEST_MAX, [], all)
+    assert !p.gave_up && p.bytes == 3u64 * 8u64 + 125000000u64 + 500000000u64 + 125000000u64
+    // Amounts far beyond that end the plan, but its size is still a number.
+    let deep: Vec<Pattern> = Vec.new<Pattern>()
+    for d in 1u64..40u64 {
+        deep.push(pl_pat(d, [pl_st(d + 100u64, 1000u64), pl_st(d + 1u64, 7u64)], [pl_st(d, 1u64)], []))
+    }
+    let q: Plan = pl_plan_of(1u64, REQUEST_MAX, [], deep)
+    assert q.gave_up && q.bytes > 1u64 << 32u64
+    let piles: Bag = Bag.new()
+    for item in 1u64..200u64 {
+        piles.add(item, NONE)
+    }
+    assert bytes_for(piles, Map.new<u64, bool>()) == BYTES_MAX
 }
 
 test "large amounts take no more steps than small ones" {

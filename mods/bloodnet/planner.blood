@@ -597,8 +597,25 @@ pub fn Bargain.run(mut b: Bargain, budget: u64, fluids: Map<u64, bool>) -> Optio
     .None
 }
 
-/// The finished plan. Bytes are counted the way AE2 does: one for every 8 items a step asks
-/// for, one for every craft, and 8 for every ingredient in the plan.
+/// The most bytes a job is said to take, so that adding them up never overflows.
+priv const BYTES_MAX: u64 = 1u64 << 60u64
+
+/// The size of a job that all of `flow` goes through: what a storage cell would need for it. Every
+/// kind is counted as in a cell of the smallest size, which it has to itself, so that its bytes are
+/// rounded up on their own.
+priv fn bytes_for(flow: Bag, fluids: Map<u64, bool>) -> u64 {
+    let sum: u64 = 0u64
+    for st in flow.stacks {
+        let cell: Cell = Cell.new(0u64, 0u8, if fluids.contains(st.item) { Stuff.Fluids } else { Stuff.Items })
+        cell.force(st.item, least(st.count, BYTES_MAX))
+        sum = least(sum + cell.used(), BYTES_MAX)
+    }
+    sum
+}
+
+/// The finished plan. It is as big as the storage cell one would need for everything that goes
+/// through the job: what it takes from storage, waits for, lacks and makes, the order itself
+/// included. How many patterns and crafts that takes makes no difference.
 pub fn Planner.plan(p: Planner, fluids: Map<u64, bool>) -> Plan {
     let used: Bag = Bag.new()
     let missing: Bag = Bag.new()
@@ -606,10 +623,7 @@ pub fn Planner.plan(p: Planner, fluids: Map<u64, bool>) -> Plan {
     let called: Bag = Bag.new()
     let tasks: Vec<Task> = Vec.new<Task>()
     let task_of: Map<u64, u64> = Map.new<u64, u64>()
-    // Items and fluids asked for, counted in thousandths of a byte.
-    let asked: u64 = 0u64
-    let crafts: u64 = 0u64
-    let nodes: u64 = 1u64
+    let flow: Bag = Bag.new()
     for m in p.log {
         if m.owner != NONE && !task_of.contains(m.owner) {
             let lines: u64 = p.book[m.owner].inputs.len()
@@ -617,28 +631,29 @@ pub fn Planner.plan(p: Planner, fluids: Map<u64, bool>) -> Plan {
             for _ in 0u64..lines {
                 feed.push(Vec.new<Stack>())
             }
-            nodes = nodes + lines
             task_of.insert(m.owner, tasks.len())
             tasks.push(Task { pattern: p.book[m.owner].id, left: 0u64, feed: move feed })
         }
         let at: u64 = if m.owner == NONE { NONE } else { task_of.lookup(m.owner) ?? NONE }
         match m.kind {
-            .Run => {
-                tasks[at].left = tasks[at].left + m.count
-                crafts = crafts + m.count
+            .Run => { tasks[at].left = tasks[at].left + m.count }
+            .Yield => {
+                made.add(m.item, m.count)
+                flow.add(m.item, m.count)
             }
-            .Yield => made.add(m.item, m.count),
             .Miss => {
                 missing.add(m.item, m.count)
-                asked = least(asked + thousandths_of_a_byte(fluids, m.item, m.count), 1u64 << 60u64)
+                flow.add(m.item, m.count)
             }
             _ => {
+                // What an earlier step made is counted there.
                 if m.kind == MoveKind.Stock {
                     used.add(m.item, m.count)
+                    flow.add(m.item, m.count)
                 } else if m.kind == MoveKind.Call {
                     called.add(m.item, m.count)
+                    flow.add(m.item, m.count)
                 }
-                asked = least(asked + thousandths_of_a_byte(fluids, m.item, m.count), 1u64 << 60u64)
                 if at != NONE {
                     let last: u64 = tasks[at].feed[m.line].len()
                     if last > 0u64 && tasks[at].feed[m.line][last - 1u64].item == m.item {
@@ -653,7 +668,7 @@ pub fn Planner.plan(p: Planner, fluids: Map<u64, bool>) -> Plan {
     Plan {
         item: p.item
         amount: p.amount
-        bytes: (asked + 999u64) / 1000u64 + crafts + nodes * 8u64
+        bytes: bytes_for(flow, fluids)
         used: move used.stacks
         missing: move missing.stacks
         made: move made.stacks
@@ -661,10 +676,6 @@ pub fn Planner.plan(p: Planner, fluids: Map<u64, bool>) -> Plan {
         tasks: move tasks
         gave_up: p.gave_up
     }
-}
-
-priv fn thousandths_of_a_byte(fluids: Map<u64, bool>, item: u64, count: u64) -> u64 {
-    if fluids.contains(item) { least(count, AMOUNT_MAX) / 8u64 } else { least(count, AMOUNT_MAX) * 125u64 }
 }
 
 /// True when the plan can be carried out as it is.
