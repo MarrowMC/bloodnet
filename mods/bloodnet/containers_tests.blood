@@ -61,7 +61,7 @@ priv fn c_stored(g: Grid, item: u64) -> u64 {
 }
 
 test "an Import Bus empties a chest and leaves stacks with data nobody can read" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = c_world(Kind.Intake)
     let chest: Pos = c_pos(2i32, 0i32)
@@ -82,7 +82,7 @@ test "an Import Bus empties a chest and leaves stacks with data nobody can read"
 }
 
 test "a bus takes a turn every five ticks, and cards make the turns larger" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let coal: u64 = c_item("coal")
     for (cards, each) in [(0u64, 1u64), (1u64, 8u64), (2u64, 32u64), (3u64, 64u64), (4u64, 96u64)] {
@@ -103,7 +103,7 @@ test "a bus takes a turn every five ticks, and cards make the turns larger" {
 }
 
 test "an Export Bus goes on to the filter slots a Capacity Card adds" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = c_world(Kind.Outlet)
     let bus: u64 = c_bus(g)
@@ -116,7 +116,7 @@ test "an Export Bus goes on to the filter slots a Capacity Card adds" {
 }
 
 test "a filter lets an Import Bus take only what is in it" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = c_world(Kind.Intake)
     let chest: Pos = c_pos(2i32, 0i32)
@@ -140,7 +140,7 @@ test "a filter lets an Import Bus take only what is in it" {
 }
 
 test "an Export Bus set to an item says that a tank does not take it" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = c_world(Kind.Outlet)
     let tank: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 2i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_FLUID)
@@ -151,7 +151,7 @@ test "an Export Bus set to an item says that a tank does not take it" {
 }
 
 test "an Export Bus fills a chest and keeps what does not fit" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = c_world(Kind.Outlet)
     let chest: Pos = c_pos(2i32, 0i32)
@@ -177,7 +177,7 @@ test "an Export Bus fills a chest and keeps what does not fit" {
 }
 
 test "a bus leaves a chest alone that nobody has opened" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     marrow.sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 27u32, 0u32, "minecraft:chests/simple_dungeon")
     for kind in [Kind.Intake, Kind.Outlet] {
@@ -191,7 +191,7 @@ test "a bus leaves a chest alone that nobody has opened" {
 }
 
 test "three buses on one chest neither lose nor double anything" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = c_world(Kind.Intake)
     let chest: Pos = c_pos(2i32, 0i32)
@@ -214,7 +214,7 @@ test "three buses on one chest neither lose nor double anything" {
 }
 
 test "an item tunnel shares what it gets among chests and machines" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let live: Live = live_fresh()
     live.grid = Grid.unmetered()
@@ -251,7 +251,7 @@ test "an item tunnel shares what it gets among chests and machines" {
 }
 
 test "single items pushed at the pace of a hopper go to every output in turn" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let live: Live = live_fresh()
     live.grid = Grid.unmetered()
@@ -279,7 +279,7 @@ test "single items pushed at the pace of a hopper go to every output in turn" {
 }
 
 test "a stack with data that waits in a tunnel keeps its data through a restart" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let live: Live = live_fresh()
     live.grid = Grid.unmetered()
@@ -335,7 +335,7 @@ priv fn c_cell(g: Grid, slot: u64) -> u64 {
 }
 
 test "an Import Bus leaves behind what no cell takes" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = c_world(Kind.Intake)
     let chest: Pos = c_pos(2i32, 0i32)
@@ -355,7 +355,7 @@ test "an Import Bus leaves behind what no cell takes" {
 
 test "an Import Bus fills the last room in a cell and stops, or destroys the rest with an Overflow Card" {
     for void in [false, true] {
-        let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
         defer marrow.sim_close(move s)
         let g: Grid = c_world(Kind.Intake)
         let chest: Pos = c_pos(2i32, 0i32)
@@ -379,7 +379,7 @@ test "an Import Bus fills the last room in a cell and stops, or destroys the res
 }
 
 test "a fluid goes from a tank into a fluid cell to the last whole thousandth" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = c_world(Kind.Intake)
     let lava: u64 = c_item("lava")
@@ -401,7 +401,7 @@ test "a fluid goes from a tank into a fluid cell to the last whole thousandth" {
 }
 
 test "an Import Bus on a machine brings its Provider the result it waits for" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = c_world(Kind.Intake)
     let coal: u64 = c_item("coal")
@@ -416,7 +416,7 @@ test "an Import Bus on a machine brings its Provider the result it waits for" {
 }
 
 test "a bus set to redstone pulses takes one turn for each" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = c_world(Kind.Intake)
     let bus: u64 = c_bus(g)
@@ -438,7 +438,7 @@ test "a bus set to redstone pulses takes one turn for each" {
 }
 
 test "an Export Bus with a Fuzzy Card also sends what is nearly the same" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = c_world(Kind.Outlet)
     let bus: u64 = c_bus(g)
@@ -455,7 +455,7 @@ test "an Export Bus with a Fuzzy Card also sends what is nearly the same" {
 }
 
 test "an Export Bus goes through its filter in order, in turn or at random" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let chest: Pos = c_pos(2i32, 0i32)
     let coal: u64 = c_item("coal")
@@ -495,7 +495,7 @@ priv fn c_data(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, n: u64) -> (
 }
 
 test "buses carry items with data, each by its own number" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let bow: u64 = c_item("bow")
     let (worn, worn_meta): (Vec<u8>, u32) = c_data(s, 1u64)
@@ -526,7 +526,7 @@ test "buses carry items with data, each by its own number" {
 }
 
 test "an Import Bus leaves a storage cell that is not empty" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = c_world(Kind.Intake)
     let full: u64 = g.new_cell(0u8, Stuff.Items)
@@ -545,7 +545,7 @@ test "an Import Bus leaves a storage cell that is not empty" {
 }
 
 test "what the game does not take falls later and is not lost" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = Grid.unmetered()
     let id: u64 = g.learn(c_item("bow"), [1u8, 2u8, 3u8], Facts { size: 1u64, damage: 0u32, max_damage: 0u32, glint: false, name: "" })
@@ -556,7 +556,7 @@ test "what the game does not take falls later and is not lost" {
 }
 
 test "with a Fuzzy Card buses go by wear when they are set to" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let bow: u64 = c_item("bow")
     let (some, some_meta): (Vec<u8>, u32) = c_data(s, 1u64)
@@ -588,7 +588,7 @@ test "with a Fuzzy Card buses go by wear when they are set to" {
 }
 
 test "special items behind a Storage Bus are listed, moved and remembered" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let bow: u64 = c_item("bow")
     let (worn, meta): (Vec<u8>, u32) = c_data(s, 1u64)

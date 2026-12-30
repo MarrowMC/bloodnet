@@ -71,7 +71,7 @@ priv fn r_dropped(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
 }
 
 test "a block that a command puts in the place of another is known, and the old one is gone" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let live: Live = r_live(s)
     let coal: u64 = marrow.channel_hash("minecraft:coal")
@@ -102,7 +102,7 @@ test "a block that a command puts in the place of another is known, and the old 
 }
 
 test "a Drive that is copied over a Drive starts empty, and a Generator leaves its fuel" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let live: Live = r_live(s)
     assert r_put(s, mut live, r_pos(5i32), Kind.Drive) && r_put(s, mut live, r_pos(6i32), Kind.Burner)
@@ -118,7 +118,7 @@ test "a Drive that is copied over a Drive starts empty, and a Generator leaves i
 }
 
 test "a cable with parts goes with all of them when a command replaces it" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let live: Live = r_live(s)
     let pos: Pos = r_pos(2i32)
@@ -141,7 +141,7 @@ test "a cable with parts goes with all of them when a command replaces it" {
 }
 
 test "blocks that a command took away without a word are missed" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let live: Live = r_live(s)
     assert r_put(s, mut live, r_pos(5i32), Kind.Drive)
@@ -164,7 +164,7 @@ test "blocks that a command took away without a word are missed" {
 }
 
 test "a stand-in that a command copies over a Drive becomes a cable, and bloodnet's own stays as it is" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let live: Live = r_live(s)
     let dressed: Pos = r_pos(2i32)

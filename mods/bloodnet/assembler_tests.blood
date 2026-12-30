@@ -103,7 +103,7 @@ test "an Assembler with a pattern of its own takes no work from a Provider" {
 }
 
 test "hoppers fill an Assembler with a pattern and take out only what it made" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = as_grid()
     let at: Pos = cw(2i32, 0i32, 0i32)

@@ -20,7 +20,7 @@ priv fn port_grid() -> Grid {
 }
 
 priv fn run_io(mut g: Grid, ticks: u64) {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     for _ in 0u64..ticks {
         g.begin_tick()

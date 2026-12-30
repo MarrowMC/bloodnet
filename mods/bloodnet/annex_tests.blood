@@ -102,7 +102,7 @@ priv fn x_take(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid,
 }
 
 test "a chest with a Storage Bus is in the network's list and follows what others do to it" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = x_world(1i32)
     let chest: Pos = x_pos(0i32, 1i32)
@@ -125,7 +125,7 @@ test "a chest with a Storage Bus is in the network's list and follows what other
 }
 
 test "the network fills a chest and empties it to the last item" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = x_world(1i32)
     let chest: Pos = x_pos(0i32, 1i32)
@@ -151,7 +151,7 @@ test "the network fills a chest and empties it to the last item" {
 }
 
 test "priority and filter decide where things go" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = x_world(2i32)
     let id: u64 = g.new_cell(0u8, Stuff.Items)
@@ -174,7 +174,7 @@ test "priority and filter decide where things go" {
 }
 
 test "read only, write only, and what is listed that cannot be taken" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = x_world(1i32)
     let n: u64 = x_node(g, 0i32)
@@ -209,7 +209,7 @@ test "read only, write only, and what is listed that cannot be taken" {
 }
 
 test "what finds no place stays with the Storage Bus until it does, and falls to the ground with it" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = x_world(1i32)
     let n: u64 = x_node(g, 0i32)
@@ -236,7 +236,7 @@ test "what finds no place stays with the Storage Bus until it does, and falls to
 }
 
 test "buses and an IO Port work with a network whose only storage is a chest" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = x_world(1i32)
     let coal: u64 = x_item("coal")
@@ -271,7 +271,7 @@ test "buses and an IO Port work with a network whose only storage is a chest" {
 }
 
 test "cards of a Storage Bus: more slots, a filter turned round, and nothing backs up" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = x_world(1i32)
     let n: u64 = x_node(g, 0i32)
@@ -305,7 +305,7 @@ test "cards of a Storage Bus: more slots, a filter turned round, and nothing bac
 }
 
 test "a small network whose only storage is a Pattern Provider hands what it gets to the big one" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = x_world(1i32)
     let coal: u64 = x_item("coal")
@@ -323,7 +323,7 @@ test "a small network whose only storage is a Pattern Provider hands what it get
 }
 
 test "buses fuel a Generator and take cells out of a Drive" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = x_world(1i32)
     let (coal, cell): (u64, u64) = (x_item("coal"), id_of(cell_path(0u8, Stuff.Items)))

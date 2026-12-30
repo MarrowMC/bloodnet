@@ -33,7 +33,7 @@ priv fn t_dropped(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
 
 /// A world with a player who holds `count` new cells.
 priv fn t_world(tier: u8, stuff: Stuff, count: u64) -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     let _: ai.EntityId = marrow.sim_add_player(s, T_PLAYER, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
     t_give(s, INV_MAIN, id_of(cell_path(tier, stuff)), count, 0u64)
     s

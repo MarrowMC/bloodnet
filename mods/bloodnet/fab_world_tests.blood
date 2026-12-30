@@ -100,7 +100,7 @@ priv fn fw_ground(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item: u64
 }
 
 test "an order for dies goes through a line and the dies come back into the network" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = fw_grid()
     // The Provider also has a pattern that uses the dies.
@@ -122,7 +122,7 @@ test "an order for dies goes through a line and the dies come back into the netw
 }
 
 test "a circuit is ordered, its dies are made in a line first, and then the circuit" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = fw_grid()
     // Two Providers at two machines of one line, each with one of the dies.
@@ -142,7 +142,7 @@ test "a circuit is ordered, its dies are made in a line first, and then the circ
 }
 
 test "two Providers with the same pattern never put half a craft into a line that is nearly full" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = fw_grid()
     assert g.place(fw_second(), Kind.Provider)
@@ -167,7 +167,7 @@ test "two Providers with the same pattern never put half a craft into a line tha
 }
 
 test "a Provider waits in front of a full line, and goes on when there is room" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = fw_grid()
     assert g.line_put(0u64, fw_mc("redstone"), 100u64, false) == LINE_STOCK
@@ -181,7 +181,7 @@ test "a Provider waits in front of a full line, and goes on when there is room" 
 }
 
 test "a Provider in blocking mode gives a line one craft at a time" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = fw_grid()
     let p: u64 = g.crafts.supply_of.lookup(fw_giver()) ?? NONE
@@ -197,7 +197,7 @@ test "a Provider in blocking mode gives a line one craft at a time" {
 }
 
 test "a Provider that waits for its result is let go by dies that another one fetched" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = fw_grid()
     // The first Provider has no pattern for the line, but it is the first to look for results.
@@ -213,7 +213,7 @@ test "a Provider that waits for its result is let go by dies that another one fe
 }
 
 test "a Provider of another network in front of a line gets what it ordered, and no more" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = fw_grid()
     // Before the window of the Lithography Machine nothing connects.
@@ -269,7 +269,7 @@ test "a Provider of another network in front of a line gets what it ordered, and
 }
 
 test "dies that nobody ordered go to the network the line is in" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = fw_grid()
     // A hopper brought the ingredients.
@@ -291,7 +291,7 @@ test "dies that nobody ordered go to the network the line is in" {
 }
 
 test "an Interface beside a line feeds it with what it is set to keep, and takes its dies" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = fw_grid()
     assert g.remove(fw_giver()) == .Some(Kind.Provider) && g.place(fw_second(), Kind.Interface)
@@ -317,7 +317,7 @@ test "an Interface beside a line feeds it with what it is set to keep, and takes
 }
 
 test "hoppers bring ingredients and masks to any machine of a line and take only dies" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     // No Controller, no cable.
     let g: Grid = Grid.unmetered()
@@ -355,7 +355,7 @@ test "hoppers bring ingredients and masks to any machine of a line and take only
 }
 
 test "hoppers bring blanks to a Mask Writer and take the masks" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = Grid.unmetered()
     g.fabs.book = FabBook.sample()
@@ -373,7 +373,7 @@ test "hoppers bring blanks to a Mask Writer and take the masks" {
 }
 
 test "hoppers bring a Mask Writer the circuits of the chosen design, and never optics into a line" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = Grid.unmetered()
     g.fabs.book = FabBook.sample_tiers()
@@ -392,7 +392,7 @@ test "hoppers bring a Mask Writer the circuits of the chosen design, and never o
 }
 
 test "breaking a line in the middle of work drops what it held, once" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let live: Live = live_fresh()
     live.shapes = Shapes.new()
@@ -423,7 +423,7 @@ test "breaking a line in the middle of work drops what it held, once" {
 }
 
 test "a Storage Bus on a line shows nothing" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = fw_grid()
     assert g.place(fw_second(), Kind.Capillary) && g.place(fw_second().on(FACE_UP), Kind.StorageBus)
@@ -438,7 +438,7 @@ test "a Storage Bus on a line shows nothing" {
 }
 
 test "power that reaches any machine of a line runs all of it, without a Controller" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let live: Live = live_fresh()
     live.grid = Grid.new()
@@ -479,7 +479,7 @@ test "power that reaches any machine of a line runs all of it, without a Control
 }
 
 test "an Import Bus takes the dies of a line, an Export Bus brings ingredients and masks" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let red: u64 = fw_mc("redstone")
     for kind in [Kind.Intake, Kind.Outlet] {

@@ -129,7 +129,7 @@ test "what an emitter is set to is in the save, and so is whether it is on" {
 }
 
 test "the game hears of redstone on the emitter's side only, and when it stops" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let live: Live = live_fresh()
     live.grid = em_world()

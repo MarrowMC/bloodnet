@@ -59,7 +59,7 @@ priv fn wish_run(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Gri
 }
 
 test "an Export Bus with a Crafting Card sends the stock first and then has more made" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = wish_world()
     let bus: u64 = wish_bus(g)
@@ -86,7 +86,7 @@ test "an Export Bus with a Crafting Card sends the stock first and then has more
 }
 
 test "set to craft only, it leaves the stock alone" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = wish_world()
     let bus: u64 = wish_bus(g)
@@ -103,7 +103,7 @@ test "set to craft only, it leaves the stock alone" {
 }
 
 test "an order that cannot be made says why and is tried again" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = wish_world()
     let bus: u64 = wish_bus(g)
@@ -126,7 +126,7 @@ test "an order that cannot be made says why and is tried again" {
 }
 
 test "an order goes on after the world was closed, and ends with its bus" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = wish_world()
     let bus: u64 = wish_bus(g)
@@ -150,7 +150,7 @@ test "an order goes on after the world was closed, and ends with its bus" {
 }
 
 test "with ingredients for a part of an order, that part is made" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = wish_world()
     let bus: u64 = wish_bus(g)
@@ -170,7 +170,7 @@ test "with ingredients for a part of an order, that part is made" {
 }
 
 test "an order is made from what lies in a chest on a Storage Bus" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = wish_world()
     let bus: u64 = wish_bus(g)
@@ -191,7 +191,7 @@ test "an order is made from what lies in a chest on a Storage Bus" {
 }
 
 test "an order whose ingredients are listed and do not come out rests in between" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = wish_world()
     let bus: u64 = wish_bus(g)

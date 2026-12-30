@@ -28,7 +28,7 @@ priv fn n_ask(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid, 
 }
 
 test "hoppers put cells into a Drive from every side but its front, and take them out again" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = Grid.unmetered()
     let at: Pos = n_pos(0i32)
@@ -59,7 +59,7 @@ test "hoppers put cells into a Drive from every side but its front, and take the
 }
 
 test "an IO Port takes cells at its top and bottom and gives them at its sides once they are done" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = Grid.unmetered()
     let at: Pos = n_pos(0i32)
@@ -78,7 +78,7 @@ test "an IO Port takes cells at its top and bottom and gives them at its sides o
 }
 
 test "hoppers feed a Generator, a Wireless Access Point and a Pattern Provider" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = Grid.unmetered()
     let (burner, point, provider, drive): (Pos, Pos, Pos, Pos) = (n_pos(0i32), n_pos(1i32), n_pos(2i32), n_pos(3i32))
@@ -107,7 +107,7 @@ test "hoppers feed a Generator, a Wireless Access Point and a Pattern Provider" 
 }
 
 test "ports follow the blocks they belong to" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let g: Grid = Grid.unmetered()
     assert g.place(n_pos(0i32), Kind.Drive) && g.place(n_pos(1i32), Kind.Capillary) && g.place(n_pos(1i32).on(FACE_UP), Kind.FlatProvider)

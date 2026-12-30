@@ -343,7 +343,7 @@ priv fn dl_stored(live: Live, item: u64) -> u64 {
 }
 
 test "a plain item is not taken for one with data, whatever state the cable is in" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let live: Live = dl_live(s)
     // The state the cable is in can be the number of some other item's data.
@@ -371,7 +371,7 @@ test "a plain item is not taken for one with data, whatever state the cable is i
 }
 
 test "an empty hand locks a monitor and clears it, and then it can be taken off" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let live: Live = dl_live(s)
     for looks in [0u32, 8u32, dl_other_data(s)] {
@@ -392,7 +392,7 @@ test "an empty hand locks a monitor and clears it, and then it can be taken off"
 }
 
 test "what a Conversion Monitor gave goes back in, however the button is pressed" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let live: Live = dl_live(s)
     let n: u64 = till_of(live.grid)
@@ -432,7 +432,7 @@ test "what a Conversion Monitor gave goes back in, however the button is pressed
 }
 
 test "a bucket is poured out or filled once, however long the button is held" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let live: Live = dl_live(s)
     let n: u64 = till_of(live.grid)
@@ -453,7 +453,7 @@ test "a bucket is poured out or filled once, however long the button is held" {
 }
 
 test "a monitor's lock turns once for each push of the button" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
     defer marrow.sim_close(move s)
     let live: Live = dl_live(s)
     for (face, n) in [(FACE_UP, till_of(live.grid)), (FACE_NORTH, dial_of(live.grid))] {
