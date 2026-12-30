@@ -124,18 +124,21 @@ pub fn Cell.prefers(c: Cell, item: u64) -> bool {
     c.slot.contains(item) || (!c.deny && c.program.ready && c.program.lists(item))
 }
 
-/// The most of one item the cell takes: everything, or an equal share of it with an Equal
-/// Distribution Card. The shares are for as many items as the program lets in. With a Fuzzy Card
-/// nobody can tell how many that will be, so there they are for as many as a cell can hold.
+/// How many items share the cell with an Equal Distribution Card: as many as its program names. Where
+/// nobody can tell how many that will be, without a program and with an Inverter or a Fuzzy Card, they are
+/// as many as a cell can hold.
+priv fn Cell.sharers(c: Cell) -> u64 {
+    let open: bool = c.program.entries.is_empty() || c.deny || c.fuzzy
+    if open { c.types_max() } else { most(least(c.program.kinds, c.types_max()), 1u64) }
+}
+
+/// The most of one item the cell takes. With an Equal Distribution Card the cell is cut into blocks of
+/// whole bytes, one for each item that shares it, and an item pays for its own entry out of its block.
 pub fn Cell.share(c: Cell) -> u64 {
     if !c.even {
         return NONE
     }
-    let types: u64 = c.types_max()
-    if !c.deny && !c.fuzzy && !c.program.entries.is_empty() {
-        types = most(least(types, c.program.kinds), 1u64)
-    }
-    (minus(c.bytes(), types * c.type_bytes()) * c.per_byte() + types - 1u64) / types
+    minus(c.bytes() / c.sharers(), c.type_bytes()) * c.per_byte()
 }
 
 /// How many more of `item` fit.

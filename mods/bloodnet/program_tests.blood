@@ -86,13 +86,13 @@ test "a Fuzzy Card lets an item stand for those with the same tags" {
 test "an Equal Distribution Card gives every item the same share" {
     let c: Cell = Cell.new(1u64, 0u8, Stuff.Items)
     c.set_card(Card.Equal, true)
-    // 1,024 bytes less 8 for each of 63 types leaves 520; eight items a byte, in 63 parts.
-    assert c.insert(5u64, 9000u64) == 67u64
-    assert c.insert(6u64, 9000u64) == 67u64
+    // 63 blocks of 16 bytes. 8 of them are for the entry, and eight items go into each of the others.
+    assert c.insert(5u64, 9000u64) == 64u64
+    assert c.insert(6u64, 9000u64) == 64u64
     c.program = Program.of_items([5u64, 6u64])
     assert c.share() == 4032u64
-    assert c.insert(5u64, 9000u64) == 3965u64
-    assert c.insert(6u64, 9000u64) == 3965u64
+    assert c.insert(5u64, 9000u64) == 3968u64
+    assert c.insert(6u64, 9000u64) == 3968u64
     assert c.light() == CellLight.Full
 }
 
