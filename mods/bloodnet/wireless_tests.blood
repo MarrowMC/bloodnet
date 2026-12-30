@@ -1,0 +1,136 @@
+namespace bloodnet
+
+test "an access point reaches 16 blocks bare and 528 with 64 boosters" {
+    assert Tuning.usual().reach_of(0u64) == 16.0f64
+    assert Tuning.usual().reach_of(1u64) == 24.0f64
+    assert Tuning.usual().reach_of(4u64) == 48.0f64
+    assert Tuning.usual().reach_of(64u64) == 528.0f64
+    assert Tuning.usual().reach_of(500u64) == 528.0f64
+}
+
+test "boosters cost more the more there are" {
+    assert Tuning.usual().booster_draw(0u64) == 0u64
+    assert Tuning.usual().booster_draw(1u64) == 1000u64
+    assert Tuning.usual().booster_draw(2u64) == 2250u64
+    assert Tuning.usual().booster_draw(16u64) == 46000u64
+    assert Tuning.usual().booster_draw(64u64) == 568000u64
+}
+
+priv fn aerial(mut g: Grid, x: i32) -> u64 {
+    let at: Pos = Pos.at(0i32, x, 64i32, 0i32)
+    assert g.place(at, Kind.AccessPoint)
+    g.graph.find(at) ?? NONE
+}
+
+priv fn paired(mut g: Grid, link: Pos) -> Handset {
+    let id: u64 = g.new_handset()
+    let at: u64 = g.handset_at(id) ?? NONE
+    g.reach.handsets[at].linked = true
+    g.reach.handsets[at].link = link
+    g.reach.handsets[at].charge = 1000u64
+    g.reach.handsets[at]
+}
+
+test "a wireless terminal says what is wrong, first things first" {
+    let g: Grid = Grid.unmetered()
+    let node: u64 = aerial(mut g, 0i32)
+    let here: Pos = g.graph.nodes[node].pos
+    let h: Handset = paired(mut g, here)
+    assert g.signal(Handset { linked: false, ..h }, 0i32, 0.5f64, 64.5f64, 0.5f64) is .Err(.NotLinked)
+    assert g.signal(Handset { link: here.step(FACE_UP), ..h }, 0i32, 0.5f64, 64.5f64, 0.5f64) is .Err(.LinkGone)
+    assert g.signal(Handset { charge: 0u64, ..h }, 0i32, 0.5f64, 64.5f64, 0.5f64) is .Err(.Empty)
+    assert g.signal(h, 1i32, 0.5f64, 64.5f64, 0.5f64) is .Err(.OtherWorld)
+    assert g.signal(h, 0i32, 16.4f64, 64.5f64, 0.5f64) is .Ok(_)
+    assert g.signal(h, 0i32, 16.6f64, 64.5f64, 0.5f64) is .Err(.Far { away: 17u64, reach: 16u64 })
+}
+
+test "a network without energy gives no signal" {
+    let g: Grid = Grid.new()
+    let node: u64 = aerial(mut g, 0i32)
+    let h: Handset = paired(mut g, g.graph.nodes[node].pos)
+    g.settle_power()
+    assert g.signal(h, 0i32, 0.5f64, 64.5f64, 0.5f64) is .Err(.Offline { .. })
+}
+
+test "the nearest access point of the network answers" {
+    let g: Grid = Grid.unmetered()
+    let first: u64 = aerial(mut g, 0i32)
+    let link: Pos = g.graph.nodes[first].pos
+    for x in 1i32..20i32 {
+        assert g.place(Pos.at(0i32, x, 64i32, 0i32), Kind.Capillary)
+    }
+    let far: u64 = aerial(mut g, 20i32)
+    // One of a network of its own is no help, however close.
+    let _: u64 = aerial(mut g, 40i32)
+    let h: Handset = paired(mut g, link)
+    let .Ok(s) = g.signal(h, 0i32, 30.5f64, 64.5f64, 0.5f64) else { assert false; return }
+    assert s.node == far
+    assert s.distance == 10.0f64
+    assert g.signal(h, 0i32, 40.5f64, 64.5f64, 0.5f64) is .Err(.Far { away: 20u64, reach: 16u64 })
+}
+
+test "charging a wireless terminal takes the energy from the network and leaves it running" {
+    let g: Grid = Grid.new()
+    let cell: Pos = Pos.at(0i32, 0i32, 64i32, 0i32)
+    assert g.place(cell, Kind.EnergyCell)
+    let node: u64 = g.graph.find(cell) ?? NONE
+    let state: u64 = g.graph.nets[g.graph.nodes[node].net].state
+    let _: u64 = g.charge(state, 100000u64 * MILLI)
+    g.settle_power()
+    let id: u64 = g.new_handset()
+    let at: u64 = g.handset_at(id) ?? NONE
+    let got: u64 = g.charge_handset(at, node)
+    assert got == 99999u64 * MILLI
+    assert g.reach.handsets[at].charge == got
+    assert g.energy_of(state) == MILLI
+}
+
+test "wireless terminals and boosters come back from the save" {
+    let g: Grid = Grid.unmetered()
+    let node: u64 = aerial(mut g, 5i32)
+    g.graph.nodes[node].boosters = 9u64
+    let h: Handset = paired(mut g, g.graph.nodes[node].pos)
+    let _: u64 = g.new_handset()
+    let .Some(back) = Grid.decode(g.encode().view_of()) else { assert false; return }
+    assert back.graph.nodes[0u64].boosters == 9u64
+    assert back.reach.next_handset == 3u64
+    assert back.reach.handsets.len() == 2u64
+    assert back.reach.handsets[0u64].link == h.link
+    assert back.reach.handsets[0u64].charge == 1000u64
+    assert !back.reach.handsets[1u64].linked
+}
+
+test "an access point without a channel gives no range, the others of its network do" {
+    let g: Grid = Grid.unmetered()
+    assert g.place(Pos.at(0i32, -1i32, 63i32, 0i32), Kind.Heart)
+    for x in 0i32..9i32 {
+        assert g.place(Pos.at(0i32, x * 40i32, 64i32, 0i32), Kind.AccessPoint)
+    }
+    for x in 0i32..321i32 {
+        assert g.place(Pos.at(0i32, x, 63i32, 0i32), Kind.Capillary)
+    }
+    let last: Pos = Pos.at(0i32, 320i32, 64i32, 0i32)
+    assert !g.graph.online(g.graph.find(last) ?? NONE)
+    let h: Handset = paired(mut g, last)
+    assert g.signal(h, 0i32, 280.5f64, 64.5f64, 0.5f64) is .Ok(_)
+    assert g.signal(h, 0i32, 320.5f64, 64.5f64, 0.5f64) is .Err(.Far { .. })
+    assert g.signal(h, 1i32, 0.5f64, 64.5f64, 0.5f64) is .Err(.Offline { .. })
+}
+
+test "each Energy Card adds a battery to a Wireless Terminal, and that is saved" {
+    let g: Grid = Grid.unmetered()
+    let node: u64 = aerial(mut g, 0i32)
+    let h: Handset = paired(mut g, g.graph.nodes[node].pos)
+    let at: u64 = g.handset_at(h.id) ?? NONE
+    let place: CardPlace = CardPlace.Handset { at }
+    assert h.capacity(Tuning.usual()) == Tuning.usual().battery
+    g.set_cards(place, Upgrade.Energy, 2u64)
+    assert g.reach.handsets[at].capacity(Tuning.usual()) == 3u64 * Tuning.usual().battery && g.cards_of(place).room(handset_plan(), Upgrade.Energy) == 0u64
+    g.reach.handsets[at].charge = 3u64 * Tuning.usual().battery
+    let .Some(back) = Grid.decode(g.encode().view_of()) else { assert false; return }
+    let same: u64 = back.handset_at(h.id) ?? NONE
+    assert back.reach.handsets[same].capacity(Tuning.usual()) == 3u64 * Tuning.usual().battery && back.reach.handsets[same].charge == 3u64 * Tuning.usual().battery
+    // Without a card there is no place for what it held.
+    g.set_cards(place, Upgrade.Energy, 1u64)
+    assert g.reach.handsets[at].charge == 2u64 * Tuning.usual().battery
+}

@@ -1,0 +1,39 @@
+namespace bloodnet
+
+priv const HALF: f64 = 0.5f64
+
+priv fn near_to(a: f64, b: f64) -> bool {
+    let d: f64 = a - b
+    d < 0.0001f64 && d > -0.0001f64
+}
+
+test "a line of sight points where the game says the player looks" {
+    // Yaw 0 looks south, 90 west, 180 north; a positive pitch looks down.
+    let south: Ray = Ray.look(0.0f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32)
+    assert near_to(south.dz, 1.0f64) && near_to(south.dx, 0.0f64)
+    let west: Ray = Ray.look(0.0f64, 0.0f64, 0.0f64, 90.0f32, 0.0f32)
+    assert near_to(west.dx, -1.0f64) && near_to(west.dz, 0.0f64)
+    let down: Ray = Ray.look(0.0f64, 0.0f64, 0.0f64, 0.0f32, 90.0f32)
+    assert near_to(down.dy, -1.0f64) && near_to(down.dz, 0.0f64)
+}
+
+test "a ray meets a box at its near side and misses one beside it" {
+    let pos: Pos = Pos.at(0i32, 0i32, 0i32, -3i32)
+    let r: Ray = Ray.look(HALF, HALF, HALF, 180.0f32, 0.0f32)
+    let .Some(t) = r.meets(pos, Cuboid.of(5i16, 5i16, 5i16, 11i16, 11i16, 11i16)) else { assert false; return }
+    // From z 0.5 north to the box's south side at z -3 + 11/16.
+    assert near_to(t, 2.8125f64)
+    assert r.meets(pos, Cuboid.of(12i16, 5i16, 5i16, 14i16, 11i16, 11i16)) is .None
+    // What lies behind the eye is never met.
+    assert r.meets(Pos.at(0i32, 0i32, 0i32, 3i32), Cuboid.of(0i16, 0i16, 0i16, 16i16, 16i16, 16i16)) is .None
+}
+
+test "a plate moves to every face and stays flat against it" {
+    let plate: Cuboid = Cuboid.of(1i16, 2i16, 0i16, 13i16, 15i16, 3i16)
+    assert plate.on(FACE_NORTH) == plate
+    assert plate.on(FACE_SOUTH) == Cuboid.of(3i16, 2i16, 13i16, 15i16, 15i16, 16i16)
+    assert plate.on(FACE_WEST) == Cuboid.of(0i16, 2i16, 3i16, 3i16, 15i16, 15i16)
+    assert plate.on(FACE_EAST) == Cuboid.of(13i16, 2i16, 1i16, 16i16, 15i16, 13i16)
+    assert plate.on(FACE_UP) == Cuboid.of(3i16, 13i16, 1i16, 15i16, 16i16, 14i16)
+    assert plate.on(FACE_DOWN) == Cuboid.of(1i16, 0i16, 1i16, 13i16, 3i16, 14i16)
+}

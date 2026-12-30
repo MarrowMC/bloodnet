@@ -1,0 +1,303 @@
+namespace bloodnet
+
+/// Main text.
+pub const UI_TEXT: u32 = 0xE8EBF2FFu32
+/// Labels and secondary text.
+pub const UI_DIM: u32 = 0x9AA0ACFFu32
+/// Bloodnet's own colour: selection, bars, charts.
+pub const UI_ACCENT: u32 = 0xD23A4AFFu32
+/// Healthy.
+pub const UI_OK: u32 = 0x5FCB7FFFu32
+/// Wants a look.
+pub const UI_WARN: u32 = 0xE9B44CFFu32
+/// Broken.
+pub const UI_BAD: u32 = 0xF2595FFFu32
+/// Background of wells, charts and cards.
+pub const UI_WELL: u32 = 0x14161CFFu32
+/// Hairlines and the quiet series of a chart.
+pub const UI_LINE: u32 = 0x3A3F4CFFu32
+/// Height of one line of text.
+pub const UI_ROW: f32 = 10.0f32
+
+/// A flat rectangle style, with a border when `border` is not 0.
+pub fn ui_fill(fill: u32, border: u32) -> marrow.SurfaceStyle {
+    marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT
+        rgba0: fill
+        rgba1: border
+        radius_px: 0u8
+        border_half_px: if border != 0u32 { 1u8 } else { 0u8 }
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: if border != 0u32 { marrow.SURF_FLAG_BORDER } else { 0u8 }
+    }
+}
+
+/// Draws a flat rectangle.
+pub fn ui_rect(x: f32, y: f32, w: f32, h: f32, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.surface(marrow.rect(x, y, w, h), ui_fill(rgba, 0u32))
+}
+
+/// Draws one line of text with its top-left corner at `x`, `y`.
+pub fn ui_text(id: str, s: str, x: f32, y: f32, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.glyph_run(id, s, x.floor(), y.floor(), 0u8, 1.0f32, rgba, 0u8)
+}
+
+/// Width of `s` on screen.
+pub fn ui_text_w(s: str) -> f32 needs { marrow.Ui } {
+    marrow.Ui.measure_text(s, 0u8, 1.0f32, 0u8)
+}
+
+/// Draws one line of text that ends at `right`.
+pub fn ui_text_right(id: str, s: str, right: f32, y: f32, rgba: u32) needs { marrow.Ui } {
+    ui_text(id, s, right - ui_text_w(s), y, rgba)
+}
+
+/// `s`, cut short with two dots if it is wider than `max_w`.
+pub fn ui_fit(s: str, max_w: f32) -> str needs { marrow.Ui } {
+    if ui_text_w(s) <= max_w {
+        return s.clone()
+    }
+    let n: u64 = s.len()
+    while n > 2u64 {
+        n = n - 1u64
+        let cut: str = "${s[0u64..n]}.."
+        if ui_text_w(cut) <= max_w {
+            return cut
+        }
+    }
+    ".."
+}
+
+/// `s` broken into lines no wider than `max_w`, at spaces.
+pub fn ui_wrap(s: str, max_w: f32) -> Vec<str> needs { marrow.Ui } {
+    let out: Vec<str> = Vec.new<str>()
+    let line: str = ""
+    for word in s.split(" ") {
+        let trial: str = if line.len() == 0u64 { word.clone() } else { "${line} ${word}" }
+        if line.len() > 0u64 && ui_text_w(trial) > max_w {
+            out.push(line.clone())
+            line = word.clone()
+        } else {
+            line = trial.clone()
+        }
+    }
+    if line.len() > 0u64 {
+        out.push(line.clone())
+    }
+    out
+}
+
+/// Draws `s` wrapped to `max_w`, at most `max_lines` lines. Where that is too little, the mouse over
+/// it shows the whole text. Returns the y below the last line.
+pub fn ui_paragraph(id: str, s: str, x: f32, y: f32, max_w: f32, max_lines: u64, rgba: u32) -> f32 needs { marrow.Ui } {
+    let lines: Vec<str> = ui_wrap(s, max_w)
+    let at: f32 = y
+    let n: u64 = least(lines.len(), max_lines)
+    let cut: bool = lines.len() > n && n > 0u64
+    for i in 0u64..n {
+        ui_text("${id}.${i}", if cut && i + 1u64 == n { ui_fit("${lines[i]} ${lines[n]}", max_w) } else { lines[i].clone() }, x, at, rgba)
+        at = at + UI_ROW
+    }
+    if cut && marrow.Ui.hit_test(marrow.rect(x, y, max_w, at - y)) {
+        ui_tip("${id}.tip", s)
+    }
+    at
+}
+
+/// `n` with thousands separators: 1,234,567.
+pub fn group(n: u64) -> str {
+    let raw: str = "${n}"
+    let len: u64 = raw.len()
+    if len <= 3u64 {
+        return raw
+    }
+    let b: std.text.Builder = std.text.Builder.with_capacity(len + len / 3u64)
+    for i in 0u64..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 {
+            b.push_byte(44u8)
+        }
+        b.push_byte(raw.byte(i))
+    }
+    b.to_str()
+}
+
+/// `n` in at most four characters: 950, 1.2k, 34k, 1.2M.
+pub fn short_count(n: u64) -> str {
+    if n < 1000u64 {
+        return "${n}"
+    }
+    if n < 10000u64 {
+        let whole: u64 = n / 1000u64
+        let tenth: u64 = n % 1000u64 / 100u64
+        return "${whole}.${tenth}k"
+    }
+    if n < 1000000u64 {
+        let whole: u64 = n / 1000u64
+        return "${whole}k"
+    }
+    if n < 10000000u64 {
+        let whole: u64 = n / 1000000u64
+        let tenth: u64 = n % 1000000u64 / 100000u64
+        return "${whole}.${tenth}M"
+    }
+    let whole: u64 = n / 1000000u64
+    "${whole}M"
+}
+
+/// A share in thousandths as a whole percentage: 934 becomes "93%".
+pub fn percent(pm: u64) -> str {
+    let whole: u64 = pm / 10u64
+    "${whole}%"
+}
+
+/// The colour for a fault of severity `s`.
+pub fn severity_color(s: Severity) -> u32 {
+    match s {
+        .Failure => UI_BAD,
+        .Warning => UI_WARN,
+        .Note => UI_DIM,
+    }
+}
+
+/// How long ago `tick` was, seen from `now`: "now", "12s", "3m".
+pub fn ago(now: u64, tick: u64) -> str {
+    let secs: u64 = minus(now, tick) / TICKS_PER_SECOND
+    if secs < 2u64 {
+        return "now"
+    }
+    if secs < 120u64 {
+        return "${secs}s"
+    }
+    let mins: u64 = secs / 60u64
+    "${mins}m"
+}
+
+/// A position as "x y z".
+pub fn pos_text(p: Pos) -> str {
+    "${p.x} ${p.y} ${p.z}"
+}
+
+/// A bar filled to `part` of `whole`.
+pub fn ui_bar(r: marrow.Rect, part: u64, whole: u64, rgba: u32) needs { marrow.Ui } {
+    ui_rect(r.x, r.y, r.w, r.h, UI_WELL)
+    let w: f32 = (r.w * permille(part, whole).to_f32() / 1000.0f32).floor()
+    if w >= 1.0f32 {
+        ui_rect(r.x, r.y, w, r.h, rgba)
+    }
+}
+
+/// A chart of the last minute, one column per second, newest at the right.
+pub fn ui_spark(r: marrow.Rect, vals: Vec<u64>, rgba: u32) needs { marrow.Ui } {
+    ui_rect(r.x, r.y, r.w, r.h, UI_WELL)
+    let peak: u64 = 1u64
+    for v in vals {
+        peak = most(peak, v)
+    }
+    let step: f32 = r.w / SERIES_LEN.to_f32()
+    let col: f32 = if step > 1.5f32 { step - 0.5f32 } else { step }
+    let room: f32 = r.h - 2.0f32
+    let base: f32 = r.y + r.h - 1.0f32
+    let n: u64 = least(vals.len(), SERIES_LEN)
+    let first: u64 = SERIES_LEN - n
+    for i in 0u64..n {
+        let x: f32 = r.x + (first + i).to_f32() * step
+        if vals[i] > 0u64 {
+            let raw: f32 = (vals[i].to_f32() / peak.to_f32() * room).floor()
+            let h: f32 = if raw < 1.0f32 { 1.0f32 } else { raw }
+            ui_rect(x, base - h, col, h, rgba)
+        }
+    }
+}
+
+/// What a slot shows for `count` of `item`.
+pub fn ui_item(item: u64, count: u64) -> marrow.ItemView {
+    let v: marrow.ItemView = marrow.item_view_empty()
+    if item == 0u64 {
+        return v
+    }
+    v.key = item
+    v.count = if count > 999999999u64 { 999999999u32 } else { count.to_u32() }
+    v.count_i64 = to_delta(count)
+    v
+}
+
+/// Dims the world and draws a centred panel. Returns the panel's top-left corner.
+pub fn ui_frame(th: kit_vanilla.VanillaTheme, id: str, title: str, w: f32, h: f32) -> (f32, f32) needs { marrow.Ui } {
+    let vw: f32 = marrow.Ui.viewport().0
+    let ox: f32 = kit_vanilla.snap_px(if vw > w { (vw - w) * 0.5f32 } else { 0.0f32 })
+    let oy: f32 = ui_dim(h)
+    kit_vanilla.container_panel_sdk(th, id, title, marrow.rect(ox, oy, w, h))
+    (ox, oy)
+}
+
+/// Dims the world, and says where a panel `h` high has to start to be in the middle.
+priv fn ui_dim(h: f32) -> f32 needs { marrow.Ui } {
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    ui_rect(0.0f32, 0.0f32, vw, vh, 0x00000090u32)
+    kit_vanilla.snap_px(if vh > h { (vh - h) * 0.5f32 } else { 0.0f32 })
+}
+
+/// Width of the game's own window for the player's inventory.
+pub const GAME_W: f32 = 176.0f32
+/// How far in from its left edge the slots start.
+pub const GAME_SLOTS: f32 = 7.0f32
+
+/// The left edge of that window where the screen is `vw` wide. Our screens keep the inventory in the
+/// same columns, so that it does not jump sideways from one to the next.
+pub fn game_left(vw: f32) -> f32 {
+    ((vw - GAME_W) * 0.5f32).floor()
+}
+
+/// The same as `ui_frame` for a panel with the player's inventory in the middle of its width.
+pub fn ui_frame_slots(th: kit_vanilla.VanillaTheme, id: str, title: str, w: f32, h: f32) -> (f32, f32) needs { marrow.Ui } {
+    let ox: f32 = game_left(marrow.Ui.viewport().0) - (w - GAME_W) * 0.5f32
+    let oy: f32 = ui_dim(h)
+    kit_vanilla.container_panel_sdk(th, id, title, marrow.rect(ox, oy, w, h))
+    (ox, oy)
+}
+
+/// The same for a panel as wide as the game's own inventory. Settings hang on its left, cards on its
+/// right.
+pub fn ui_slim(th: kit_vanilla.VanillaTheme, id: str, title: str, h: f32) -> (f32, f32) needs { marrow.Ui } {
+    ui_frame_slots(th, id, title, GAME_W, h)
+}
+
+/// Dims the world and draws the panel of a Terminal: `head` high it is wide enough for a scrollbar
+/// beside the list, and from there down to `h` as wide as the game's own inventory.
+pub fn ui_board(th: kit_vanilla.VanillaTheme, id: str, title: str, head: f32, h: f32) -> (f32, f32) needs { marrow.Ui } {
+    let ox: f32 = game_left(marrow.Ui.viewport().0)
+    let oy: f32 = ui_dim(h)
+    kit_vanilla.container_panel_sdk(th, id, title, marrow.rect(ox, oy, BOARD_HEAD_W, head))
+    // The lower part goes over the edge at the end of the upper one, but not over its title.
+    let seam: f32 = oy + head - 3.0f32
+    marrow.Ui.push_clip(marrow.rect(ox, seam, GAME_W + 2.0f32, oy + h + 2.0f32 - seam))
+    kit_vanilla.container_panel_sdk(th, "${id}.foot", "", marrow.rect(ox, oy, GAME_W, h))
+    marrow.Ui.pop_clip()
+    (ox, oy)
+}
+
+/// Width of the part of a Terminal with the list.
+pub const BOARD_HEAD_W: f32 = 195.0f32
+
+/// What an event log line says.
+pub fn Event.text(e: Event, names: Names) -> str {
+    let block: str = if Kind.from_code(e.a.to_u8()) is .Some(k) { k.label() } else { "Block" }
+    match e.kind {
+        .Placed => "${block} placed",
+        .Removed => "${block} removed",
+        .Online => "Network online",
+        .Offline => "Network offline",
+        .Fault => if FaultKind.from_code(e.a) is .Some(k) { k.title(e.b.to_u8()) } else { "Fault raised" },
+        .Cleared => if FaultKind.from_code(e.a) is .Some(k) { "Over: ${k.title(e.b.to_u8())}" } else { "Fault cleared" },
+        .Voided => "${e.b} ${names.label(e.a)} destroyed",
+        .Peered => "Trade link up",
+        .Unpeered => "Trade link down",
+        .JobStarted => "Job started",
+        .JobDone => "Job done",
+        .JobFailed => "Job failed",
+        .PowerLost => "Out of energy",
+        .PowerBack => "Energy is back",
+        .DriveFull => "${block} filled up",
+    }
+}

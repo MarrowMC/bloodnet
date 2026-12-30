@@ -1,0 +1,184 @@
+namespace bloodnet
+
+// The IO Port: moves what is in a cell into the network, or fills a cell from it, and hands the
+// cell on to its output side.
+
+/// When a cell moves on to the output side.
+@derive(Copy, Eq)
+pub enum PassWhen {
+    /// Once it is empty.
+    Empty,
+    /// Once it is full.
+    Full,
+    /// Once nothing more can be moved, full or not.
+    Done,
+}
+
+/// What an IO Port does with its cells.
+@derive(Copy, Eq)
+pub struct PortPlan {
+    /// Fill the cells from the network, instead of emptying them into it.
+    pub fill: bool
+    pub pass: PassWhen
+}
+
+/// Items this IO Port moves in one tick: twice as many with each Acceleration Card.
+pub fn Node.port_rate(n: Node, t: Tuning) -> u64 {
+    t.port / MILLI << n.upgrades.count(Upgrade.Speed)
+}
+
+/// The next choice after this one, for the button on the screen.
+pub fn PassWhen.next(w: PassWhen) -> PassWhen {
+    match w {
+        .Empty => PassWhen.Full,
+        .Full => PassWhen.Done,
+        .Done => PassWhen.Empty,
+    }
+}
+
+/// The choice in a word or two, for the button on the screen.
+pub fn PassWhen.word(w: PassWhen) -> str {
+    match w {
+        .Empty => "When empty",
+        .Full => "When full",
+        .Done => "When done",
+    }
+}
+
+/// The choice in words, after "Passes a cell on".
+pub fn PassWhen.text(w: PassWhen) -> str {
+    match w {
+        .Empty => "when empty",
+        .Full => "when full",
+        .Done => "when nothing more can be moved, full or not",
+    }
+}
+
+/// How many of `item` count as one when moving: a fluid goes by the eighth of a bucket.
+priv fn Grid.lot(g: Grid, item: u64) -> u64 {
+    if g.stuff_of(item) == Stuff.Fluids { FLUID_PER_ITEM } else { 1u64 }
+}
+
+/// What came of working on one cell.
+@derive(Copy)
+priv struct Worked {
+    /// What is left of the tick's rate.
+    pub left: u64
+    /// True when nothing more can be moved however long it goes on.
+    pub done: bool
+}
+
+/// Moves the contents of the cell at `cell` into the network of the port at `node`.
+priv fn empty_cell(mut g: Grid, node: u64, cell: u64, rate: u64) -> Worked needs { marrow.WorldWrite } {
+    let state: u64 = g.state_of(node)
+    let left: u64 = rate
+    let stuck: bool = true
+    let i: u64 = 0u64
+    while i < g.cells[cell].stacks.len() {
+        let st: Stack = g.cells[cell].stacks[i]
+        let lot: u64 = g.lot(st.item)
+        // One more than can go now shows whether there is room for the rest.
+        g.ready_in(state, st.item, least(st.count, left * lot + 1u64))
+        if g.intake_want(node, st.item, 1u64) == 0u64 {
+            i = i + 1u64
+            continue
+        }
+        if left == 0u64 {
+            return Worked { left, done: false }
+        }
+        let r: Receipt = g.deposit(node, st.item, least(st.count, left * lot))
+        let moved: u64 = r.stored + r.voided
+        let _: u64 = g.cells[cell].extract(st.item, moved)
+        left = left - least(left, g.units(st.item, moved))
+        if moved < st.count {
+            // The rest waits for the next tick; or this was the last there is room for.
+            stuck = stuck && g.intake_want(node, st.item, 1u64) == 0u64
+            i = i + 1u64
+        }
+        g.put_away(state)
+    }
+    Worked { left, done: stuck }
+}
+
+/// Fills the cell at `cell` from the network of the port at `node`. Stock that the storage plan
+/// keeps back stays.
+priv fn fill_cell(mut g: Grid, node: u64, cell: u64, rate: u64) -> Worked needs { marrow.WorldWrite } {
+    let state: u64 = g.graph.nets[g.graph.nodes[node].net].state
+    let left: u64 = rate
+    let stuck: bool = true
+    let i: u64 = 0u64
+    while i < g.states[state].ledger.stacks.len() {
+        let item: u64 = g.states[state].ledger.stacks[i].item
+        let lot: u64 = g.lot(item)
+        let want: u64 = if g.stuff_of(item) == g.cells[cell].stuff {
+            least(g.cells[cell].room(item), g.states[state].ledger.available(item, true))
+        } else {
+            0u64
+        }
+        if want == 0u64 {
+            i = i + 1u64
+            continue
+        }
+        if left == 0u64 {
+            return Worked { left, done: false }
+        }
+        let kinds: u64 = g.states[state].ledger.stacks.len()
+        g.ready_out(state, item, least(want, left * lot))
+        let got: u64 = g.pull(node, item, least(want, left * lot), true)
+        g.cells[cell].force(item, got)
+        left = left - least(left, g.units(item, got))
+        stuck = stuck && got == want
+        if g.states[state].ledger.stacks.len() == kinds {
+            i = i + 1u64
+        }
+    }
+    Worked { left, done: stuck }
+}
+
+/// The first empty slot on the output side of the IO Port at `node`.
+priv fn way_out(g: Grid, node: u64) -> Option<u64> {
+    for s in PORT_SIDE..PORT_SIDE * 2u64 {
+        if g.graph.nodes[node].slots[s] == 0u64 {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// One tick of every IO Port. Returns true when anything changed.
+pub fn Grid.run_ports(mut g: Grid) -> bool needs { marrow.WorldWrite } {
+    let changed: bool = false
+    for node in 0u64..g.graph.nodes.len() {
+        if g.graph.nodes[node].kind != Kind.IoPort || !g.graph.online(node) || g.graph.nodes[node].is_shut() {
+            continue
+        }
+        let plan: PortPlan = g.graph.nodes[node].port
+        let left: u64 = g.graph.nodes[node].port_rate(g.graph.tuning)
+        for s in 0u64..PORT_SIDE {
+            let id: u64 = g.graph.nodes[node].slots[s]
+            let .Some(cell) = g.cell_of.lookup(id) else { continue }
+            if left == 0u64 {
+                break
+            }
+            let w: Worked = if plan.fill { fill_cell(mut g, node, cell, left) } else { empty_cell(mut g, node, cell, left) }
+            g.put_away(g.state_of(node))
+            changed = changed || w.left != left
+            left = w.left
+            let light: CellLight = g.cells[cell].light()
+            let ready: bool = match plan.pass {
+                .Empty => light == CellLight.Empty,
+                .Full => light == CellLight.Full,
+                .Done => w.done,
+            }
+            if !ready {
+                continue
+            }
+            if way_out(g, node) is .Some(out) {
+                g.graph.nodes[node].slots[out] = id
+                g.graph.nodes[node].slots[s] = 0u64
+                changed = true
+            }
+        }
+    }
+    changed
+}

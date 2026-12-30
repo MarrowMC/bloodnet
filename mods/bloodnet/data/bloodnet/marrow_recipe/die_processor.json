@@ -1,0 +1,14 @@
+{
+  "type": "bloodnet:lithography",
+  "wafer": "bloodnet:silicon_wafer",
+  "metal": "minecraft:gold_ingot",
+  "optics": "projection",
+  "layers": [
+    "bloodnet:logic",
+    "bloodnet:memory"
+  ],
+  "result": {
+    "id": "bloodnet:die_processor",
+    "count": 2
+  }
+}

@@ -1,0 +1,385 @@
+namespace bloodnet
+
+test "a Storage Bus keeps its settings, its filter and what it has in hand in the save" {
+    let g: Grid = Grid.unmetered()
+    let at: Pos = Pos.at(0i32, 0i32, 64i32, 0i32)
+    let water: u64 = marrow.channel_hash("minecraft:water")
+    assert g.place(at, Kind.Capillary) && g.place(at.on(FACE_UP), Kind.StorageBus)
+    g.fluids.insert(water, true)
+    let n: u64 = g.graph.find(at.on(FACE_UP)) ?? NONE
+    assert g.graph.nodes[n].bus.set(17u64, 5u64) == 17u64
+    g.graph.nodes[n].rank = -3i32
+    g.graph.nodes[n].depot.gets = false
+    g.graph.nodes[n].depot.shows = true
+    add_to(mut g.graph.nodes[n].depot.hold, water, 1500u64)
+    add_to(mut g.graph.nodes[n].depot.hold, 9u64, 4u64)
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    let b: u64 = back.graph.find(at.on(FACE_UP)) ?? NONE
+    let d: Depot = back.graph.nodes[b].depot.clone()
+    assert d.puts && !d.gets && d.shows && d.strict
+    assert back.graph.nodes[b].bus.list[17u64] == 5u64 && back.graph.nodes[b].rank == -3i32
+    assert count_in(d.hold, water) == 1500u64 && count_in(d.hold, 9u64) == 4u64 && back.fluids.contains(water)
+}
+
+priv fn x_pos(x: i32, y: i32) -> Pos {
+    Pos.at(0i32, x, 64i32 + y, 0i32)
+}
+
+priv fn x_item(name: str) -> u64 {
+    marrow.channel_hash("minecraft:${name}")
+}
+
+/// Sets what is in slot `slot` of the simulated chest at `pos`.
+priv fn x_fill(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pos: Pos, slot: u16, item: u64, count: i64) {
+    let stack: marrow.StackHandle = if count == 0i64 { marrow.stack_handle_empty() } else { marrow.StackHandle { key: resource.key_from_bits(item), amount: count, aux_val: 0u64 } }
+    marrow.sim_set_container_slot(s, pos.dim, pos.x, pos.y, pos.z, slot, stack, "", 64i64, true, true)
+}
+
+priv fn x_chest(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pos: Pos, slots: u32) {
+    marrow.sim_set_container(s, pos.dim, pos.x, pos.y, pos.z, slots, 0u32, "")
+}
+
+/// How many plain `item` are in the simulated chest at `pos`.
+priv fn x_in(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pos: Pos, item: u64) -> u64 {
+    let any: Grid = Grid.unmetered()
+    let f: Front = provide { marrow.SimHost(s) } { front_of(mut any, pos.step(FACE_WEST), FACE_EAST, Stuff.Items) }
+    count_in(f.stacks, item)
+}
+
+/// A line of cable from x = 0 to 3 with a Drive at x = -1. Every second one of its cables carries a
+/// Storage Bus on top, `buses` in all, for chests at y = 1.
+priv fn x_world(buses: i32) -> Grid {
+    let g: Grid = Grid.unmetered()
+    assert g.place(x_pos(-1i32, 0i32), Kind.Drive)
+    for x in 0i32..4i32 {
+        assert g.place(x_pos(x, 0i32), Kind.Capillary)
+    }
+    for i in 0i32..buses {
+        assert g.place(x_pos(i * 2i32, 0i32).on(FACE_UP), Kind.StorageBus)
+    }
+    g
+}
+
+priv fn x_node(g: Grid, i: i32) -> u64 {
+    g.graph.find(x_pos(i * 2i32, 0i32).on(FACE_UP)) ?? NONE
+}
+
+/// Some ticks of the Storage Buses alone.
+priv fn x_run(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid, ticks: u64) {
+    for _ in 0u64..ticks {
+        g.tick = g.tick + 1u64
+        provide { marrow.SimHost(s) } {
+            g.run_annexes(Catalog.empty())
+            g.rest_annexes()
+        }
+    }
+}
+
+priv fn x_stock(g: Grid, item: u64) -> u64 {
+    g.states[g.state_at(x_pos(0i32, 0i32)) ?? NONE].ledger.count(item)
+}
+
+/// Stores through the Storage Buses as well as the cells, as every device does it.
+priv fn x_store(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid, item: u64, amount: u64) -> u64 {
+    let at: u64 = g.state_at(x_pos(0i32, 0i32)) ?? NONE
+    let r: Receipt = provide { marrow.SimHost(s) } {
+        g.ready_in(at, item, amount)
+        let r: Receipt = g.store(at, item, amount)
+        g.put_away(at)
+        r
+    }
+    r.stored
+}
+
+priv fn x_take(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid, item: u64, amount: u64) -> u64 {
+    let at: u64 = g.state_at(x_pos(0i32, 0i32)) ?? NONE
+    provide { marrow.SimHost(s) } {
+        g.ready_out(at, item, amount)
+        let n: u64 = g.take(at, item, amount, false)
+        g.put_away(at)
+        n
+    }
+}
+
+test "a chest with a Storage Bus is in the network's list and follows what others do to it" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = x_world(1i32)
+    let chest: Pos = x_pos(0i32, 1i32)
+    let coal: u64 = x_item("coal")
+    x_run(s, mut g, 3u64)
+    assert x_stock(g, coal) == 0u64 && g.graph.nodes[x_node(g, 0i32)].bus.note == BusNote.Alone
+    x_chest(s, chest, 54u32)
+    x_fill(s, chest, 0u16, coal, 40i64)
+    x_fill(s, chest, 53u16, coal, 5i64)
+    x_run(s, mut g, 20u64)
+    assert x_stock(g, coal) == 45u64
+    x_fill(s, chest, 53u16, coal, 0i64)
+    x_run(s, mut g, 4u64)
+    assert x_stock(g, coal) == 40u64
+    // A cable more or less does not make the network forget it.
+    assert g.place(x_pos(4i32, 0i32), Kind.Capillary)
+    assert x_stock(g, coal) == 40u64
+    assert g.remove(x_pos(0i32, 0i32).on(FACE_UP)) == .Some(Kind.StorageBus)
+    assert x_stock(g, coal) == 0u64 && x_in(s, chest, coal) == 40u64
+}
+
+/// The ticks from one look of the first Storage Bus to the next, `count` of them.
+priv fn x_looks(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    while out.len() < count {
+        x_run(s, mut g, g.annexes[0u64].wake - g.tick)
+        out.push(g.annexes[0u64].wake - g.tick)
+    }
+    out
+}
+
+test "a Storage Bus looks at a chest every 4 ticks, at a container of another mod after 4 to 16, and counts all after 100" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let chest: Pos = x_pos(0i32, 1i32)
+    let coal: u64 = x_item("coal")
+    let g: Grid = x_world(1i32)
+    x_chest(s, chest, 54u32)
+    x_run(s, mut g, 1u64)
+    assert x_looks(s, mut g, 6u64) == [4u64; 6]
+    // Nothing changed, so it is counted only when that was long ago.
+    let since: u64 = g.annexes[0u64].counted
+    while g.annexes[0u64].counted == since {
+        x_run(s, mut g, 1u64)
+    }
+    assert g.annexes[0u64].counted - since >= 100u64 && g.annexes[0u64].counted - since < 104u64
+    // One of another mod, with one place for coal.
+    let h: Grid = x_world(1i32)
+    let far: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move far)
+    let there: marrow.PortEndpointKey = marrow.port_endpoint_key(chest.dim, chest.x, chest.y, chest.z, FACE_DOWN, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(far, there, 1u16, marrow.PORT_ACCESS_BOTH, coal, 0u32, 5i64, 64i64, 0u32)
+    x_run(far, mut h, 1u64)
+    assert x_stock(h, coal) == 5u64
+    assert x_looks(far, mut h, 5u64) == [8u64, 16u64, 16u64, 16u64, 16u64]
+    // Once something changes there it looks often again.
+    assert marrow.sim_port_register_full(far, there, 1u16, marrow.PORT_ACCESS_BOTH, coal, 0u32, 9i64, 64i64, 0u32)
+    assert x_looks(far, mut h, 4u64) == [4u64, 8u64, 16u64, 16u64] && x_stock(h, coal) == 9u64
+}
+
+test "the network fills a chest and empties it to the last item" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = x_world(1i32)
+    let chest: Pos = x_pos(0i32, 1i32)
+    let coal: u64 = x_item("coal")
+    x_chest(s, chest, 3u32)
+    x_run(s, mut g, 1u64)
+    assert x_store(s, mut g, coal, 100u64) == 100u64
+    assert x_in(s, chest, coal) == 100u64 && x_stock(g, coal) == 100u64
+    // Three stacks fit and no more.
+    assert x_store(s, mut g, coal, 100u64) == 92u64
+    assert x_in(s, chest, coal) == 192u64 && x_stock(g, coal) == 192u64
+    x_run(s, mut g, 110u64)
+    assert x_stock(g, coal) == 192u64
+    assert x_take(s, mut g, coal, 150u64) == 150u64
+    assert x_in(s, chest, coal) == 42u64 && x_stock(g, coal) == 42u64
+    // Someone empties half of it by hand in the same tick: only what is there comes out.
+    x_fill(s, chest, 0u16, coal, 0i64)
+    x_fill(s, chest, 1u16, coal, 0i64)
+    x_fill(s, chest, 2u16, coal, 10i64)
+    assert x_take(s, mut g, coal, 42u64) == 10u64
+    x_run(s, mut g, 2u64)
+    assert x_stock(g, coal) == 0u64 && x_in(s, chest, coal) == 0u64
+}
+
+test "priority and filter decide where things go" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = x_world(2i32)
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    assert g.slot_put(g.graph.find(x_pos(-1i32, 0i32)) ?? NONE, 0u64, id) == id
+    let coal: u64 = x_item("coal")
+    let iron: u64 = x_item("iron_ingot")
+    let (left, right): (Pos, Pos) = (x_pos(0i32, 1i32), x_pos(4i32 - 2i32, 1i32))
+    x_chest(s, left, 1u32)
+    x_chest(s, right, 1u32)
+    g.set_rank(x_node(g, 1i32), 5i32)
+    let _: u64 = g.graph.nodes[x_node(g, 1i32)].bus.set(0u64, iron)
+    x_run(s, mut g, 1u64)
+    // Iron goes to the right chest first, then to a cell; coal may not go to the right at all.
+    assert x_store(s, mut g, iron, 70u64) == 70u64 && x_in(s, right, iron) == 64u64 && x_in(s, left, iron) == 0u64
+    assert x_store(s, mut g, coal, 70u64) == 70u64 && x_in(s, right, coal) == 0u64
+    // The lowest priority is emptied first.
+    assert x_take(s, mut g, iron, 6u64) == 6u64 && x_in(s, right, iron) == 64u64
+    assert x_take(s, mut g, iron, 64u64) == 64u64 && x_in(s, right, iron) == 0u64
+    assert x_stock(g, iron) == 0u64 && x_stock(g, coal) == 70u64
+}
+
+test "read only, write only, and what is listed that cannot be taken" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = x_world(1i32)
+    let n: u64 = x_node(g, 0i32)
+    let chest: Pos = x_pos(0i32, 1i32)
+    let coal: u64 = x_item("coal")
+    let iron: u64 = x_item("iron_ingot")
+    x_chest(s, chest, 9u32)
+    x_fill(s, chest, 0u16, coal, 30i64)
+    g.graph.nodes[n].depot.puts = false
+    x_run(s, mut g, 1u64)
+    assert x_store(s, mut g, coal, 5u64) == 0u64 && x_take(s, mut g, coal, 5u64) == 5u64
+    g.graph.nodes[n].depot.puts = true
+    g.graph.nodes[n].depot.gets = false
+    g.graph.nodes[n].bus.stir()
+    x_run(s, mut g, 1u64)
+    assert x_stock(g, coal) == 0u64 && x_store(s, mut g, coal, 5u64) == 5u64
+    assert x_in(s, chest, coal) == 30u64 && x_stock(g, coal) == 0u64
+    g.graph.nodes[n].depot.shows = true
+    g.graph.nodes[n].bus.stir()
+    x_run(s, mut g, 1u64)
+    assert x_stock(g, coal) == 30u64 && x_take(s, mut g, coal, 5u64) == 0u64
+    // The filter says what goes in, and what comes out only if it is set to.
+    g.graph.nodes[n].depot.set_flags(Depot.new().flags())
+    let _: u64 = g.graph.nodes[n].bus.set(0u64, iron)
+    g.graph.nodes[n].bus.stir()
+    x_run(s, mut g, 1u64)
+    assert x_stock(g, coal) == 0u64 && x_take(s, mut g, coal, 5u64) == 0u64
+    g.graph.nodes[n].depot.strict = false
+    g.graph.nodes[n].bus.stir()
+    x_run(s, mut g, 1u64)
+    assert x_stock(g, coal) == 30u64 && x_take(s, mut g, coal, 5u64) == 5u64 && x_store(s, mut g, coal, 5u64) == 0u64
+}
+
+test "what finds no place stays with the Storage Bus until it does, and falls to the ground with it" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = x_world(1i32)
+    let n: u64 = x_node(g, 0i32)
+    let chest: Pos = x_pos(0i32, 1i32)
+    let coal: u64 = x_item("coal")
+    let iron: u64 = x_item("iron_ingot")
+    x_chest(s, chest, 1u32)
+    x_run(s, mut g, 1u64)
+    let at: u64 = g.state_at(x_pos(0i32, 0i32)) ?? NONE
+    // Between the promise and the delivery someone fills the chest.
+    provide { marrow.SimHost(s) } { g.ready_in(at, coal, 20u64) }
+    assert g.store(at, coal, 20u64).stored == 20u64
+    x_fill(s, chest, 0u16, iron, 64i64)
+    x_run(s, mut g, 30u64)
+    assert count_in(g.graph.nodes[n].depot.hold, coal) == 20u64 && x_stock(g, coal) == 20u64 && x_stock(g, iron) == 64u64
+    // The network can still use it.
+    assert x_take(s, mut g, coal, 5u64) == 5u64
+    x_fill(s, chest, 0u16, iron, 0i64)
+    x_run(s, mut g, 30u64)
+    assert g.graph.nodes[n].depot.hold.is_empty() && x_in(s, chest, coal) == 15u64 && x_stock(g, coal) == 15u64
+    add_to(mut g.graph.nodes[n].depot.hold, iron, 3u64)
+    let _: Option<Kind> = g.remove(x_pos(0i32, 0i32).on(FACE_UP))
+    assert g.crafts.spill.len() == 1u64 && g.crafts.spill[0u64].item == iron && g.crafts.spill[0u64].count == 3u64
+}
+
+test "buses and an IO Port work with a network whose only storage is a chest" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = x_world(1i32)
+    let coal: u64 = x_item("coal")
+    let store: Pos = x_pos(0i32, 1i32)
+    let (from, to): (Pos, Pos) = (x_pos(1i32, 1i32), x_pos(3i32, 1i32))
+    for p in [store, from, to] {
+        x_chest(s, p, 2u32)
+    }
+    assert g.place(x_pos(1i32, 0i32).on(FACE_UP), Kind.Intake) && g.place(x_pos(3i32, 0i32).on(FACE_UP), Kind.Outlet)
+    let (intake, outlet): (u64, u64) = (g.graph.find(x_pos(1i32, 0i32).on(FACE_UP)) ?? NONE, g.graph.find(x_pos(3i32, 0i32).on(FACE_UP)) ?? NONE)
+    g.graph.nodes[intake].set_cards(Upgrade.Speed, 3u64)
+    x_fill(s, from, 0u16, coal, 60i64)
+    x_run(s, mut g, 1u64)
+    g.tick = g.tick + g.graph.tuning.bus_every()
+    assert provide { marrow.SimHost(s) } { g.run_valves(Catalog.empty()) } == 60u64
+    assert x_in(s, store, coal) == 60u64 && x_in(s, from, coal) == 0u64 && x_stock(g, coal) == 60u64
+    let _: u64 = g.graph.nodes[outlet].bus.set(0u64, coal)
+    g.tick = g.tick + g.graph.tuning.bus_every()
+    assert provide { marrow.SimHost(s) } { g.run_valves(Catalog.empty()) } == 1u64
+    assert x_in(s, store, coal) == 59u64 && x_in(s, to, coal) == 1u64 && x_stock(g, coal) == 59u64
+    // A cell with more than fits into the chest: it is passed on once nothing more goes in.
+    assert g.remove(x_pos(1i32, 0i32).on(FACE_UP)) is .Some(_) && g.remove(x_pos(3i32, 0i32).on(FACE_UP)) is .Some(_)
+    assert g.place(x_pos(4i32, 0i32), Kind.IoPort)
+    let port: u64 = g.graph.find(x_pos(4i32, 0i32)) ?? NONE
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    g.cells[g.cell_of.lookup(id) ?? NONE].force(coal, 400u64)
+    assert g.slot_put(port, 0u64, id) == id
+    g.graph.nodes[port].port = PortPlan { fill: false, pass: PassWhen.Done }
+    let _: bool = provide { marrow.SimHost(s) } { g.run_ports() }
+    assert x_in(s, store, coal) == 128u64 && x_stock(g, coal) == 128u64
+    assert g.cells[g.cell_of.lookup(id) ?? NONE].total == 331u64 && g.graph.nodes[port].slots[PORT_SIDE] == id
+}
+
+test "cards of a Storage Bus: more slots, a filter turned round, and nothing backs up" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = x_world(1i32)
+    let n: u64 = x_node(g, 0i32)
+    let chest: Pos = x_pos(0i32, 1i32)
+    let coal: u64 = x_item("coal")
+    let iron: u64 = x_item("iron_ingot")
+    x_chest(s, chest, 1u32)
+    x_fill(s, chest, 0u16, coal, 60i64)
+    g.graph.nodes[n].set_cards(Upgrade.Capacity, 5u64)
+    assert g.graph.nodes[n].bus.list.len() == 63u64
+    x_run(s, mut g, 1u64)
+    // The filter can be set to what is in the chest, whatever it was before.
+    let _: u64 = g.graph.nodes[n].bus.set(0u64, iron)
+    provide { marrow.SimHost(s) } { g.copy_contents(n) }
+    assert g.graph.nodes[n].bus.first() == coal && !g.graph.nodes[n].bus.lists(iron) && !g.graph.nodes[n].depot.shows
+    g.graph.nodes[n].set_cards(Upgrade.Inverter, 1u64)
+    x_run(s, mut g, 1u64)
+    assert x_stock(g, coal) == 0u64 && x_store(s, mut g, coal, 4u64) == 0u64
+    g.graph.nodes[n].set_cards(Upgrade.Inverter, 0u64)
+    g.graph.nodes[n].set_cards(Upgrade.Overflow, 1u64)
+    x_run(s, mut g, 1u64)
+    let at: u64 = g.state_at(x_pos(0i32, 0i32)) ?? NONE
+    assert g.welcome(at, coal, 10u64) == 10u64 && g.welcome(at, iron, 10u64) == 0u64
+    let r: Receipt = provide { marrow.SimHost(s) } {
+        g.ready_in(at, coal, 10u64)
+        let r: Receipt = g.store(at, coal, 10u64)
+        g.put_away(at)
+        r
+    }
+    assert r.stored == 4u64 && r.voided == 6u64 && x_in(s, chest, coal) == 64u64
+}
+
+test "a small network whose only storage is a Pattern Provider hands what it gets to the big one" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = x_world(1i32)
+    let coal: u64 = x_item("coal")
+    assert g.place(x_pos(0i32, 1i32), Kind.Provider) && g.place(x_pos(0i32, 2i32), Kind.Drive)
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    assert g.slot_put(g.graph.find(x_pos(0i32, 2i32)) ?? NONE, 0u64, id) == id
+    x_run(s, mut g, 1u64)
+    // One stack waits in the Provider at a time.
+    assert x_store(s, mut g, coal, 100u64) == 64u64 && x_store(s, mut g, coal, 36u64) == 0u64
+    g.run_returns()
+    assert x_store(s, mut g, coal, 36u64) == 36u64
+    g.run_returns()
+    x_run(s, mut g, 4u64)
+    assert g.states[g.state_at(x_pos(0i32, 2i32)) ?? NONE].ledger.count(coal) == 100u64 && x_stock(g, coal) == 0u64
+}
+
+test "buses fuel a Generator and take cells out of a Drive" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = x_world(1i32)
+    let (coal, cell): (u64, u64) = (x_item("coal"), id_of(cell_path(0u8, Stuff.Items)))
+    let chest: Pos = x_pos(0i32, 1i32)
+    x_chest(s, chest, 3u32)
+    x_fill(s, chest, 0u16, coal, 30i64)
+    assert g.place(x_pos(2i32, 0i32).on(FACE_UP), Kind.Outlet) && g.place(x_pos(2i32, 1i32), Kind.Burner)
+    assert g.place(x_pos(3i32, 0i32).on(FACE_DOWN), Kind.Intake) && g.place(x_pos(3i32, -1i32), Kind.Drive)
+    let drive: u64 = g.graph.find(x_pos(3i32, -1i32)) ?? NONE
+    assert g.slot_put(drive, 0u64, g.new_cell(0u8, Stuff.Items)) != 0u64
+    assert g.graph.nodes[g.graph.find(x_pos(2i32, 0i32).on(FACE_UP)) ?? NONE].bus.set(0u64, coal) == 0u64
+    x_run(s, mut g, 1u64)
+    for _ in 0u64..200u64 {
+        g.begin_tick()
+        let _: u64 = provide { marrow.SimHost(s) } { g.run_valves(small_game(false)) }
+    }
+    assert g.graph.nodes[g.graph.find(x_pos(2i32, 1i32)) ?? NONE].fuel_count == 30u64
+    assert g.graph.nodes[drive].slots[0u64] == 0u64 && g.cells.is_empty()
+    assert x_in(s, chest, cell) == 1u64
+}

@@ -1,0 +1,113 @@
+namespace bloodnet
+
+priv const DRIVE_W: f32 = 230.0f32
+priv const DRIVE_H: f32 = 232.0f32
+/// Size of one bay on the screen, and the space from one to the next.
+priv const BAY_W: f32 = 105.0f32
+priv const BAY_H: f32 = 18.0f32
+
+/// Passes something the player asked for on a storage screen on to the next server tick.
+pub fn ask(mut live: Live, kind: u8, slot: u64) {
+    live.actions.push(UiAction { kind, slot, item: 0u64, one: false, left: 0u64, age: 0u64 })
+}
+
+/// Whether there is a message to show in a screen just now.
+pub fn Live.has_note(live: Live) -> bool {
+    live.grid.tick < live.toast_until && !live.toast.is_empty()
+}
+
+/// The message line of a storage screen, as a note that ends at `bottom` and is `w` wide.
+pub fn draw_note(live: Live, x: f32, bottom: f32, w: f32) needs { marrow.Ui } {
+    if !live.has_note() {
+        return
+    }
+    let lines: Vec<str> = ui_wrap(live.toast, w - 12.0f32)
+    let h: f32 = lines.len().to_f32() * UI_ROW + 6.0f32
+    marrow.Ui.surface(marrow.rect(x, bottom - h, w, h), ui_fill(0x100A12F4u32, UI_ACCENT))
+    for i in 0u64..lines.len() {
+        ui_text("bloodnet.note.${i}", lines[i], x + 6.0f32, bottom - h + 4.0f32 + i.to_f32() * UI_ROW, UI_TEXT)
+    }
+}
+
+/// The player's inventory, with the message line over its heading. `x`, `y` is where that starts.
+pub fn Live.draw_bag(live: Live, th: kit_vanilla.VanillaTheme, x: f32, y: f32) -> (i32, marrow.SlotAction) needs { marrow.Ui } {
+    let out: (i32, marrow.SlotAction) = kit_vanilla.mc_player_inventory_sdk(th, x, y, live.show_slots(live.inv))
+    draw_note(live, x, y + 11.0f32, LIST_W)
+    out
+}
+
+/// True for the screens that show messages in a place of their own.
+pub fn Screen.has_note_line(s: Screen) -> bool {
+    s.has_hand() || s is .Drive | .Port | .Bench | .Depot | .Shelf | .Valve | .Emitter | .Burner | .Provider | .Assembler | .PatternIndex | .AccessPoint | .Line | .Writer
+}
+
+/// One bay: the cell in it, how full it is, and its light.
+priv fn draw_bay(mut live: Live, th: kit_vanilla.VanillaTheme, node: u64, bay: u64, x: f32, y: f32) needs { marrow.Ui } {
+    let id: u64 = live.grid.graph.nodes[node].slots[bay]
+    marrow.Ui.surface(marrow.rect(x, y, BAY_W, BAY_H), ui_fill(UI_WELL, UI_LINE))
+    let at: u64 = live.grid.cell_of.lookup(id) ?? NONE
+    let shown: marrow.ItemView = if at == NONE { marrow.item_view_empty() } else { ui_item(live.grid.cells[at].item(), 1u64) }
+    let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "bloodnet.drive.bay.${bay}", shown, marrow.SLOT_FLAG_DARK, marrow.rect(x, y, 18.0f32, 18.0f32))
+    if at == NONE {
+        ui_text("bloodnet.drive.free.${bay}", "Empty", x + 23.0f32, y + 5.0f32, UI_LINE)
+        return
+    }
+    if !(act is .None) {
+        ask(mut live, ACT_CELL_OUT, bay)
+    }
+    let used: u64 = live.grid.cells[at].used()
+    let bytes: u64 = live.grid.cells[at].bytes()
+    let light: u32 = if live.grid.graph.online(node) { light_color(live.grid.cells[at].light()) } else { UI_LINE }
+    ui_text("bloodnet.drive.used.${bay}", percent(permille(used, bytes)), x + 23.0f32, y + 3.0f32, UI_TEXT)
+    ui_text_right("bloodnet.drive.types.${bay}", "${live.grid.cells[at].stacks.len()}/${live.grid.cells[at].types_max()}", x + BAY_W - 10.0f32, y + 3.0f32, UI_DIM)
+    ui_bar(marrow.rect(x + 23.0f32, y + 13.0f32, BAY_W - 33.0f32, 2.0f32), used, bytes, light)
+    ui_rect(x + BAY_W - 7.0f32, y + 3.0f32, 4.0f32, 12.0f32, light)
+}
+
+/// The Drive screen: its ten bays as they sit in the rack, its priority, and the player's
+/// inventory to take cells from.
+pub fn draw_drive(mut live: Live) needs { marrow.Ui } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else {
+        live.want_close = true
+        return
+    }
+    let (ox, oy): (f32, f32) = ui_frame_slots(th, "bloodnet.drive", "Drive", DRIVE_W, DRIVE_H)
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.close", "Done", true, marrow.rect(ox + DRIVE_W - 46.0f32, oy + 3.0f32, 38.0f32, 13.0f32)) {
+        live.want_close = true
+    }
+    let x: f32 = ox + 8.0f32
+    for bay in 0u64..DRIVE_SLOTS {
+        let col: f32 = (bay % 2u64).to_f32()
+        let row: f32 = (bay / 2u64).to_f32()
+        draw_bay(mut live, th, node, bay, x + col * (BAY_W + 4.0f32), oy + 18.0f32 + row * BAY_H)
+    }
+    let y: f32 = oy + 111.0f32
+    let rank: i32 = live.grid.graph.nodes[node].rank
+    let steps: Vec<i32> = [-100i32, -10i32, -1i32, 1i32, 10i32, 100i32]
+    let at: f32 = x
+    for i in 0u64..steps.len() {
+        let label: str = if steps[i] > 0i32 { "+${steps[i]}" } else { "${steps[i]}" }
+        let w: f32 = if i == 0u64 || i == 5u64 { 31.0f32 } else if i == 1u64 || i == 4u64 { 25.0f32 } else { 19.0f32 }
+        if kit_vanilla.mc_button_sdk(th, "bloodnet.drive.rank.${i}", label, true, marrow.rect(at, y, w, 14.0f32)) {
+            live.shift_rank(node, steps[i])
+        }
+        at = at + w + 1.0f32
+        if i == 2u64 {
+            let shown: str = "${rank}"
+            ui_text("bloodnet.drive.rank.now", shown, (x + 107.0f32 - ui_text_w(shown) * 0.5f32).floor(), y + 3.0f32, UI_TEXT)
+            at = x + 136.0f32
+        }
+    }
+    let hint: str = if !live.grid.graph.online(node) {
+        "Offline. Point at the Drive to read why."
+    } else {
+        "Priority: higher fills first, empties last."
+    }
+    ui_text("bloodnet.drive.hint", ui_fit(hint, 214.0f32), x, y + 17.0f32, UI_DIM)
+    draw_note(live, x, oy + 108.0f32, DRIVE_W - 16.0f32)
+    let (slot, pick): (i32, marrow.SlotAction) = kit_vanilla.mc_player_inventory_sdk(th, x + 26.0f32, y + 29.0f32, live.show_slots(live.inv))
+    if slot >= 0i32 && !(pick is .None) {
+        ask(mut live, ACT_CELL_IN, slot.to_u64())
+    }
+}

@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "FGF",
+    "GEG",
+    "FLF"
+  ],
+  "key": {
+    "F": "bloodnet:filament",
+    "G": "minecraft:glass_pane",
+    "E": "minecraft:item_frame",
+    "L": "bloodnet:circuit_sensor"
+  },
+  "result": {
+    "id": "bloodnet:storage_monitor",
+    "count": 1
+  }
+}

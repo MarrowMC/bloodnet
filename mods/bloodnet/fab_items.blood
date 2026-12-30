@@ -1,0 +1,28 @@
+namespace bloodnet
+
+// The items of chip making. Their names, icons and tooltips for the game are in tools/fab_data.py and
+// tools/art/chips.py, which gen_assets.py writes out.
+
+/// Every item of chip making, in the order they are made. The Logic Circuit was the Processor once and still has
+/// that item's path, so what players have stays what it is.
+pub fn fab_items() -> Vec<ItemRow> {
+    let out: Vec<ItemRow> = Vec.new<ItemRow>()
+    for (path, label) in [
+        ("silicon", "Silicon"), ("silicon_boule", "Silicon Boule"), ("silicon_wafer", "Silicon Wafer"), ("etchant", "Etchant"),
+        ("chip_carrier", "Chip Carrier"), ("blank_mask", "Blank Mask"),
+        ("mask_logic", "Logic Mask"), ("mask_memory", "Memory Mask"), ("mask_routing", "Routing Mask"), ("mask_interface", "Interface Mask"),
+        ("mask_power", "Power Mask"), ("mask_sensor", "Sensor Mask"),
+        ("die_logic", "Logic Die"), ("die_memory", "Memory Die"), ("die_routing", "Routing Die"), ("die_interface", "Interface Die"),
+        ("die_power", "Power Die"), ("die_sensor", "Sensor Die"),
+        ("lattice", "Logic Circuit"), ("circuit_memory", "Memory Circuit"), ("circuit_routing", "Routing Circuit"), ("circuit_interface", "Interface Circuit"),
+        ("circuit_power", "Power Circuit"), ("circuit_sensor", "Sensor Circuit"),
+        ("optics_projection", "Projection Optics"), ("quartz_wafer", "Quartz Wafer"), ("mask_radio", "Radio Mask"),
+        ("die_radio", "Radio Die"), ("die_dense_memory", "Dense Memory Die"), ("die_processor", "Advanced Processor Die"),
+        ("circuit_radio", "Radio Circuit"), ("circuit_dense_memory", "Dense Memory"), ("circuit_processor", "Advanced Processor"),
+    ] {
+        // A line holds one mask of a design and one set of optics.
+        let single: bool = path.starts_with("mask_") || path.starts_with("optics_")
+        out.push(ItemRow { path: path.clone(), label: label.clone(), stack: if single { 1u16 } else { 64u16 } })
+    }
+    out
+}

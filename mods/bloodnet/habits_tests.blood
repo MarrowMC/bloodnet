@@ -1,0 +1,62 @@
+namespace bloodnet
+
+test "each player's choices are their own and outlive a restart" {
+    let g: Grid = Grid.new()
+    let a: u64 = g.habit_of((1u64, 2u64))
+    let b: u64 = g.habit_of((1u64, 3u64))
+    assert a != b && g.habit_of((1u64, 2u64)) == a
+    g.habits[b] = Habit { sort: SortBy.Mod, turned: true, show: Show.Craftable, sorts: Sorts.Fluids, tall: Tall.Full, ..g.habits[b] }
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    let first: u64 = back.habit_of((1u64, 2u64))
+    let second: u64 = back.habit_of((1u64, 3u64))
+    assert back.habits.len() == 2u64
+    assert back.habits[first] == Habit.new((1u64, 2u64))
+    assert back.habits[second] == g.habits[b]
+}
+
+test "a button steps through every choice and back again" {
+    let s: SortBy = SortBy.Amount
+    assert s.next(false) == SortBy.Name && s.next(true) == SortBy.Mod
+    assert s.next(false).next(false).next(false) == s && s.next(false).next(true) == s
+    assert Show.Both.next(false) == Show.Stored && Show.Both.next(true) == Show.Craftable
+    assert Roster.Listed.next(false) == Roster.Roomy && Roster.Listed.next(true) == Roster.All
+    assert Sorts.Both.next(false) == Sorts.Items && Sorts.Both.next(true) == Sorts.Fluids
+}
+
+test "the height button skips heights that look the same in this window" {
+    // Room for five rows: Normal, Tall and Full are all five rows high.
+    assert Tall.Normal.rows(3u64, 5u64) == 5u64 && Tall.Full.rows(3u64, 5u64) == 5u64
+    assert Tall.Normal.next(false, 3u64, 5u64) == Tall.Short
+    assert Tall.Short.next(false, 3u64, 5u64) == Tall.Normal
+    // Room for twelve: all four differ.
+    assert Tall.Normal.next(false, 3u64, 12u64) == Tall.Tall
+    assert Tall.Tall.next(false, 3u64, 12u64) == Tall.Full
+    assert Tall.Full.rows(3u64, 12u64) == 12u64
+    // A screen that needs five rows in a window that has just these.
+    assert Tall.Normal.next(false, 5u64, 5u64) == Tall.Normal
+    // Too small a window still gets the rows a screen cannot do without.
+    assert Tall.Full.rows(5u64, 2u64) == 5u64
+}
+
+test "the settings and the search text are kept, and a save from before them reads as usual" {
+    let g: Grid = Grid.new()
+    let a: u64 = g.habit_of((1u64, 2u64))
+    let b: u64 = g.habit_of((1u64, 3u64))
+    assert g.habits[a].options == Options { pins: true, tells: true, clears: false, remembers: true, focuses: false }
+    g.habits[a].options = Options { pins: false, tells: false, clears: true, remembers: false, focuses: true }
+    g.habits[a].roster = Roster.All
+    g.habits[b].roster = Roster.Roomy
+    g.searches[b] = "@create größe"
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    assert back.habits == g.habits && back.searches == g.searches
+    // What was saved for one player before there were settings.
+    let old: Vec<u8> = Vec.new<u8>()
+    let new: Vec<u8> = g.put_habits()
+    old.push(21u8)
+    for i in 1u64..22u64 {
+        old.push(new[i])
+    }
+    let h: Grid = Grid.new()
+    assert h.get_habits(old) == .Some(true)
+    assert h.habits.len() == 1u64 && h.habits[0u64].options == Options.new() && h.searches == [""]
+}

@@ -1,0 +1,13 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "misc",
+  "ingredients": [
+    "bloodnet:storage_monitor",
+    "bloodnet:intake",
+    "bloodnet:outlet"
+  ],
+  "result": {
+    "id": "bloodnet:conversion_monitor",
+    "count": 1
+  }
+}

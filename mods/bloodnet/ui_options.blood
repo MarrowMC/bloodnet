@@ -1,0 +1,97 @@
+namespace bloodnet
+
+// The settings window of the Terminals: choices a player makes once, for every Terminal they open.
+// Here is also what happens around a Terminal that opens or closes because of them.
+
+priv const OPT_W: f32 = 236.0f32
+priv const OPT_H: f32 = 164.0f32
+/// From one choice to the next.
+priv const OPT_STEP: f32 = 27.0f32
+
+/// True for the screens with the settings window, which all have a search box of their own.
+pub fn Screen.is_terminal(s: Screen) -> bool {
+    s.has_hand() || s == Screen.PatternIndex
+}
+
+/// Gets a Terminal ready that opens for the player whose choices are `live.habit`.
+pub fn Live.enter_terminal(mut live: Live) {
+    let h: Habit = live.liking()
+    live.query = if h.options.remembers { live.grid.searches[live.habit].clone() } else { "" }
+    live.craft.roomy.clear()
+    live.focus = h.options.focuses && live.screen.is_terminal()
+}
+
+/// Does what is left to do when the open screen closes.
+pub fn Live.leave_terminal(mut live: Live) {
+    let first: Screen = if live.craft.back.is_empty() { live.screen } else { live.craft.back[0u64] }
+    if !first.has_hand() || live.habit >= live.grid.habits.len() {
+        return
+    }
+    let h: Habit = live.liking()
+    if live.grid.wanted_seen(h.who, live.stock.pins) {
+        live.dirty = true
+    }
+    if h.options.clears && first == Screen.PatternDesk {
+        live.craft.clear_draft()
+    }
+    if h.options.clears && first == Screen.CraftDesk {
+        live.craft.clear_table()
+    }
+}
+
+/// Keeps the search text `s` of the player at the open screen for the next time.
+pub fn Live.remember_search(mut live: Live, s: str) {
+    if live.liking().options.remembers && live.habit < live.grid.searches.len() {
+        live.grid.searches[live.habit] = s.clone()
+        live.dirty = true
+    }
+}
+
+/// Puts the cursor into the text field `id` of a screen that was just opened, if the player wants
+/// it there.
+pub fn Live.start_in(mut live: Live, id: str) needs { marrow.Ui } {
+    if live.focus {
+        live.focus = false
+        marrow.Ui.set_focus(marrow.channel_hash(id))
+    }
+}
+
+/// A text field without a frame of its own. While the cursor is in one, letters are no keys.
+pub fn Live.field(mut live: Live, id: str, value: str, hint: str, most_bytes: u32, r: marrow.Rect) -> marrow.InputResult needs { marrow.Ui } {
+    let edit: marrow.InputResult = marrow.Ui.text_edit(id, value, hint, most_bytes, r, marrow.EDIT_FLAG_BORDERLESS)
+    live.writing = live.writing || edit.focused
+    edit
+}
+
+/// One choice with a line that explains it. Returns what it is now.
+priv fn draw_choice(th: kit_vanilla.VanillaTheme, id: str, label: str, more: str, on: bool, x: f32, y: f32) -> bool needs { marrow.Ui } {
+    let now: bool = kit_vanilla.mc_checkbox_sdk(th, id, "", on, x, y)
+    let hit: marrow.Rect = marrow.rect(x + 18.0f32, y - 2.0f32, OPT_W - 34.0f32, 20.0f32)
+    let words: marrow.Interaction = marrow.Ui.sense("${id}.words", marrow.UiRole.Button, label, hit)
+    if words.hovered {
+        marrow.Ui.capture_mouse()
+    }
+    ui_text("${id}.label", label, x + 22.0f32, y - 1.0f32, UI_TEXT)
+    ui_text("${id}.more", ui_fit(more, OPT_W - 38.0f32), x + 22.0f32, y + 9.0f32, UI_DIM)
+    if words.clicked { !on } else { now }
+}
+
+/// Draws the settings window.
+pub fn draw_options(mut live: Live) needs { marrow.Ui } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let (ox, oy): (f32, f32) = ui_frame(th, "bloodnet.options", "Terminal settings", OPT_W, OPT_H)
+    draw_back(mut live, th, ox + OPT_W - 8.0f32, oy + 3.0f32)
+    let x: f32 = ox + 8.0f32
+    let y: f32 = oy + 25.0f32
+    let h: Habit = live.liking()
+    let old: Options = h.options
+    h.options.pins = draw_choice(th, "bloodnet.options.pins", "Ordered items on top", "What you had crafted gets its own row.", old.pins, x, y)
+    h.options.tells = draw_choice(th, "bloodnet.options.tells", "Crafting messages", "When a job of yours is done or fails.", old.tells, x, y + OPT_STEP)
+    h.options.remembers = draw_choice(th, "bloodnet.options.remembers", "Remember the search", "Open with what you typed last.", old.remembers, x, y + OPT_STEP * 2.0f32)
+    h.options.focuses = draw_choice(th, "bloodnet.options.focuses", "Start in the search box", "Open ready for typing.", old.focuses, x, y + OPT_STEP * 3.0f32)
+    h.options.clears = draw_choice(th, "bloodnet.options.clears", "Clear the grid on closing", "Empties crafting and pattern squares.", old.clears, x, y + OPT_STEP * 4.0f32)
+    live.like(h)
+    if h.options.remembers != old.remembers {
+        live.grid.searches[live.habit] = if h.options.remembers { live.query.clone() } else { "" }
+    }
+}

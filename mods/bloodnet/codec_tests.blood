@@ -1,0 +1,121 @@
+namespace bloodnet
+
+priv fn cp(x: i32, z: i32) -> Pos {
+    Pos.at(-1i32, x, 70i32, z)
+}
+
+test "a world survives a save and load" {
+    let g: Grid = Grid.new()
+    let _: bool = g.place(cp(0i32, 0i32), Kind.Heart)
+    let _: bool = g.place(cp(1i32, 0i32), Kind.Vein)
+    let _: bool = g.place(cp(2i32, 0i32), Kind.Drive)
+    let _: bool = g.place(cp(1i32, 0i32).on(FACE_SOUTH), Kind.Outlet)
+    let _: bool = g.place(cp(1i32, 0i32).on(FACE_UP), Kind.Monitor)
+    let _: bool = g.place(cp(-40i32, 5i32), Kind.Burner)
+    let _: bool = g.recast(cp(1i32, 0i32), Kind.Vein, 14u8)
+    let outlet: u64 = g.graph.find(cp(1i32, 0i32).on(FACE_SOUTH)) ?? NONE
+    assert g.graph.nodes[outlet].bus.set(2u64, 777u64) == 2u64
+    assert g.graph.nodes[outlet].bus.set(8u64, 999u64) == 8u64
+    let drive: u64 = g.graph.find(cp(2i32, 0i32)) ?? NONE
+    let full: u64 = g.new_cell(2u8, Stuff.Items)
+    let tank: u64 = g.new_cell(1u8, Stuff.Fluids)
+    let loose: u64 = g.new_cell(3u8, Stuff.Items)
+    let _: u64 = g.slot_put(drive, 4u64, full)
+    let _: u64 = g.slot_put(drive, 9u64, tank)
+    g.set_rank(drive, -3i32)
+    g.cells[0u64].program = Program.of_items([777u64, 888u64])
+    g.cells[0u64].void = true
+    g.cells[2u64].program.entries.push(Entry.named(By.Tag, "c:ingots"))
+    g.cells[2u64].program.entries.push(Entry.named(By.Mod, "create"))
+    g.cells[2u64].even = true
+    g.cells[2u64].fuzzy = true
+    g.fluids.insert(999u64, true)
+    let main: u64 = g.graph.nets[g.graph.nodes[drive].net].state
+    let _: u64 = g.charge(main, 5000u64 * MILLI)
+    let _: Receipt = g.store(main, 777u64, 900u64)
+    let _: Receipt = g.store(main, 888u64, 5u64)
+    let _: Receipt = g.store(main, 999u64, 2500u64)
+    g.states[main].ledger.set_rule(Rule { limit: 2000u64, keep: 32u64, overflow: Overflow.Void, item: 777u64 })
+    g.states[main].ledger.default_limit = 640u64
+    let burner: u64 = g.graph.find(cp(-40i32, 5i32)) ?? NONE
+    let _: u64 = g.fuel_add(burner, marrow.channel_hash("minecraft:coal"), 7u64)
+    let board: u64 = g.board_of.lookup(cp(1i32, 0i32).on(FACE_UP)) ?? NONE
+    let _: bool = g.boards[board].add(Widget { gauge: Gauge.Stock, look: Look.Chart, item: 777u64 })
+    g.note_stack(777u64, 16u64)
+    g.note_stack(777u64, 9u64)
+    g.note_stack(888u64, 640u64)
+
+    let energy: u64 = g.states[main].energy
+    let bytes: Vec<u8> = g.encode()
+    // Saving leaves the running world as it was.
+    assert g.states[main].energy == energy
+    let .Some(back) = Grid.decode(bytes) else { assert false; return }
+    assert back.stack_size(777u64) == 16u64
+    assert back.stack_size(888u64) == STACK_CEILING
+    assert back.stack_size(999u64) == 1u64
+    assert back.graph.nodes.len() == 6u64
+    assert back.graph.nets.len() == 2u64
+    let d2: u64 = back.graph.find(cp(2i32, 0i32)) ?? NONE
+    let at: u64 = back.graph.nets[back.graph.nodes[d2].net].state
+    assert back.states[at].energy == energy
+    assert back.states[at].ledger.count(777u64) == 900u64
+    assert back.states[at].ledger.count(888u64) == 5u64
+    assert back.states[at].ledger.count(999u64) == 2500u64
+    assert back.states[at].ledger.cells == 2u64
+    assert back.states[at].ledger.default_limit == 640u64
+    let .Some(rule) = back.states[at].ledger.rule(777u64) else { assert false; return }
+    assert rule.limit == 2000u64 && rule.keep == 32u64
+    assert rule.overflow == Overflow.Void
+    assert back.graph.nodes[d2].slots[4u64] == full && back.graph.nodes[d2].slots[9u64] == tank
+    assert back.graph.nodes[d2].rank == -3i32
+    assert back.cells.len() == 3u64 && back.next_cell == 4u64
+    assert back.cells[0u64].program.entries.len() == 2u64 && back.cells[0u64].accepts(888u64) && !back.cells[0u64].accepts(5u64)
+    assert back.cells[0u64].void && !back.cells[0u64].deny && !back.cells[0u64].even
+    assert back.cells[2u64].even && back.cells[2u64].fuzzy
+    assert back.cells[2u64].program.entries[0u64].by == By.Tag && back.cells[2u64].program.entries[0u64].name == "c:ingots"
+    assert back.cells[2u64].program.entries[1u64].key == marrow.channel_hash("create")
+    // The tag cannot be looked up yet, so the cell takes nothing for now.
+    assert !back.cells[2u64].accepts(777u64)
+    let .Some(kept) = back.cell_of.lookup(loose) else { assert false; return }
+    assert back.cells[kept].tier == 3u8
+    let node: u64 = back.graph.find(cp(1i32, 0i32).on(FACE_SOUTH)) ?? NONE
+    assert back.graph.nodes[node].bus.list[2u64] == 777u64 && back.graph.nodes[node].bus.list[8u64] == 999u64
+    assert back.stuff_of(999u64) == Stuff.Fluids && back.stuff_of(777u64) == Stuff.Items
+    let wire: u64 = back.graph.find(cp(1i32, 0i32)) ?? NONE
+    assert back.graph.nodes[wire].tint == 14u8
+    let b2: u64 = back.graph.find(cp(-40i32, 5i32)) ?? NONE
+    assert back.graph.nodes[b2].fuel_count == 7u64
+    let b3: u64 = back.board_of.lookup(cp(1i32, 0i32).on(FACE_UP)) ?? NONE
+    assert back.boards[b3].widgets.len() == 5u64
+    assert back.boards[b3].widgets[4u64] == Widget { gauge: Gauge.Stock, look: Look.Chart, item: 777u64 }
+    assert back.encode() == bytes
+}
+
+test "bytes that are not a save are turned down" {
+    assert Grid.decode([1u8, 2u8, 3u8]) is .None
+    let g: Grid = Grid.new()
+    let _: bool = g.place(cp(0i32, 0i32), Kind.Heart)
+    let bytes: Vec<u8> = g.encode()
+    let cut: Vec<u8> = bytes.slice(0u64, bytes.len() - 3u64)
+    assert Grid.decode(cut) is .None
+    bytes[4u64] = 9u8
+    assert Grid.decode(bytes) is .None
+}
+
+test "block ids match what the asset generator checked" {
+    let lowest: u64 = id_of(COVER_PATH)
+    for k in all_kinds() {
+        assert id_of(k.path()) > lowest
+        assert kind_of_hash(id_of(k.path())) == .Some(k)
+    }
+    for parts in 1u8..=PARTS_ALL {
+        for cable in [true, false] {
+            assert id_of(stand_in_path(parts, cable)) > lowest
+            assert kind_of_hash(id_of(stand_in_path(parts, cable))) is .None
+        }
+    }
+    assert lowest == 0x0951231a5c92f834u64
+    assert kind_of_hash(lowest) is .None
+    assert kind_of_hash(0u64) is .None
+    assert build_bloodnet_mcnt_clot().len() > 512u64
+}

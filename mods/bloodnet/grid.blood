@@ -1,0 +1,892 @@
+namespace bloodnet
+
+/// Server ticks in one second.
+pub const TICKS_PER_SECOND: u64 = 20u64
+
+/// A storage cell, or what a Storage Bus faces, that a network can use right now.
+@derive(Copy)
+pub struct Mount {
+    /// Index in `Grid.cells`, or `NONE` for a Storage Bus.
+    pub cell: u64
+    /// Index in `Grid.annexes`, or `NONE` for a cell.
+    pub annex: u64
+    /// Storage priority of the Drive it sits in, or of the Storage Bus.
+    pub rank: i32
+}
+
+/// What one network knows and remembers. Blocks carry the network's identity between them: when
+/// a network is cut in two, the larger piece, or the one with the Controller, keeps the records
+/// and the other starts with a copy of the plan.
+pub struct NetState {
+    /// Where the network's routes lead; names it in the event log.
+    pub root: Pos
+    /// False when no network uses this slot.
+    pub live: bool
+    /// The stock of all its cells and the plan for it.
+    pub ledger: Ledger
+    /// Its cells and Storage Buses, the first to be filled first.
+    pub mounts: Vec<Mount>
+    pub meter: Meter
+    /// True while the network is up; used to log the moment it changes.
+    pub was_online: bool
+    /// Energy stored, in thousandths of a BU like every energy figure.
+    pub energy: u64
+    /// Energy its blocks can hold between them.
+    pub energy_cap: u64
+    /// Energy its blocks use each tick just by being there.
+    pub draw: u64
+    /// True when a Creative Energy Cell keeps the network full.
+    pub endless: bool
+    /// True while the network has the energy to run.
+    pub powered: bool
+    /// The networks that share energy through Quartz Fibers, as indices in `Grid.states`; this
+    /// one comes first.
+    pub shared: Vec<u64>
+    /// Energy that came in and went out so far this tick.
+    pub made_now: u64
+    pub used_now: u64
+    /// Energy that came in and went out over the whole of the last tick.
+    pub made: u64
+    pub spent: u64
+}
+
+/// Every bloodnet block in the world and everything the networks hold.
+pub struct Grid {
+    pub graph: Graph
+    pub states: Vec<NetState>
+    /// Every storage cell there is, in a Drive or not.
+    pub cells: Vec<Cell>
+    pub cell_of: Map<u64, u64>
+    /// Id the next new cell gets.
+    pub next_cell: u64
+    /// Items that are fluids, by the same numbers items have.
+    pub fluids: Map<u64, bool>
+    /// Items with data of their own, which have numbers like any other.
+    pub specials: Specials
+    pub log: EventLog
+    pub watch: Watch
+    pub trace: Trace
+    pub boards: Vec<Board>
+    pub board_of: Map<Pos, u64>
+    /// The largest stack of each item ever seen in a slot, as `Stack { item, count }`.
+    pub sizes: Vec<Stack>
+    pub size_of: Map<u64, u64>
+    /// What the plates in front of cables look like.
+    pub facades: Facades
+    /// Server ticks since the world was loaded.
+    pub tick: u64
+    /// Furnace burn time of each item a Generator burns.
+    pub fuels: Map<u64, u64>
+    /// The data of stacks in tunnels, while an old save is being read.
+    pub pins: Vec<Pin>
+    /// What tunnel inputs left behind that were changed or taken away. Not saved.
+    pub remnants: Vec<Remnant>
+    /// True when networks run without energy. For tests; not saved.
+    pub free_power: bool
+    /// Autocrafting: patterns, CPUs and their jobs.
+    pub crafts: Crafts
+    /// Fabrication lines and Mask Writers.
+    pub fabs: Fabs
+    /// How each player likes the list in a Terminal.
+    pub habits: Vec<Habit>
+    /// The last search text of each of them, by the same index.
+    pub searches: Vec<str>
+    /// What they ordered and have not seen done yet, the oldest order first.
+    pub wanted: Vec<Wanted>
+    /// What wireless access and spatial storage remember.
+    pub reach: ReachData
+    /// What every Storage Bus knows of what it faces. Not saved.
+    pub annexes: Vec<Annex>
+    pub annex_of: Map<Pos, u64>
+    /// Every Interface, as an index in `Graph.nodes`, in the order they are served. Not saved.
+    pub shelves: Vec<u64>
+    /// The networks whose Storage Buses are reaching into another network right now, one after the
+    /// other, so that none is entered twice. Not saved.
+    pub chain: Vec<u64>
+    /// True while no container may be touched, because a piece of the world is being moved. Not saved.
+    pub still: bool
+    /// The sides that are open to hoppers and pipes, and the `graph.version` that is right for. Not
+    /// saved.
+    pub wharves: Vec<Wharf>
+    pub wharves_at: u64
+}
+
+/// An empty world.
+pub fn Grid.new() -> Grid {
+    Grid {
+        graph: Graph.new()
+        states: Vec.new<NetState>()
+        cells: Vec.new<Cell>()
+        cell_of: Map.new<u64, u64>()
+        next_cell: 1u64
+        fluids: Map.new<u64, bool>()
+        specials: Specials.new()
+        log: EventLog.new()
+        watch: Watch.new()
+        trace: Trace.new()
+        boards: Vec.new<Board>()
+        board_of: Map.new<Pos, u64>()
+        sizes: Vec.new<Stack>()
+        size_of: Map.new<u64, u64>()
+        facades: Facades.new()
+        tick: 0u64
+        fuels: fuel_table()
+        pins: Vec.new<Pin>()
+        remnants: Vec.new<Remnant>()
+        free_power: false
+        crafts: Crafts.new()
+        fabs: Fabs.new()
+        habits: Vec.new<Habit>()
+        searches: Vec.new<str>()
+        wanted: Vec.new<Wanted>()
+        reach: ReachData.new()
+        annexes: Vec.new<Annex>()
+        annex_of: Map.new<Pos, u64>()
+        shelves: Vec.new<u64>()
+        chain: Vec.new<u64>()
+        still: false
+        wharves: Vec.new<Wharf>()
+        wharves_at: NONE
+    }
+}
+
+/// An empty world whose networks run without energy, for tests that are not about power.
+pub fn Grid.unmetered() -> Grid {
+    let g: Grid = Grid.new()
+    g.free_power = true
+    g
+}
+
+/// The largest stack the game can hold in one slot, whatever the item.
+pub const STACK_CEILING: u64 = 99u64
+
+/// Remembers that a stack of `amount` of `item` was seen in a real slot.
+///
+/// Nothing tells a mod how many of an item fit in one slot, and handing a player a stack that
+/// is too large can lose it when the world is saved. So bloodnet only ever builds stacks as
+/// large as one the game itself has already made.
+pub fn Grid.note_stack(mut g: Grid, item: u64, amount: u64) {
+    if item == 0u64 || amount == 0u64 || g.specials.at.contains(item) {
+        return
+    }
+    let seen: u64 = least(amount, STACK_CEILING)
+    if g.size_of.lookup(item) is .Some(at) {
+        if seen > g.sizes[at].count {
+            g.sizes[at].count = seen
+        }
+        return
+    }
+    g.size_of.insert(item, g.sizes.len())
+    g.sizes.push(Stack { item, count: seen })
+}
+
+/// The largest stack of `item` that is known to be safe to put in one slot; 1 when never seen.
+pub fn Grid.stack_size(g: Grid, item: u64) -> u64 {
+    if g.specials.find(item) is .Some(at) {
+        return g.specials.list[at].facts.size
+    }
+    if g.crafts.sizes.lookup(item) is .Some(n) {
+        return n
+    }
+    if g.size_of.lookup(item) is .Some(at) { most(g.sizes[at].count, 1u64) } else { 1u64 }
+}
+
+/// Whether `item` is an item or a fluid.
+pub fn Grid.stuff_of(g: Grid, item: u64) -> Stuff {
+    if g.fluids.contains(item) { Stuff.Fluids } else { Stuff.Items }
+}
+
+/// Adds a line to the event log, under the network of the block at `pos`.
+pub fn Grid.note(mut g: Grid, kind: EventKind, pos: Pos, a: u64, b: u64) {
+    let net: u64 = if g.graph.find(pos) is .Some(node) { g.graph.nodes[node].home } else { NONE }
+    g.log.push(Event { tick: g.tick, kind, pos, a, b, net })
+}
+
+/// The records of a network that was just built.
+pub fn NetState.new(root: Pos) -> NetState {
+    NetState {
+        root
+        live: true
+        ledger: Ledger.new()
+        mounts: Vec.new<Mount>()
+        meter: Meter.new()
+        was_online: false
+        energy: 0u64
+        energy_cap: 0u64
+        draw: 0u64
+        endless: false
+        powered: false
+        shared: Vec.new<u64>()
+        made_now: 0u64
+        used_now: 0u64
+        made: 0u64
+        spent: 0u64
+    }
+}
+
+/// An unused set of records for a network at `root`.
+pub fn claim_state(mut g: Grid, root: Pos) -> u64 {
+    for i in 0u64..g.states.len() {
+        if !g.states[i].live {
+            g.states[i] = NetState.new(root)
+            g.log.forget(i)
+            return i
+        }
+    }
+    g.states.push(NetState.new(root))
+    g.states.len() - 1u64
+}
+
+/// A Controller counts for this many ordinary blocks when a cut network decides which piece
+/// keeps the records.
+priv const HEART_WEIGHT: u64 = 1048576u64
+
+/// One network's wish to keep a set of records.
+@derive(Copy)
+priv struct Bid {
+    pub net: u64
+    pub state: u64
+    pub weight: u64
+}
+
+/// Works out the networks again after blocks changed, and gives each one its records.
+pub fn Grid.rebuild(mut g: Grid) {
+    g.spread_energy()
+    g.relink()
+}
+
+/// `rebuild` without sharing the stored energy out to the blocks first: for when the blocks
+/// already hold it, as after loading a save or taking one of them away.
+pub fn Grid.relink(mut g: Grid) {
+    g.graph.rebuild()
+    g.facades.version += 1u64
+    let nets: u64 = g.graph.nets.len()
+    // Each block votes for the records of the network it was in.
+    let votes: Vec<Vec<Stack>> = Vec.new<Vec<Stack>>()
+    for _ in 0u64..nets {
+        votes.push(Vec.new<Stack>())
+    }
+    for i in 0u64..g.graph.nodes.len() {
+        let home: u64 = g.graph.nodes[i].home
+        let net: u64 = g.graph.nodes[i].net
+        if home == NONE || home >= g.states.len() || !g.states[home].live {
+            continue
+        }
+        let weight: u64 = if g.graph.nodes[i].kind == Kind.Heart { HEART_WEIGHT } else { 1u64 }
+        let at: u64 = loop (v: u64 = 0u64) {
+            if v >= votes[net].len() || votes[net][v].item == home {
+                break v
+            }
+            continue(v + 1u64)
+        }
+        if at == votes[net].len() {
+            votes[net].push(Stack { item: home, count: weight })
+        } else {
+            votes[net][at].count = votes[net][at].count + weight
+        }
+    }
+    let bids: Vec<Bid> = Vec.new<Bid>()
+    for n in 0u64..nets {
+        for v in votes[n] {
+            bids.push(Bid { net: n, state: v.item, weight: v.count })
+        }
+    }
+    bids.sort_by { (a: Bid, b: Bid) -> std.Ordering => if a.weight != b.weight { b.weight.cmp(a.weight) } else if a.net != b.net { a.net.cmp(b.net) } else { a.state.cmp(b.state) } }
+    let taken: Vec<bool> = Vec.filled<bool>(g.states.len(), false)
+    for b in bids {
+        if g.graph.nets[b.net].state == NONE && !taken[b.state] {
+            g.graph.nets[b.net].state = b.state
+            taken[b.state] = true
+        }
+    }
+    let known: u64 = taken.len()
+    for n in 0u64..nets {
+        let root: Pos = g.graph.nets[n].root_pos
+        if g.graph.nets[n].state == NONE {
+            let at: u64 = claim_state(mut g, root)
+            g.graph.nets[n].state = at
+            // A piece cut off a network starts with that network's plan and power.
+            for b in bids {
+                if b.net == n {
+                    let plan: Ledger = g.states[b.state].ledger.clone()
+                    g.states[at].ledger.adopt_plan(plan, true)
+                    g.states[at].powered = g.states[b.state].powered
+                    g.states[at].was_online = g.states[b.state].was_online
+                    break
+                }
+            }
+        } else {
+            // Networks that were joined: rules for items this one had none for come along.
+            let at: u64 = g.graph.nets[n].state
+            for v in votes[n] {
+                if v.item != at && v.item < known && !taken[v.item] {
+                    let plan: Ledger = g.states[v.item].ledger.clone()
+                    g.states[at].ledger.adopt_plan(plan, false)
+                }
+            }
+        }
+    }
+    let used: Vec<bool> = Vec.filled<bool>(g.states.len(), false)
+    for n in 0u64..nets {
+        used[g.graph.nets[n].state] = true
+    }
+    for i in 0u64..g.states.len() {
+        if !used[i] && g.states[i].live {
+            g.states[i] = NetState { live: false, ..NetState.new(g.states[i].root) }
+        }
+        g.states[i].energy = 0u64
+    }
+    for i in 0u64..g.graph.nodes.len() {
+        let at: u64 = g.graph.nets[g.graph.nodes[i].net].state
+        g.graph.nodes[i].home = at
+        g.states[at].energy = g.states[at].energy + g.graph.nodes[i].energy
+        g.graph.nodes[i].energy = 0u64
+    }
+    for n in 0u64..nets {
+        let at: u64 = g.graph.nets[n].state
+        let cap: u64 = g.graph.nets[n].energy_cap
+        g.states[at].root = g.graph.nets[n].root_pos
+        g.states[at].energy_cap = cap
+        g.states[at].endless = g.graph.nets[n].endless
+        g.states[at].energy = least(g.states[at].energy, cap)
+    }
+    g.relink_power()
+    g.remount()
+    for n in 0u64..nets {
+        g.track_online(n)
+    }
+    g.refit_crafts()
+    g.refit_fabs()
+}
+
+/// Logs the moment network `net` comes up or goes down. Networks without a Controller come and
+/// go with every cable placed, so only those with one are worth a line.
+pub fn Grid.track_online(mut g: Grid, net: u64) {
+    let at: u64 = g.graph.nets[net].state
+    let online: bool = g.graph.running(net)
+    if online == g.states[at].was_online {
+        return
+    }
+    g.states[at].was_online = online
+    if g.graph.nets[net].hearts > 0u64 {
+        let size: u64 = g.graph.nets[net].size
+        let root: Pos = g.graph.nets[net].root_pos
+        g.note(if online { EventKind.Online } else { EventKind.Offline }, root, size, 0u64)
+    }
+}
+
+/// Energy the cells in the Drive at `node` use each tick.
+pub fn Grid.cells_draw(g: Grid, node: u64) -> u64 {
+    let sum: u64 = 0u64
+    if g.graph.nodes[node].kind == Kind.Drive {
+        for id in g.graph.nodes[node].slots {
+            if id != 0u64 {
+                if g.cell_of.lookup(id) is .Some(cell) {
+                    sum = sum + g.cells[cell].draw()
+                }
+            }
+        }
+    }
+    sum
+}
+
+/// Energy the block at `node` uses each tick just by being there, with what is in it.
+pub fn Grid.own_draw(g: Grid, node: u64) -> u64 {
+    g.graph.tuning.used(g.graph.nodes[node].kind.spec().draw + g.graph.tuning.booster_draw(g.graph.nodes[node].boosters) + g.cells_draw(node))
+}
+
+/// Finds every network's cells and Storage Buses again, and adds up what they hold and what energy
+/// they use.
+pub fn Grid.remount(mut g: Grid) {
+    g.fit_annexes()
+    g.fit_shelves()
+    for i in 0u64..g.states.len() {
+        g.states[i].mounts.clear()
+        g.states[i].ledger.clear_stock()
+    }
+    for n in g.graph.nets {
+        g.states[n.state].draw = g.graph.tuning.used(n.draw)
+    }
+    for i in 0u64..g.graph.nodes.len() {
+        if g.graph.nodes[i].net == NONE {
+            continue
+        }
+        let home: u64 = g.graph.nets[g.graph.nodes[i].net].state
+        g.states[home].draw = g.states[home].draw + g.graph.tuning.used(g.cells_draw(i))
+        // What sits in a Drive without a channel is out of reach until it has one.
+        if !g.graph.nodes[i].fed {
+            continue
+        }
+        let at: u64 = g.graph.nets[g.graph.nodes[i].net].state
+        let rank: i32 = g.graph.nodes[i].rank
+        if g.graph.nodes[i].kind == Kind.StorageBus {
+            g.states[at].mounts.push(Mount { cell: NONE, annex: g.annex_of.lookup(g.graph.nodes[i].pos) ?? NONE, rank })
+        }
+        if g.graph.nodes[i].kind != Kind.Drive {
+            continue
+        }
+        for s in 0u64..g.graph.nodes[i].slots.len() {
+            let id: u64 = g.graph.nodes[i].slots[s]
+            if id == 0u64 {
+                continue
+            }
+            if g.cell_of.lookup(id) is .Some(cell) {
+                g.states[at].mounts.push(Mount { cell, annex: NONE, rank })
+            }
+        }
+    }
+    for i in 0u64..g.states.len() {
+        if g.states[i].mounts.is_empty() {
+            continue
+        }
+        g.states[i].mounts.sort_by { (a: Mount, b: Mount) -> std.Ordering => if a.rank != b.rank { b.rank.cmp(a.rank) } else if a.cell != b.cell { a.cell.cmp(b.cell) } else { a.annex.cmp(b.annex) } }
+        for m in 0u64..g.states[i].mounts.len() {
+            let cell: u64 = g.states[i].mounts[m].cell
+            if cell == NONE {
+                for st in g.annex_stock(g.states[i].mounts[m].annex) {
+                    g.states[i].ledger.add(st.item, st.count)
+                }
+                continue
+            }
+            for s in 0u64..g.cells[cell].stacks.len() {
+                let st: Stack = g.cells[cell].stacks[s]
+                g.states[i].ledger.add(st.item, st.count)
+            }
+        }
+        g.count_bytes(i)
+    }
+}
+
+/// Adds up the bytes of network `state`'s cells.
+priv fn Grid.count_bytes(mut g: Grid, state: u64) {
+    let capacity: u64 = 0u64
+    let used: u64 = 0u64
+    let cells: u64 = 0u64
+    for m in 0u64..g.states[state].mounts.len() {
+        let cell: u64 = g.states[state].mounts[m].cell
+        if cell == NONE {
+            continue
+        }
+        cells = cells + 1u64
+        capacity = capacity + g.cells[cell].bytes()
+        used = used + g.cells[cell].used()
+    }
+    g.states[state].ledger.capacity = capacity
+    g.states[state].ledger.used = used
+    g.states[state].ledger.cells = cells
+}
+
+/// Records a block or part placed at `pos` and reworks the networks. Returns false when it
+/// cannot go there.
+pub fn Grid.place(mut g: Grid, pos: Pos, kind: Kind) -> bool {
+    g.place_dyed(pos, Ware { kind, tint: TINT_PLAIN })
+}
+
+/// The same for a cable in one of the dyes.
+pub fn Grid.place_dyed(mut g: Grid, pos: Pos, ware: Ware) -> bool {
+    let kind: Kind = ware.kind
+    if !g.graph.add(pos, kind) {
+        return false
+    }
+    if kind.is_cable() {
+        let at: u64 = g.graph.nodes.len() - 1u64
+        g.graph.nodes[at].tint = ware.tint
+    }
+    if kind == Kind.Monitor {
+        g.board_of.insert(pos, g.boards.len())
+        g.boards.push(Board.standard())
+    }
+    g.note(EventKind.Placed, pos, kind.code().to_u64(), 0u64)
+    g.rebuild()
+    // Only now is it known which network the block joined.
+    if g.graph.find(pos) is .Some(node) {
+        g.log.claim(pos, g.graph.nodes[node].home)
+    }
+    true
+}
+
+/// Turns the cable or Hub at `pos` into another one, keeping its parts, and reworks the networks.
+pub fn Grid.recast(mut g: Grid, pos: Pos, kind: Kind, tint: u8) -> bool {
+    if !g.graph.recast(pos, kind, tint) {
+        return false
+    }
+    g.rebuild()
+    true
+}
+
+/// Forgets the block or part at `pos` and reworks the networks. Returns the kind that was there.
+/// The energy it held goes with it. A block with parts on it stays: take those off first.
+pub fn Grid.remove(mut g: Grid, pos: Pos) -> Option<Kind> {
+    g.spread_energy()
+    let net: u64 = NONE
+    if g.graph.find(pos) is .Some(at) {
+        net = g.graph.nodes[at].home
+        g.leave_end(at)
+        g.spill_depot(at)
+        g.spill_shelf(at)
+    }
+    let gone: Option<Kind> = g.graph.remove(pos)
+    if gone is .Some(kind) {
+        if kind == Kind.Monitor {
+            let _: Option<u64> = g.board_of.remove(pos)
+        }
+        g.log.push(Event { tick: g.tick, kind: EventKind.Removed, pos, a: kind.code().to_u64(), b: 0u64, net })
+    }
+    g.relink()
+    gone
+}
+
+/// Index in `states` of the working network the block at `pos` belongs to.
+pub fn Grid.state_at(g: Grid, pos: Pos) -> Option<u64> {
+    let .Some(node) = g.graph.find(pos) else { return .None }
+    if !g.graph.online(node) {
+        return .None
+    }
+    .Some(g.graph.nets[g.graph.nodes[node].net].state)
+}
+
+/// Makes a new empty cell and returns its id.
+pub fn Grid.new_cell(mut g: Grid, tier: u8, stuff: Stuff) -> u64 {
+    let id: u64 = g.next_cell
+    g.next_cell = id + 1u64
+    g.cell_of.insert(id, g.cells.len())
+    g.cells.push(Cell.new(id, tier, stuff))
+    id
+}
+
+/// Makes a new View Cell and returns its id. It shares its numbers with the storage cells.
+pub fn Grid.new_view(mut g: Grid) -> u64 {
+    let id: u64 = g.next_cell
+    g.next_cell = id + 1u64
+    g.cell_of.insert(id, g.cells.len())
+    g.cells.push(Cell.new_view(id))
+    id
+}
+
+/// Forgets the cell `id` and what is in it. It must not be in a Drive.
+pub fn Grid.drop_cell(mut g: Grid, id: u64) {
+    let .Some(at) = g.cell_of.remove(id) else { return }
+    let last: u64 = g.cells.len() - 1u64
+    if at != last {
+        let moved: u64 = g.cells[last].id
+        g.cells.swap(at, last)
+        g.cell_of.insert(moved, at)
+    }
+    g.cells.truncate(last)
+    g.remount()
+}
+
+priv fn in_slots(nodes: Vec<Node>, id: u64) -> bool {
+    for n in nodes {
+        for s in n.slots {
+            if s == id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Is the cell in a block somewhere, in the world or in a piece of it in a spatial cell?
+priv fn cell_in_use(g: Grid, id: u64) -> bool {
+    for p in g.reach.spatial.pieces {
+        if in_slots(p.crew.nodes, id) {
+            return true
+        }
+    }
+    in_slots(g.graph.nodes, id)
+}
+
+/// Index in `cells` of the cell in slot `slot` of the block at `node`.
+pub fn Grid.cell_at(g: Grid, node: u64, slot: u64) -> Option<u64> {
+    if slot >= g.graph.nodes[node].slots.len() {
+        return .None
+    }
+    g.cell_of.lookup(g.graph.nodes[node].slots[slot])
+}
+
+/// Puts the cell `id` into slot `slot` of the block at `node`. A cell that is already in a slot
+/// somewhere, because a creative player copied the item, goes in as a copy. Returns the id of
+/// the cell now in the slot, or 0 when the slot is taken or there is no such cell.
+pub fn Grid.slot_put(mut g: Grid, node: u64, slot: u64, id: u64) -> u64 {
+    if slot >= g.graph.nodes[node].slots.len() || g.graph.nodes[node].slots[slot] != 0u64 {
+        return 0u64
+    }
+    let .Some(from) = g.cell_of.lookup(id) else { return 0u64 }
+    let used: u64 = id
+    if cell_in_use(g, id) {
+        used = g.next_cell
+        g.next_cell = used + 1u64
+        let copy: Cell = g.cells[from].clone()
+        copy.id = used
+        g.cell_of.insert(used, g.cells.len())
+        g.cells.push(move copy)
+    }
+    g.graph.nodes[node].slots[slot] = used
+    g.remount()
+    used
+}
+
+/// Takes the cell out of slot `slot` of the block at `node` and returns its id, or 0.
+pub fn Grid.slot_take(mut g: Grid, node: u64, slot: u64) -> u64 {
+    if slot >= g.graph.nodes[node].slots.len() {
+        return 0u64
+    }
+    let id: u64 = g.graph.nodes[node].slots[slot]
+    if id != 0u64 {
+        g.graph.nodes[node].slots[slot] = 0u64
+        g.remount()
+    }
+    id
+}
+
+/// Changes the storage priority of the block at `node`.
+pub fn Grid.set_rank(mut g: Grid, node: u64, rank: i32) {
+    g.graph.nodes[node].rank = rank
+    g.remount()
+}
+
+/// Starts a server tick: records the last tick's traffic, clears the per-tick counters and, once
+/// a second, closes a sample of every history.
+pub fn Grid.begin_tick(mut g: Grid) {
+    g.tick = g.tick + 1u64
+    for n in 0u64..g.graph.nets.len() {
+        let root: u64 = g.graph.nets[n].root
+        let at: u64 = g.graph.nets[n].state
+        g.states[at].meter.note_flow(g.graph.nodes[root].passed)
+    }
+    for i in 0u64..g.states.len() {
+        let made: u64 = g.states[i].made_now
+        let spent: u64 = g.states[i].used_now
+        g.states[i].made = made
+        g.states[i].spent = spent
+        g.states[i].meter.note_power(made, spent)
+        g.states[i].made_now = 0u64
+        g.states[i].used_now = 0u64
+    }
+    g.graph.begin_tick()
+    if g.tick % TICKS_PER_SECOND == 0u64 {
+        for i in 0u64..g.states.len() {
+            if g.states[i].live {
+                g.states[i].roll()
+            }
+        }
+    }
+    g.keep_watch()
+}
+
+/// Closes one second of the network's histories.
+priv fn NetState.roll(mut s: NetState) {
+    s.meter.roll(s.ledger, s.energy)
+}
+
+/// How many more of `item` network `state` would store right now: what its cells have room for, and
+/// its Storage Buses as far as they were asked, up to what the plan allows, and what its crafting
+/// CPUs wait for.
+pub fn Grid.room_for(g: Grid, state: u64, item: u64) -> u64 {
+    let stuff: Stuff = g.stuff_of(item)
+    let loaded: bool = g.is_loaded_cell(item)
+    let room: u64 = 0u64
+    for m in g.states[state].mounts {
+        if m.cell == NONE {
+            room = room + g.annex_room(m.annex, item)
+        } else if g.cells[m.cell].stuff == stuff && !loaded {
+            room = room + g.cells[m.cell].room(item)
+        }
+    }
+    least(room, g.states[state].ledger.allowed(item)) + g.parts_due(state, item)
+}
+
+/// Puts up to `amount` of `item` into the cells and Storage Buses: the highest priority first, and
+/// within one priority those that already hold it or are set to it.
+pub fn Grid.fill(mut g: Grid, state: u64, item: u64, amount: u64) -> u64 {
+    let stuff: Stuff = g.stuff_of(item)
+    let loaded: bool = g.is_loaded_cell(item)
+    let left: u64 = amount
+    let count: u64 = g.states[state].mounts.len()
+    let from: u64 = 0u64
+    while from < count && left > 0u64 {
+        let rank: i32 = g.states[state].mounts[from].rank
+        let end: u64 = from
+        while end < count && g.states[state].mounts[end].rank == rank {
+            end = end + 1u64
+        }
+        for pass in 0u64..2u64 {
+            for m in from..end {
+                let cell: u64 = g.states[state].mounts[m].cell
+                if cell == NONE {
+                    let k: u64 = g.states[state].mounts[m].annex
+                    if left > 0u64 && g.annex_prefers(k, item) == (pass == 0u64) {
+                        left = left - g.annex_put(k, item, left)
+                    }
+                    continue
+                }
+                if left == 0u64 || loaded || g.cells[cell].stuff != stuff || g.cells[cell].prefers(item) != (pass == 0u64) {
+                    continue
+                }
+                let put: u64 = g.cells[cell].insert(item, left)
+                left = left - put
+                g.trace_cell(cell, item, put, false)
+            }
+        }
+        from = end
+    }
+    let stored: u64 = amount - left
+    g.states[state].ledger.add(item, stored)
+    g.count_bytes(state)
+    stored
+}
+
+/// Puts `amount` of `item` into network `state`. What a crafting CPU waits for goes to the CPU.
+pub fn Grid.store(mut g: Grid, state: u64, item: u64, amount: u64) -> Receipt {
+    let r: Receipt = g.store_free(state, item, amount)
+    g.pay_moved(state, item, r.stored + r.voided)
+    r
+}
+
+/// The same when another network pays for the way.
+pub fn Grid.store_free(mut g: Grid, state: u64, item: u64, amount: u64) -> Receipt {
+    let kept: u64 = g.keep_parts(state, item, amount)
+    let stored: u64 = kept + g.fill(state, item, least(amount - kept, g.states[state].ledger.allowed(item)))
+    let rest: u64 = amount - stored
+    let voided: u64 = if g.states[state].ledger.voids(item) { rest } else { voided_by_cells(g, state, item, rest) }
+    let refused: u64 = rest - voided
+    g.count_done(state, item, stored - kept + voided)
+    // What a crafting CPU kept for a job did not go into storage.
+    g.states[state].meter.note_in(item, stored - kept, g.units(item, stored - kept))
+    if voided > 0u64 {
+        g.states[state].meter.note_void(voided)
+        let root: Pos = g.states[state].root
+        g.note(EventKind.Voided, root, item, voided)
+    }
+    if refused > 0u64 {
+        g.states[state].meter.note_refused(refused)
+    }
+    Receipt { stored, voided, refused }
+}
+
+/// All of `rest` when a cell set to `item`, or a Storage Bus that takes it, is also set to destroy
+/// what does not fit.
+priv fn voided_by_cells(g: Grid, state: u64, item: u64, rest: u64) -> u64 {
+    if rest == 0u64 {
+        return 0u64
+    }
+    for m in g.states[state].mounts {
+        if if m.cell == NONE { g.annex_voids(m.annex, item) } else { g.cells[m.cell].void && g.cells[m.cell].accepts(item) } {
+            return rest
+        }
+    }
+    0u64
+}
+
+/// Takes up to `amount` of `item` out of the cells and out of what Storage Buses have fetched, from
+/// the lowest priority first.
+pub fn Grid.take(mut g: Grid, state: u64, item: u64, amount: u64, automated: bool) -> u64 {
+    let taken: u64 = g.take_free(state, item, amount, automated)
+    g.pay_moved(state, item, taken)
+    taken
+}
+
+/// The same when another network pays for the way.
+pub fn Grid.take_free(mut g: Grid, state: u64, item: u64, amount: u64, automated: bool) -> u64 {
+    let want: u64 = least(amount, g.states[state].ledger.available(item, automated))
+    let left: u64 = want
+    let at: u64 = g.states[state].mounts.len()
+    while at > 0u64 && left > 0u64 {
+        at = at - 1u64
+        let cell: u64 = g.states[state].mounts[at].cell
+        if cell == NONE {
+            left = left - g.annex_take(g.states[state].mounts[at].annex, item, left)
+            continue
+        }
+        let got: u64 = g.cells[cell].extract(item, left)
+        left = left - got
+        g.trace_cell(cell, item, got, true)
+    }
+    let taken: u64 = want - left
+    if taken > 0u64 {
+        g.states[state].ledger.sub(item, taken)
+        g.count_bytes(state)
+        g.states[state].meter.note_out(item, taken, g.units(item, taken))
+    }
+    taken
+}
+
+/// Puts `amount` of `item` back that was just taken out and could not be delivered. It goes in
+/// even past what a cell has room for, because it must not be lost. Returns what no cell could
+/// take at all, which happens only when the network has none left.
+pub fn Grid.restore(mut g: Grid, state: u64, item: u64, amount: u64) -> u64 {
+    let left: u64 = amount - g.fill(state, item, amount)
+    if left == 0u64 {
+        return 0u64
+    }
+    let stuff: Stuff = g.stuff_of(item)
+    for m in 0u64..g.states[state].mounts.len() {
+        let cell: u64 = g.states[state].mounts[m].cell
+        if cell != NONE && g.cells[cell].stuff == stuff {
+            g.cells[cell].force(item, left)
+            g.states[state].ledger.add(item, left)
+            g.count_bytes(state)
+            return 0u64
+        }
+    }
+    if g.annex_force(state, item, left) {
+        g.states[state].ledger.add(item, left)
+        return 0u64
+    }
+    left
+}
+
+/// How many of `amount` of `item` network `state` takes in: what there is room for, or
+/// everything when the excess is destroyed anyway.
+pub fn Grid.welcome(g: Grid, state: u64, item: u64, amount: u64) -> u64 {
+    if g.is_loaded_cell(item) {
+        // It goes into no cell, but into a chest.
+        return least(amount, g.room_for(state, item))
+    }
+    let voids: bool = g.states[state].ledger.voids(item) || voided_by_cells(g, state, item, 1u64) > 0u64
+    if voids { amount } else { least(amount, g.room_for(state, item)) }
+}
+
+/// How many of `item` the device at `node` could send to storage right now: what is welcome
+/// there, and no more than the network has the energy to move.
+pub fn Grid.intake_want(g: Grid, node: u64, item: u64, amount: u64) -> u64 {
+    if !g.graph.online(node) {
+        return 0u64
+    }
+    let at: u64 = g.graph.nets[g.graph.nodes[node].net].state
+    g.afford(at, item, g.welcome(at, item, amount))
+}
+
+/// Someone hands `amount` of `item`, an item or a fluid, to the device at `node`. Storage room and
+/// energy limit how much goes in.
+pub fn Grid.deposit(mut g: Grid, node: u64, item: u64, amount: u64) -> Receipt {
+    let want: u64 = g.intake_want(node, item, amount)
+    if want == 0u64 {
+        return Receipt { stored: 0u64, voided: 0u64, refused: amount }
+    }
+    let at: u64 = g.graph.nets[g.graph.nodes[node].net].state
+    let r: Receipt = g.store(at, item, want)
+    g.graph.note_passed(node, g.units(item, r.stored + r.voided))
+    g.trace_device(node, item, r.stored + r.voided, false)
+    Receipt { stored: r.stored, voided: r.voided, refused: amount - r.stored - r.voided }
+}
+
+/// A player asks the device at `node` for `amount` of `item`. Returns how many came out.
+pub fn Grid.withdraw(mut g: Grid, node: u64, item: u64, amount: u64) -> u64 {
+    g.pull(node, item, amount, false)
+}
+
+/// Takes up to `amount` of `item` out of the network through the device at `node`. A device that
+/// works on its own, `automated`, leaves the stock the storage plan keeps back.
+pub fn Grid.pull(mut g: Grid, node: u64, item: u64, amount: u64, automated: bool) -> u64 {
+    if !g.graph.online(node) {
+        return 0u64
+    }
+    let at: u64 = g.graph.nets[g.graph.nodes[node].net].state
+    let want: u64 = g.afford(at, item, least(amount, g.states[at].ledger.available(item, automated)))
+    let taken: u64 = g.take(at, item, want, automated)
+    g.graph.note_passed(node, g.units(item, taken))
+    g.trace_device(node, item, taken, true)
+    taken
+}

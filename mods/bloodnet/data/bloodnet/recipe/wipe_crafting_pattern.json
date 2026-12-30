@@ -1,0 +1,11 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "misc",
+  "ingredients": [
+    "bloodnet:crafting_pattern"
+  ],
+  "result": {
+    "id": "bloodnet:blank_pattern",
+    "count": 1
+  }
+}

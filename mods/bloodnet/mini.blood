@@ -1,0 +1,115 @@
+namespace bloodnet
+
+// The small picture of a piece in a spatial cell: every block as one coloured cube, or for a
+// large piece every few blocks as one. It is made once, when the piece is lifted, and shown in
+// the Spatial IO Port, on its screen and where the piece is about to land.
+
+/// Most cubes along one side of the picture.
+pub const MINI_SIDE: i32 = 24i32
+
+/// A small picture of a box of blocks.
+pub struct Mini {
+    /// Cubes along each side. Position and dimension are left at nought.
+    pub size: Bounds
+    /// How many blocks one cube stands for, along each side.
+    pub scale: i32
+    /// One number for each cube in the order of `Bounds.index`: 0 for nothing, else the colour as
+    /// `RRGGBB` with the number of its `Bulk` above it.
+    pub cubes: Runs
+}
+
+/// A piece of the picture: a row of `len` equal cubes along x.
+@derive(Copy)
+pub struct Bar {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub len: i32
+    pub bulk: Bulk
+    /// Colour as `RRGGBB`.
+    pub rgb: u32
+}
+
+/// The number of a `Bulk` in `Mini.cubes`.
+pub fn bulk_code(b: Bulk) -> u32 {
+    match b {
+        .Air => 0u32,
+        .Cube => 1u32,
+        .Half => 2u32,
+        .Flat => 3u32,
+        .Thin => 4u32,
+        .Small => 5u32,
+        .Liquid => 6u32,
+        .Refused => 1u32,
+    }
+}
+
+/// The `Bulk` with that number.
+pub fn bulk_from(code: u32) -> Bulk {
+    match code {
+        0u32 => Bulk.Air,
+        2u32 => Bulk.Half,
+        3u32 => Bulk.Flat,
+        4u32 => Bulk.Thin,
+        5u32 => Bulk.Small,
+        6u32 => Bulk.Liquid,
+        _ => Bulk.Cube,
+    }
+}
+
+/// How many blocks one cube of the picture of a box this size stands for.
+pub fn mini_scale(size: Bounds) -> i32 {
+    let n: i32 = (size.longest() + MINI_SIDE - 1i32) / MINI_SIDE
+    if n < 1i32 { 1i32 } else { n }
+}
+
+/// An empty picture.
+pub fn Mini.none() -> Mini {
+    Mini { size: Bounds.none(), scale: 1i32, cubes: Runs.new() }
+}
+
+/// The cubes after `turn` quarter turns, in the order of `Bounds.index` for the turned size.
+pub fn Mini.turned_cubes(m: Mini, turn: u8) -> Vec<u32> {
+    let flat: Vec<u32> = m.cubes.unpack()
+    let size: Bounds = m.size.turned(turn)
+    let cubes: Vec<u32> = Vec.filled<u32>(flat.len(), 0u32)
+    for i in 0u64..flat.len() {
+        let (x, y, z): (i32, i32, i32) = m.size.spot(i)
+        let (a, b): (i32, i32) = m.size.turn_spot(turn, x, z)
+        cubes[size.index(a, y, b)] = flat[i]
+    }
+    cubes
+}
+
+/// The visible part of the picture after `turn` quarter turns, as few pieces.
+pub fn Mini.bars(m: Mini, turn: u8) -> Vec<Bar> {
+    let size: Bounds = m.size.turned(turn)
+    let cubes: Vec<u32> = m.turned_cubes(turn)
+    let out: Vec<Bar> = Vec.new<Bar>()
+    for i in 0u64..cubes.len() {
+        let code: u32 = cubes[i]
+        if code == 0u32 {
+            continue
+        }
+        let (x, y, z): (i32, i32, i32) = size.spot(i)
+        let shows: bool = false
+        for face in 0u8..6u8 {
+            let to: Pos = Pos.at(0i32, x, y, z).step(face)
+            shows = shows || !size.has(to) || cubes[size.index(to.x, to.y, to.z)] >> 24u32 != 1u32
+        }
+        if !shows {
+            continue
+        }
+        let last: u64 = out.len()
+        if last > 0u64 {
+            let b: Bar = out[last - 1u64]
+            let rgb: u32 = code & 0xFF_FFFFu32
+            if b.y == y && b.z == z && b.x + b.len == x && b.rgb == rgb && b.bulk == bulk_from(code >> 24u32) && !(b.bulk is .Thin | .Small) {
+                out[last - 1u64].len = b.len + 1i32
+                continue
+            }
+        }
+        out.push(Bar { x, y, z, len: 1i32, bulk: bulk_from(code >> 24u32), rgb: code & 0xFF_FFFFu32 })
+    }
+    out
+}

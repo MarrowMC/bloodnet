@@ -1,0 +1,535 @@
+namespace bloodnet
+
+// Pattern Providers and Assemblers. A Provider holds patterns. When a CPU wants one carried out,
+// the Provider hands the ingredients to an Assembler beside it, or puts them into a machine or
+// chest beside it. What comes back goes into the network, where the CPU picks it up.
+
+/// Pattern slots of a Provider.
+pub const CARD_SLOTS: u64 = 9u64
+/// The highest priority a Provider can have, and the lowest with a minus.
+pub const PROVIDER_RANK_LIMIT: i32 = 9999i32
+/// Ticks one craft takes in an Assembler with no Acceleration Card, with one, and so on up to five.
+priv const BENCH_TICKS: [u64; 6] = [10u64, 8u64, 6u64, 5u64, 4u64, 2u64]
+/// Energy for one craft, in thousandths of a BU, times the ticks of `BENCH_TICKS` it takes: 100 BU without
+/// cards and 500 with five.
+priv const BENCH_ENERGY: u64 = 1000u64 * MILLI
+
+/// When a Provider hands out nothing.
+@derive(Copy, Eq)
+pub enum Lock {
+    Never,
+    /// While its block has a redstone signal.
+    WhileOn,
+    /// While its block has none.
+    WhileOff,
+    /// After each craft, until the redstone signal comes on.
+    UntilPulse,
+    /// After each craft, until the first result of its pattern has come back.
+    UntilResult,
+}
+
+/// What a Provider waits for since the last craft it handed out.
+@derive(Copy, Eq)
+pub enum Hold {
+    Nothing,
+    /// The redstone signal coming on.
+    Signal,
+    /// This many of this item.
+    Back(u64, u64),
+}
+
+/// The locks, in the order a player goes through them. Their place here is their number in the save.
+pub fn all_locks() -> Vec<Lock> {
+    [Lock.Never, Lock.WhileOn, Lock.WhileOff, Lock.UntilPulse, Lock.UntilResult]
+}
+
+/// Number of the lock in the save.
+pub fn Lock.code(l: Lock) -> u8 {
+    match l {
+        .Never => 0u8,
+        .WhileOn => 1u8,
+        .WhileOff => 2u8,
+        .UntilPulse => 3u8,
+        .UntilResult => 4u8,
+    }
+}
+
+/// The lock saved as `code`; `Never` for a number that is none.
+pub fn Lock.from_code(code: u8) -> Lock {
+    for l in all_locks() {
+        if l.code() == code {
+            return l
+        }
+    }
+    Lock.Never
+}
+
+/// The lock in a few words.
+pub fn Lock.text(l: Lock) -> str {
+    match l {
+        .Never => "never",
+        .WhileOn => "while redstone is on",
+        .WhileOff => "while redstone is off",
+        .UntilPulse => "until a redstone pulse",
+        .UntilResult => "until the result is back",
+    }
+}
+
+/// Ingredients on their way into the block at one side of a Provider.
+@derive(Copy)
+pub struct Parcel {
+    pub face: u8
+    pub item: u64
+    pub count: u64
+}
+
+/// What a Pattern Provider holds and how it is set.
+pub struct Supply {
+    pub pos: Pos
+    /// Ids of the patterns in its slots; 0 is an empty slot.
+    pub cards: Vec<u64>
+    /// Hand over nothing while the machine still has ingredients in it.
+    pub blocking: bool
+    /// Show it in the Pattern Access Terminal.
+    pub listed: bool
+    pub lock: Lock
+    pub hold: Hold
+    /// Whether its block had a redstone signal when it last looked. Not saved: a signal that is on when
+    /// the world is opened did not just come on.
+    pub signal: Option<bool>
+    /// The side to try first next time, so that several machines take turns.
+    pub turn: u8
+    /// Ingredients of the last craft that a machine did not take yet.
+    pub out: Vec<Parcel>
+    /// Results that wait for room in the network.
+    pub back: Bag
+}
+
+/// What an Assembler is working on.
+pub struct Assembler {
+    pub pos: Pos
+    /// The pattern being crafted for a Provider, or 0.
+    pub pattern: u64
+    pub batch: Vec<Stack>
+    /// The Provider that gets the result.
+    pub giver: Pos
+    /// Ticks of work done so far, of `Node.bench_ticks`.
+    pub work: u64
+    /// The pattern in its own slot, or 0. With one it works alone.
+    pub card: u64
+    /// The item in each of its squares for that, or 0.
+    pub squares: [u64; 9]
+    /// What it made, and what it has no use for, until something beside it takes it.
+    pub out: Vec<Stack>
+    /// When it next tries to hand that on. Not saved.
+    pub rest: u64
+}
+
+/// A pattern item without a block to hold it, to be dropped into the world.
+@derive(Copy)
+pub struct LooseCard {
+    pub pos: Pos
+    pub pattern: u64
+}
+
+/// The block at one side of a Provider as it is this tick.
+pub struct Dock {
+    /// The Provider, and its side.
+    pub pos: Pos
+    pub face: u8
+    /// How many of each item it would take if nothing else came. Only asked for ingredients.
+    pub fits: Bag
+    /// Empty slots.
+    pub blanks: u64
+    /// Room left on stacks that are there already.
+    pub room: Bag
+    /// What is inside.
+    pub held: Bag
+    /// The machine of chip making this is, as `Grid.fab_head` has it. Several docks can lead into one line.
+    pub fab: u64 = NONE
+}
+
+/// A Provider with empty slots.
+pub fn Supply.new(pos: Pos) -> Supply {
+    Supply {
+        pos
+        cards: Vec.filled<u64>(CARD_SLOTS, 0u64)
+        blocking: false
+        listed: true
+        lock: Lock.Never
+        hold: Hold.Nothing
+        signal: .None
+        turn: 0u8
+        out: Vec.new<Parcel>()
+        back: Bag.new()
+    }
+}
+
+/// True while the Provider hands out nothing because of its lock.
+pub fn Supply.is_locked(s: Supply) -> bool {
+    let on: bool = s.signal == .Some(true)
+    match s.lock {
+        .WhileOn => on,
+        .WhileOff => !on,
+        .Never | .UntilPulse | .UntilResult => s.hold != Hold.Nothing,
+    }
+}
+
+/// Sets the lock. Whatever the Provider was waiting for is forgotten, and so is the signal it knew of.
+pub fn Supply.set_lock(mut s: Supply, lock: Lock) {
+    s.lock = lock
+    s.signal = .None
+    s.hold = Hold.Nothing
+}
+
+/// Locks the Provider if it is set to, now that it has handed out a craft that first of all makes
+/// `result`.
+pub fn Supply.handed_out(mut s: Supply, result: Stack) {
+    s.hold = match s.lock {
+        .UntilPulse => Hold.Signal,
+        .UntilResult => Hold.Back(result.item, result.count),
+        .Never | .WhileOn | .WhileOff => Hold.Nothing,
+    }
+}
+
+/// Tells the Provider whether its block has a redstone signal. A pulse is a signal that was off when it last
+/// looked and is on now. Returns true when it waited for one.
+pub fn Supply.hear(mut s: Supply, on: bool) -> bool {
+    let pulse: bool = on && s.signal == .Some(false)
+    s.signal = .Some(on)
+    let freed: bool = pulse && s.hold == Hold.Signal
+    if freed {
+        s.hold = Hold.Nothing
+    }
+    freed
+}
+
+/// Tells the Provider that `count` of `item` came back. Returns how many of them it waited for.
+pub fn Supply.came_back(mut s: Supply, item: u64, count: u64) -> u64 {
+    let .Back(want, left) = s.hold else { return 0u64 }
+    if want != item || count == 0u64 {
+        return 0u64
+    }
+    s.hold = if count >= left { Hold.Nothing } else { Hold.Back(want, left - count) }
+    least(count, left)
+}
+
+/// Tells the Providers that a Provider or an Import Bus took `count` of `item` out of the block at `there`. It is
+/// a result for those that send into that block, whatever took it: another Provider or an Import
+/// Bus on the same machine does as well. `by` is the Provider that took it, or `NONE`. It comes
+/// first, and it may also find its result in a block it does not send into.
+pub fn Grid.result_out(mut g: Grid, there: Pos, item: u64, count: u64, by: u64) {
+    let left: u64 = count
+    let order: Vec<u64> = if by == NONE { Vec.new<u64>() } else { [by] }
+    for s in 0u64..g.crafts.supplies.len() {
+        if s != by {
+            order.push(s)
+        }
+    }
+    for s in order {
+        if left == 0u64 {
+            return
+        }
+        if !(g.crafts.supplies[s].hold is .Back(_, _)) {
+            continue
+        }
+        let here: Pos = g.crafts.supplies[s].pos.block()
+        for face in g.sides_of(s) {
+            if g.one_machine(here.step(face), there) {
+                left = left - g.crafts.supplies[s].came_back(item, left)
+            }
+        }
+    }
+    if by != NONE {
+        let _: u64 = g.crafts.supplies[by].came_back(item, left)
+    }
+}
+
+/// The sides Provider `s` hands ingredients out on: the one it sits on for a part, the one a player
+/// chose for a block, or else all six.
+pub fn Grid.sides_of(g: Grid, s: u64) -> Vec<u8> {
+    let pos: Pos = g.crafts.supplies[s].pos
+    if pos.is_part() {
+        return [pos.side]
+    }
+    if g.graph.find(pos) is .Some(node) {
+        if g.graph.nodes[node].front < SIDE_WHOLE {
+            return [g.graph.nodes[node].front]
+        }
+    }
+    [0u8, 1u8, 2u8, 3u8, 4u8, 5u8]
+}
+
+/// The sides it takes results back from.
+pub fn Supply.returns(s: Supply) -> Vec<u8> {
+    if s.pos.is_part() { [s.pos.side] } else { [0u8, 1u8, 2u8, 3u8, 4u8, 5u8] }
+}
+
+/// An idle Assembler.
+pub fn Assembler.new(pos: Pos) -> Assembler {
+    Assembler { pos, pattern: 0u64, batch: Vec.new<Stack>(), giver: pos, work: 0u64, card: 0u64, squares: [0u64; 9], out: Vec.new<Stack>(), rest: 0u64 }
+}
+
+/// Index in `Crafts.supplies` of the Provider at `pos`.
+pub fn Crafts.supply_at(c: Crafts, pos: Pos) -> Option<u64> {
+    c.supply_of.lookup(pos)
+}
+
+/// Index in `Crafts.benches` of the Assembler at `pos`.
+pub fn Crafts.bench_at(c: Crafts, pos: Pos) -> Option<u64> {
+    c.bench_of.lookup(pos)
+}
+
+/// Gives every Provider and Assembler its records, after blocks changed. What a block that is
+/// gone still held is dropped where it stood.
+pub fn Grid.refit_supplies(mut g: Grid) {
+    let old: Vec<Supply> = g.crafts.supplies.clone()
+    let supplies: Vec<Supply> = Vec.new<Supply>()
+    let supply_of: Map<Pos, u64> = Map.new<Pos, u64>()
+    for s in old {
+        if (g.kind_at(s.pos) ?? Kind.Hub).is_provider() {
+            supply_of.insert(s.pos, supplies.len())
+            supplies.push(s.clone())
+            continue
+        }
+        for id in s.cards {
+            if id != 0u64 {
+                g.crafts.loose.push(LooseCard { pos: s.pos, pattern: id })
+            }
+        }
+        for p in s.out {
+            g.crafts.spill.push(Spill { pos: s.pos, item: p.item, count: p.count })
+        }
+        for st in s.back.stacks {
+            if g.stuff_of(st.item) == Stuff.Fluids {
+                continue
+            }
+            g.crafts.spill.push(Spill { pos: s.pos, item: st.item, count: st.count })
+        }
+    }
+    let was: Vec<Assembler> = g.crafts.benches.clone()
+    let benches: Vec<Assembler> = Vec.new<Assembler>()
+    let bench_of: Map<Pos, u64> = Map.new<Pos, u64>()
+    for b in was {
+        if g.kind_at(b.pos) == .Some(Kind.Workcell) {
+            bench_of.insert(b.pos, benches.len())
+            benches.push(b.clone())
+            continue
+        }
+        for list in [b.batch.clone(), b.things()] {
+            for st in list {
+                g.crafts.spill.push(Spill { pos: b.pos, item: st.item, count: st.count })
+            }
+        }
+        if b.card != 0u64 {
+            g.crafts.loose.push(LooseCard { pos: b.pos, pattern: b.card })
+        }
+    }
+    for n in g.graph.nodes {
+        if n.kind.is_provider() && !supply_of.contains(n.pos) {
+            supply_of.insert(n.pos, supplies.len())
+            supplies.push(Supply.new(n.pos))
+        } else if n.kind == Kind.Workcell && !bench_of.contains(n.pos) {
+            bench_of.insert(n.pos, benches.len())
+            benches.push(Assembler.new(n.pos))
+        }
+    }
+    g.crafts.supplies = move supplies
+    g.crafts.supply_of = move supply_of
+    g.crafts.benches = move benches
+    g.crafts.bench_of = move bench_of
+}
+
+/// The kind of block or part at `pos`.
+pub fn Grid.kind_at(g: Grid, pos: Pos) -> Option<Kind> {
+    if g.graph.find(pos) is .Some(at) { .Some(g.graph.nodes[at].kind) } else { .None }
+}
+
+/// True when the whole of `batch` fits.
+pub fn Dock.accepts(d: Dock, batch: Vec<Stack>, sizes: Map<u64, u64>) -> bool {
+    let slots: u64 = 0u64
+    for b in batch {
+        if d.fits.count(b.item) < b.count {
+            return false
+        }
+        let size: u64 = stack_max(sizes, b.item)
+        slots = slots + (minus(b.count, d.room.count(b.item)) + size - 1u64) / size
+    }
+    slots <= d.blanks
+}
+
+/// Notes that `batch` goes in, so that the next batch of this tick finds the room it left.
+pub fn Dock.put(mut d: Dock, batch: Vec<Stack>, sizes: Map<u64, u64>) {
+    for b in batch {
+        d.held.add(b.item, b.count)
+        let _: u64 = d.fits.sub(b.item, b.count)
+        let over: u64 = b.count - d.room.sub(b.item, b.count)
+        if over > 0u64 {
+            let size: u64 = stack_max(sizes, b.item)
+            let slots: u64 = (over + size - 1u64) / size
+            d.blanks = minus(d.blanks, slots)
+            d.room.add(b.item, slots * size - over)
+        }
+    }
+}
+
+/// How many of `item` fit in one slot, as far as the game's catalogue is known.
+pub fn stack_max(sizes: Map<u64, u64>, item: u64) -> u64 {
+    most(sizes.lookup(item) ?? 64u64, 1u64)
+}
+
+/// True when the block behind `d` holds an ingredient of any pattern of Provider `s`.
+priv fn Crafts.holds_ingredients(c: Crafts, s: u64, d: Dock) -> bool {
+    if d.held.is_empty() {
+        return false
+    }
+    for id in c.supplies[s].cards {
+        if c.book.find(id) is .Some(at) {
+            for l in c.book.all[at].inputs {
+                if d.held.count(l.item) > 0u64 {
+                    return true
+                }
+                for o in l.others {
+                    if d.held.count(o) > 0u64 {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Asks Provider `s` to have one craft of the pattern at `at` in the book done with `batch`.
+/// Returns false when nothing beside it can take it now; the batch is then still the caller's.
+pub fn Grid.hand_out(mut g: Grid, s: u64, at: u64, batch: Vec<Stack>, mut docks: Vec<Dock>) -> bool {
+    if !g.crafts.supplies[s].out.is_empty() || g.crafts.supplies[s].is_locked() {
+        return false
+    }
+    let here: Pos = g.crafts.supplies[s].pos
+    let turn: u8 = g.crafts.supplies[s].turn
+    let sides: Vec<u8> = g.sides_of(s)
+    let result: Stack = g.crafts.book.all[at].outputs[0u64]
+    for i in 0u8..6u8 {
+        let face: u8 = (turn + i) % 6u8
+        if !sides.contains(face) {
+            continue
+        }
+        if g.crafts.book.all[at].assembled() {
+            let .Some(b) = g.crafts.bench_of.lookup(here.step(face)) else { continue }
+            if !g.crafts.benches[b].is_free() {
+                continue
+            }
+            let id: u64 = g.crafts.book.all[at].id
+            g.crafts.benches[b].pattern = id
+            g.crafts.benches[b].batch = batch.clone()
+            g.crafts.benches[b].giver = here
+            g.crafts.benches[b].work = 0u64
+            g.crafts.supplies[s].turn = (face + 1u8) % 6u8
+            g.crafts.supplies[s].handed_out(result)
+            return true
+        }
+        for d in 0u64..docks.len() {
+            if docks[d].pos != here || docks[d].face != face {
+                continue
+            }
+            if g.crafts.supplies[s].blocking && g.crafts.holds_ingredients(s, docks[d]) {
+                continue
+            }
+            if !docks[d].accepts(batch, g.crafts.sizes) {
+                continue
+            }
+            for e in 0u64..docks.len() {
+                if e == d || (docks[d].fab != NONE && docks[e].fab == docks[d].fab) {
+                    docks[e].put(batch, g.crafts.sizes)
+                }
+            }
+            for b in batch {
+                g.crafts.supplies[s].out.push(Parcel { face, item: b.item, count: b.count })
+            }
+            g.crafts.supplies[s].turn = (face + 1u8) % 6u8
+            g.crafts.supplies[s].handed_out(result)
+            return true
+        }
+    }
+    false
+}
+
+/// The entry of `BENCH_TICKS` for the Acceleration Cards in an Assembler.
+priv fn Node.bench_pace(n: Node) -> u64 {
+    BENCH_TICKS[least(n.upgrades.count(Upgrade.Speed), BENCH_TICKS.len() - 1u64)]
+}
+
+/// Ticks an Assembler needs for one craft. The settings say how many that is without cards, and with cards
+/// it is as much less as in `BENCH_TICKS`, in whole ticks.
+pub fn Node.bench_ticks(n: Node, t: Tuning) -> u64 {
+    let usual: u64 = BENCH_TICKS[0u64] * MILLI
+    most((n.bench_pace() * t.bench + usual - 1u64) / usual, 1u64)
+}
+
+/// Energy one craft takes. It goes by the cards alone, whatever the settings say about the ticks.
+pub fn Node.bench_energy(n: Node, t: Tuning) -> u64 {
+    t.used(BENCH_ENERGY / n.bench_pace())
+}
+
+/// One tick of work of the Assembler at `b`, if its network has the energy for it. Without that nothing
+/// happens. Returns true when it finishes a craft.
+pub fn Grid.bench_step(mut g: Grid, b: u64) -> bool {
+    let .Some(state) = g.state_at(g.crafts.benches[b].pos) else { return false }
+    let .Some(node) = g.graph.find(g.crafts.benches[b].pos) else { return false }
+    let ticks: u64 = g.graph.nodes[node].bench_ticks(g.graph.tuning)
+    // With cards put in halfway it may have worked longer than it needs now. The last tick is still to do.
+    let work: u64 = least(g.crafts.benches[b].work, ticks - 1u64)
+    if !g.pay(state, step_cost(g.graph.nodes[node].bench_energy(g.graph.tuning), work, ticks)) {
+        return false
+    }
+    g.crafts.benches[b].work = work + 1u64
+    work + 1u64 == ticks
+}
+
+/// One tick of work in every Assembler. A finished craft goes back to the Provider it came from.
+pub fn Grid.run_benches(mut g: Grid) {
+    for b in 0u64..g.crafts.benches.len() {
+        let id: u64 = g.crafts.benches[b].pattern
+        if id == 0u64 {
+            g.work_alone(b)
+            continue
+        }
+        let .Some(at) = g.crafts.book.find(id) else { continue }
+        if !g.bench_step(b) {
+            continue
+        }
+        let made: Vec<Stack> = g.crafts.book.all[at].outputs.clone()
+        let giver: Pos = g.crafts.benches[b].giver
+        let here: Pos = g.crafts.benches[b].pos
+        for st in made {
+            if g.crafts.supply_of.lookup(giver) is .Some(s) {
+                g.crafts.supplies[s].back.add(st.item, st.count)
+                let _: u64 = g.crafts.supplies[s].came_back(st.item, st.count)
+            } else {
+                g.crafts.spill.push(Spill { pos: here, item: st.item, count: st.count })
+            }
+        }
+        g.crafts.benches[b].pattern = 0u64
+        g.crafts.benches[b].batch.clear()
+        g.crafts.benches[b].work = 0u64
+    }
+}
+
+/// Moves the results that wait in the Providers into the network, as far as it has room.
+pub fn Grid.run_returns(mut g: Grid) {
+    for s in 0u64..g.crafts.supplies.len() {
+        if g.crafts.supplies[s].back.is_empty() {
+            continue
+        }
+        let .Some(state) = g.state_at(g.crafts.supplies[s].pos) else { continue }
+        let waiting: Vec<Stack> = g.crafts.supplies[s].back.stacks.clone()
+        for st in waiting {
+            let fits: u64 = g.welcome(state, st.item, st.count)
+            if fits > 0u64 {
+                let r: Receipt = g.store(state, st.item, fits)
+                let _: u64 = g.crafts.supplies[s].back.sub(st.item, r.stored + r.voided)
+            }
+        }
+    }
+}

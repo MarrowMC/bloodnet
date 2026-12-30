@@ -1,0 +1,455 @@
+namespace bloodnet
+
+// The game's own recipes, as Marrow hands them over once a world is loaded: crafting table,
+// stonecutter and smithing table. Each slot of a recipe lists the items that fit, tags already spelled out.
+//
+// Marrow gives them as one block of numbers ("MRC2"), in tables one after another: recipes, their
+// slots, the items that fit each slot, results, and the shapes of shaped recipes. It says
+// neither what stays behind in the grid nor what data the result carries.
+
+priv const BOOK_MAGIC: u32 = 0x3243_524Du32
+priv const BOOK_HEADER: u64 = 64u64
+priv const BOOK_RECIPE: u64 = 56u64
+priv const BOOK_SLOT: u64 = 8u64
+priv const BOOK_ITEM: u64 = 16u64
+priv const BOOK_RESULT: u64 = 16u64
+priv const BOOK_SHAPE: u64 = 40u64
+/// Slots of a smithing table.
+pub const SMITH_SLOTS: u64 = 3u64
+priv const NO_SLOT: u32 = 0xFFFF_FFFFu32
+// Marrow's numbers for where a recipe is made; "loose" is a crafting recipe without a shape.
+priv const KIND_SHAPED: u8 = 0u8
+priv const KIND_LOOSE: u8 = 1u8
+priv const KIND_CUTTING: u8 = 6u8
+priv const KIND_SMITHING: u8 = 7u8
+priv const NAMES_MAGIC: u32 = 0x5441_4356u32
+
+/// One recipe.
+pub struct Recipe {
+    /// Width and height of a shaped recipe; 0 for one without a shape.
+    pub wide: u64
+    pub high: u64
+    /// What fits in each slot. A shaped recipe has one entry for each square, row by row, and an
+    /// empty square an empty list.
+    pub slots: Vec<Vec<u64>>
+    pub gives: Stack
+}
+
+/// The recipes of this world.
+pub struct Cookbook {
+    /// True once they were read.
+    pub ready: bool
+    pub crafting: Vec<Recipe>
+    pub cutting: Vec<Recipe>
+    /// Always three slots: the template, what is worked on, and what is added.
+    pub smithing: Vec<Recipe>
+}
+
+/// No recipes yet.
+pub fn Cookbook.new() -> Cookbook {
+    Cookbook { ready: false, crafting: Vec.new<Recipe>(), cutting: Vec.new<Recipe>(), smithing: Vec.new<Recipe>() }
+}
+
+priv fn u32_at(raw: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(raw, at).to_u64()
+}
+
+/// Where the tables of Marrow's block begin, and how many entries they have.
+@derive(Copy, Eq)
+priv struct BookMap {
+    pub recipes: u64
+    pub slots: u64
+    pub items: u64
+    pub results: u64
+    pub shapes: u64
+    pub slot_at: u64
+    pub item_at: u64
+    pub result_at: u64
+    pub shape_at: u64
+}
+
+/// The tables of `raw`, or nothing when it is not a whole block of recipes.
+priv fn BookMap.of(raw: [u8]) -> Option<BookMap> {
+    if raw.len() < BOOK_HEADER || std.bytes.load_u32_le(raw, 0u64) != BOOK_MAGIC || u32_at(raw, 4u64) != 2u64 {
+        return .None
+    }
+    let recipes: u64 = u32_at(raw, 8u64)
+    let slots: u64 = u32_at(raw, 12u64)
+    let items: u64 = u32_at(raw, 16u64)
+    let results: u64 = u32_at(raw, 20u64)
+    let shapes: u64 = u32_at(raw, 24u64)
+    let slot_at: u64 = BOOK_HEADER + recipes * BOOK_RECIPE
+    let item_at: u64 = slot_at + slots * BOOK_SLOT
+    let result_at: u64 = item_at + items * BOOK_ITEM
+    let shape_at: u64 = result_at + results * BOOK_RESULT
+    if raw.len() < shape_at + shapes * BOOK_SHAPE {
+        return .None
+    }
+    .Some(BookMap { recipes, slots, items, results, shapes, slot_at, item_at, result_at, shape_at })
+}
+
+/// Where Marrow keeps the text of a recipe, if it does. That is so for all that the game does not know.
+@derive(Copy)
+pub struct BookText {
+    /// The hashes of its name and of its type.
+    pub id: u64
+    pub made: u64
+    /// Marrow's number for where it is made.
+    pub kind: u8
+    /// The bytes of its text in the block. The same number twice when it has none.
+    pub from: u64
+    pub to: u64
+}
+
+/// Every recipe in Marrow's block with the place of its text, or nothing when it is not a whole block.
+pub fn book_texts(raw: [u8]) -> Option<Vec<BookText>> {
+    let m: BookMap = BookMap.of(raw)?
+    // The texts are the last thing in it. The header says where they begin and how long they are.
+    let begin: u64 = u32_at(raw, 60u64)
+    let size: u64 = u32_at(raw, 44u64)
+    if u32_at(raw, 56u64) != BOOK_HEADER || begin < m.shape_at + m.shapes * BOOK_SHAPE || raw.len() < begin + size {
+        return .None
+    }
+    let out: Vec<BookText> = Vec.new<BookText>()
+    for i in 0u64..m.recipes {
+        let at: u64 = BOOK_HEADER + i * BOOK_RECIPE
+        let from: u64 = u32_at(raw, at + 40u64)
+        let len: u64 = u32_at(raw, at + 44u64)
+        let good: bool = from + len <= size
+        out.push(BookText {
+            id: std.bytes.load_u64_le(raw, at)
+            made: std.bytes.load_u64_le(raw, at + 8u64)
+            kind: raw[at + 48u64]
+            from: begin + (if good { from } else { 0u64 })
+            to: begin + (if good { from + len } else { 0u64 })
+        })
+    }
+    .Some(out)
+}
+
+/// Reads recipe `i`, or nothing when it does not add up.
+priv fn read_recipe(raw: [u8], m: BookMap, i: u64) -> Option<Recipe> {
+    let at: u64 = BOOK_HEADER + i * BOOK_RECIPE
+    let in_off: u64 = u32_at(raw, at + 16u64)
+    let in_len: u64 = raw[at + 49u64].to_u64()
+    let out_off: u64 = u32_at(raw, at + 20u64)
+    if out_off >= m.results || in_off + in_len > m.slots {
+        return .None
+    }
+    let lists: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    for s in 0u64..in_len {
+        let from: u64 = u32_at(raw, m.slot_at + (in_off + s) * BOOK_SLOT)
+        let count: u64 = std.bytes.load_u16_le(raw, m.slot_at + (in_off + s) * BOOK_SLOT + 4u64).to_u64()
+        let list: Vec<u64> = Vec.new<u64>()
+        for k in from..least(from + count, m.items) {
+            // Only plain items; a tag that was not spelled out or a stack with data is not.
+            if raw[m.item_at + k * BOOK_ITEM + 8u64] == 0u8 {
+                list.push(std.bytes.load_u64_le(raw, m.item_at + k * BOOK_ITEM))
+            }
+        }
+        lists.push(move list)
+    }
+    let gives: Stack = Stack {
+        item: std.bytes.load_u64_le(raw, m.result_at + out_off * BOOK_RESULT)
+        count: most(u32_at(raw, m.result_at + out_off * BOOK_RESULT + 8u64), 1u64)
+    }
+    if raw[at + 48u64] != KIND_SHAPED {
+        return .Some(Recipe { wide: 0u64, high: 0u64, slots: move lists, gives })
+    }
+    let shape: u64 = u32_at(raw, at + 24u64)
+    if shape >= m.shapes {
+        return .None
+    }
+    let form: u64 = m.shape_at + shape * BOOK_SHAPE
+    let wide: u64 = raw[form].to_u64()
+    let high: u64 = raw[form + 1u64].to_u64()
+    if wide == 0u64 || wide > 3u64 || high == 0u64 || high > 3u64 {
+        return .None
+    }
+    let squares: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    for c in 0u64..wide * high {
+        let s: u32 = std.bytes.load_u32_le(raw, form + 4u64 + c * 4u64)
+        if s == NO_SLOT || s.to_u64() >= lists.len() {
+            squares.push(Vec.new<u64>())
+        } else {
+            squares.push(lists[s.to_u64()].clone())
+        }
+    }
+    .Some(Recipe { wide, high, slots: move squares, gives })
+}
+
+/// Reads the recipes out of Marrow's block. Anything that does not add up is left out.
+pub fn Cookbook.read(raw: [u8]) -> Cookbook {
+    let book: Cookbook = Cookbook.new()
+    let .Some(m) = BookMap.of(raw) else { return book }
+    for i in 0u64..m.recipes {
+        let kind: u8 = raw[BOOK_HEADER + i * BOOK_RECIPE + 48u64]
+        if !(kind == KIND_SHAPED || kind == KIND_LOOSE || kind == KIND_CUTTING || kind == KIND_SMITHING) {
+            continue
+        }
+        let .Some(r) = read_recipe(raw, m, i) else { continue }
+        if kind == KIND_CUTTING {
+            book.cutting.push(move r)
+        } else if kind == KIND_SMITHING {
+            if r.slots.len() == SMITH_SLOTS {
+                book.smithing.push(move r)
+            }
+        } else {
+            book.crafting.push(move r)
+        }
+    }
+    book.ready = !book.crafting.is_empty()
+    book
+}
+
+/// The recipe with number `number` in Marrow's block, which is its place there, and where it is
+/// made: `.Processing` for anything but the crafting table, the stonecutter and the smithing table.
+pub fn recipe_numbered(raw: [u8], number: u64) -> Option<(PatternKind, Recipe)> {
+    let .Some(m) = BookMap.of(raw) else { return .None }
+    if number >= m.recipes {
+        return .None
+    }
+    let kind: u8 = raw[BOOK_HEADER + number * BOOK_RECIPE + 48u64]
+    let .Some(r) = read_recipe(raw, m, number) else { return .None }
+    if r.gives.item == 0u64 || r.slots.is_empty() || (kind == KIND_SMITHING && r.slots.len() != SMITH_SLOTS) {
+        return .None
+    }
+    let made: PatternKind = if kind == KIND_SHAPED || kind == KIND_LOOSE {
+        .Crafting
+    } else if kind == KIND_CUTTING {
+        .Stonecutting
+    } else if kind == KIND_SMITHING {
+        .Smithing
+    } else {
+        .Processing
+    }
+    .Some((made, r))
+}
+
+/// Reads how many of each item fit in one slot out of Marrow's item list ("VCAT").
+pub fn read_sizes(raw: [u8]) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new<u64, u64>()
+    if raw.len() < 16u64 || std.bytes.load_u32_le(raw, 0u64) != NAMES_MAGIC {
+        return out
+    }
+    let at: u64 = 16u64
+    for _ in 0u64..u32_at(raw, 8u64) {
+        if at + 20u64 > raw.len() {
+            break
+        }
+        let size: u64 = raw[at + 1u64].to_u64()
+        if raw[at] == 0u8 && size > 0u64 {
+            out.insert(std.bytes.load_u64_le(raw, at + 12u64), size)
+        }
+        let text: u64 = std.bytes.load_u16_le(raw, at + 2u64).to_u64() + std.bytes.load_u16_le(raw, at + 4u64).to_u64() + std.bytes.load_u16_le(raw, at + 6u64).to_u64()
+        at = at + 20u64 + text
+    }
+    out
+}
+
+/// What stays behind in the grid after `item` was used up in a craft; 0 for nothing.
+pub fn left_behind(item: u64) -> u64 {
+    for name in ["water_bucket", "lava_bucket", "milk_bucket"] {
+        if item == marrow.channel_hash("minecraft:${name}") {
+            return marrow.channel_hash("minecraft:bucket")
+        }
+    }
+    for name in ["honey_bottle", "dragon_breath"] {
+        if item == marrow.channel_hash("minecraft:${name}") {
+            return marrow.channel_hash("minecraft:glass_bottle")
+        }
+    }
+    0u64
+}
+
+/// For each square of a three by three grid, the slot of `r` it falls on, `NONE` for a square
+/// that has to be empty. Nothing when `r` has a shape that does not fit there.
+priv fn Recipe.lay_out(r: Recipe, dx: u64, dy: u64, mirrored: bool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>(GRID_SLOTS, NONE)
+    for y in 0u64..r.high {
+        for x in 0u64..r.wide {
+            let from: u64 = y * r.wide + (if mirrored { r.wide - 1u64 - x } else { x })
+            if !r.slots[from].is_empty() {
+                out[(y + dy) * 3u64 + x + dx] = from
+            }
+        }
+    }
+    out
+}
+
+/// Finds a slot for square `i` and those after it, trying every way round. For recipes without a
+/// shape, where one item can fit in several slots.
+priv fn place_from(r: Recipe, grid: Vec<u64>, i: u64, mut taken: Vec<bool>, mut plan: Vec<u64>) -> bool {
+    if i == GRID_SLOTS {
+        return true
+    }
+    if grid[i] == 0u64 {
+        return place_from(r, grid, i + 1u64, mut taken, mut plan)
+    }
+    for s in 0u64..r.slots.len() {
+        if !taken[s] && r.slots[s].contains(grid[i]) {
+            taken[s] = true
+            plan[i] = s
+            if place_from(r, grid, i + 1u64, mut taken, mut plan) {
+                return true
+            }
+            taken[s] = false
+            plan[i] = NONE
+        }
+    }
+    false
+}
+
+/// How the nine items in `grid` (0 is an empty square) make this recipe: the slot of the recipe
+/// each square stands for. Nothing when they do not.
+pub fn Recipe.fits(r: Recipe, grid: Vec<u64>) -> Option<Vec<u64>> {
+    let filled: u64 = 0u64
+    for item in grid {
+        filled = filled + (if item != 0u64 { 1u64 } else { 0u64 })
+    }
+    let needs: u64 = 0u64
+    for s in r.slots {
+        needs = needs + (if s.is_empty() { 0u64 } else { 1u64 })
+    }
+    if filled != needs || filled == 0u64 {
+        return .None
+    }
+    if r.wide == 0u64 {
+        let plan: Vec<u64> = Vec.filled<u64>(GRID_SLOTS, NONE)
+        let taken: Vec<bool> = Vec.filled<bool>(r.slots.len(), false)
+        return if place_from(r, grid, 0u64, mut taken, mut plan) { .Some(move plan) } else { .None }
+    }
+    for dy in 0u64..4u64 - r.high {
+        for dx in 0u64..4u64 - r.wide {
+            for m in 0u64..2u64 {
+                let plan: Vec<u64> = r.lay_out(dx, dy, m == 1u64)
+                let good: bool = true
+                for i in 0u64..GRID_SLOTS {
+                    if (plan[i] == NONE) != (grid[i] == 0u64) || (plan[i] != NONE && !r.slots[plan[i]].contains(grid[i])) {
+                        good = false
+                        break
+                    }
+                }
+                if good {
+                    return .Some(move plan)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// True when the result of crafting `grid` is the point of the recipe only for the data on it:
+/// dyeing a tunic, copying a map or a banner, a stew with an effect. Marrow does not say which
+/// data that is, and such a result would come out plain, so these are not crafted.
+priv fn Recipe.needs_data(r: Recipe, grid: Vec<u64>) -> bool {
+    for name in ["suspicious_stew", "tipped_arrow", "firework_star"] {
+        if r.gives.item == marrow.channel_hash("minecraft:${name}") {
+            return true
+        }
+    }
+    let used: u64 = 0u64
+    for item in grid {
+        used = used + (if item == r.gives.item { 1u64 } else { 0u64 })
+    }
+    used > 0u64 && r.gives.count <= used
+}
+
+/// The crafting pattern for the nine items in `grid`, or nothing when they make nothing. With
+/// `swaps`, everything else the recipe takes in a slot may stand in for the item there.
+pub fn Cookbook.craft_pattern(c: Cookbook, grid: Vec<u64>, swaps: bool) -> Option<Pattern> {
+    for r in c.crafting {
+        let .Some(plan) = r.fits(grid) else { continue }
+        if r.needs_data(grid) {
+            continue
+        }
+        let slots: Vec<Stack> = Vec.new<Stack>()
+        let options: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+        let rest: Bag = Bag.new()
+        for i in 0u64..GRID_SLOTS {
+            slots.push(Stack { item: grid[i], count: if grid[i] == 0u64 { 0u64 } else { 1u64 } })
+            let list: Vec<u64> = Vec.new<u64>()
+            if grid[i] != 0u64 {
+                let stays: u64 = left_behind(grid[i])
+                rest.add(stays, 1u64)
+                if swaps {
+                    for o in r.slots[plan[i]] {
+                        // An item that leaves something else behind would change the result.
+                        if left_behind(o) == stays {
+                            list.push(o)
+                        }
+                    }
+                }
+            }
+            options.push(move list)
+        }
+        let outputs: Vec<Stack> = [r.gives]
+        for st in rest.stacks {
+            outputs.push(st)
+        }
+        let inputs: Vec<Line> = lines_of(slots, options)
+        return .Some(Pattern { id: 0u64, kind: PatternKind.Crafting, slots: move slots, swaps, inputs: move inputs, outputs: move outputs })
+    }
+    .None
+}
+
+/// What the stonecutter makes out of `item`.
+pub fn Cookbook.cuts(c: Cookbook, item: u64) -> Vec<Stack> {
+    let out: Vec<Stack> = Vec.new<Stack>()
+    if item == 0u64 {
+        return out
+    }
+    for r in c.cutting {
+        if r.slots.len() == 1u64 && r.slots[0u64].contains(item) {
+            out.push(r.gives)
+        }
+    }
+    out
+}
+
+/// The stonecutting pattern that makes `gives` out of `item`.
+pub fn Cookbook.cut_pattern(c: Cookbook, item: u64, gives: u64, swaps: bool) -> Option<Pattern> {
+    for r in c.cutting {
+        if r.gives.item == gives && r.slots.len() == 1u64 && r.slots[0u64].contains(item) {
+            let slots: Vec<Stack> = [Stack { item, count: 1u64 }]
+            let options: Vec<Vec<u64>> = [if swaps { r.slots[0u64].clone() } else { Vec.new<u64>() }]
+            let inputs: Vec<Line> = lines_of(slots, options)
+            return .Some(Pattern { id: 0u64, kind: PatternKind.Stonecutting, slots: move slots, swaps, inputs: move inputs, outputs: [r.gives] })
+        }
+    }
+    .None
+}
+
+/// The smithing pattern for the template, the item worked on and the item added in `squares`, or
+/// nothing when they make nothing.
+pub fn Cookbook.smith_pattern(c: Cookbook, squares: Vec<u64>, swaps: bool) -> Option<Pattern> {
+    for r in c.smithing {
+        let good: bool = true
+        for i in 0u64..SMITH_SLOTS {
+            good = good && (if squares[i] == 0u64 { r.slots[i].is_empty() } else { r.slots[i].contains(squares[i]) })
+        }
+        if !good {
+            continue
+        }
+        let slots: Vec<Stack> = Vec.new<Stack>()
+        let options: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+        for i in 0u64..SMITH_SLOTS {
+            slots.push(Stack { item: squares[i], count: if squares[i] == 0u64 { 0u64 } else { 1u64 } })
+            options.push(if swaps { r.slots[i].clone() } else { Vec.new<u64>() })
+        }
+        let inputs: Vec<Line> = lines_of(slots, options)
+        return .Some(Pattern { id: 0u64, kind: PatternKind.Smithing, slots: move slots, swaps, inputs: move inputs, outputs: [r.gives] })
+    }
+    .None
+}
+
+/// The processing pattern with these ingredients and results. Empty slots are left out. The
+/// first result is what the pattern is for.
+pub fn process_pattern(inputs: Vec<Stack>, outputs: Vec<Stack>) -> Option<Pattern> {
+    let gives: Bag = Bag.of(outputs)
+    let lines: Vec<Line> = lines_of(inputs, [])
+    if lines.is_empty() || gives.is_empty() {
+        return .None
+    }
+    .Some(Pattern { id: 0u64, kind: PatternKind.Processing, slots: inputs.clone(), swaps: false, inputs: move lines, outputs: move gives.stacks })
+}

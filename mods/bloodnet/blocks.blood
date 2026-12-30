@@ -1,0 +1,161 @@
+namespace bloodnet
+
+// What spatial storage knows about the game's own blocks. A mod sees a block in the world only as
+// the number of its state, so names, colours and which blocks come in two halves are looked up in
+// lists made from the game's own report (blocks_gen.blood).
+
+/// How the small model of a stored piece draws a block.
+@derive(Copy, Eq)
+pub enum Bulk {
+    /// Nothing there.
+    Air,
+    /// A whole block.
+    Cube,
+    /// A lower half.
+    Half,
+    /// A thin layer on the ground.
+    Flat,
+    /// A post, a pane, a door.
+    Thin,
+    /// A plant, a torch, a button.
+    Small,
+    /// Water or lava.
+    Liquid,
+    /// A block that is never moved.
+    Refused,
+}
+
+priv fn bulk_of(letter: str) -> Bulk {
+    match letter {
+        "a" => Bulk.Air,
+        "h" => Bulk.Half,
+        "f" => Bulk.Flat,
+        "t" => Bulk.Thin,
+        "s" => Bulk.Small,
+        "l" => Bulk.Liquid,
+        "x" => Bulk.Refused,
+        _ => Bulk.Cube,
+    }
+}
+
+/// The game's blocks by state number.
+pub struct Atlas {
+    /// The first state of each block, rising.
+    pub firsts: Vec<u32>
+    /// Each block's id without `minecraft:`.
+    pub names: Vec<str>
+    pub colours: Vec<u32>
+    pub bulks: Vec<Bulk>
+    /// Where along the states the side of the other half changes, rising, and what it changes to.
+    pub pair_at: Vec<u32>
+    pub pairs: Vec<u8>
+}
+
+priv fn number(s: str) -> u32 {
+    let n: u32 = 0u32
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 48u8 && c <= 57u8 {
+            n = n * 10u32 + (c - 48u8).to_u32()
+        }
+    }
+    n
+}
+
+priv fn hex(s: str) -> u32 {
+    let n: u32 = 0u32
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        n = n * 16u32 + (if c >= 97u8 { c - 87u8 } else { c - 48u8 }).to_u32()
+    }
+    n
+}
+
+priv fn face_of(letter: u8) -> u8 {
+    // The letters of d u n s w e.
+    match letter {
+        100u8 => FACE_DOWN,
+        117u8 => FACE_UP,
+        110u8 => FACE_NORTH,
+        115u8 => FACE_SOUTH,
+        119u8 => FACE_WEST,
+        101u8 => FACE_EAST,
+        _ => SIDE_WHOLE,
+    }
+}
+
+/// Reads the lists.
+pub fn Atlas.new() -> Atlas {
+    let a: Atlas = Atlas {
+        firsts: Vec.new<u32>()
+        names: Vec.new<str>()
+        colours: Vec.new<u32>()
+        bulks: Vec.new<Bulk>()
+        pair_at: Vec.new<u32>()
+        pairs: Vec.new<u8>()
+    }
+    let next: u32 = 0u32
+    for list in block_rows() {
+        for row in list.split(" ") {
+            let part: Vec<str> = Vec.new<str>()
+            for p in row.split(":") {
+                part.push(p.clone())
+            }
+            a.firsts.push(next)
+            a.names.push(part[0u64].clone())
+            next = next + number(part[1u64])
+            a.colours.push(hex(part[2u64]))
+            a.bulks.push(bulk_of(part[3u64]))
+        }
+    }
+    for list in pair_runs() {
+        for run in list.split(" ") {
+            let tail: u64 = run.len() - 1u64
+            a.pair_at.push(number(run[0u64..tail]))
+            a.pairs.push(face_of(run.byte(tail)))
+        }
+    }
+    a
+}
+
+/// The last entry of the rising list `v` that is not above `n`, if there is one.
+priv fn floor_index(v: Vec<u32>, n: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = v.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        if v[mid] <= n {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 { NONE } else { lo - 1u64 }
+}
+
+/// How to draw the block with this state. Blocks of mods count as whole blocks.
+pub fn Atlas.bulk(a: Atlas, state: u32) -> Bulk {
+    if state >= GAME_STATES { Bulk.Cube } else { a.bulks[floor_index(a.firsts, state)] }
+}
+
+/// Colour of the block with this state, as `RRGGBB`.
+pub fn Atlas.colour(a: Atlas, state: u32) -> u32 {
+    if state >= GAME_STATES { 0x474B57u32 } else { a.colours[floor_index(a.firsts, state)] }
+}
+
+/// The block's id, without the namespace. Empty for blocks of mods.
+pub fn Atlas.path(a: Atlas, state: u32) -> str {
+    if state >= GAME_STATES { "" } else { a.names[floor_index(a.firsts, state)].clone() }
+}
+
+/// The block's name for a player.
+pub fn Atlas.label(a: Atlas, state: u32) -> str {
+    if state >= GAME_STATES { "A block of another mod" } else { title_case(a.path(state)) }
+}
+
+/// The side on which the other half of a door, a bed or the like is; `SIDE_WHOLE` for a block that
+/// stands alone.
+pub fn Atlas.partner(a: Atlas, state: u32) -> u8 {
+    let at: u64 = floor_index(a.pair_at, state)
+    if at == NONE || state >= GAME_STATES { SIDE_WHOLE } else { a.pairs[at] }
+}

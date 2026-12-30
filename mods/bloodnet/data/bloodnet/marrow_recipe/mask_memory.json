@@ -1,0 +1,16 @@
+{
+  "type": "bloodnet:mask",
+  "design": "bloodnet:memory",
+  "blank": "bloodnet:blank_mask",
+  "lays": "minecraft:quartz",
+  "costs": [
+    {
+      "id": "bloodnet:lattice",
+      "count": 8
+    }
+  ],
+  "result": {
+    "id": "bloodnet:mask_memory",
+    "count": 1
+  }
+}

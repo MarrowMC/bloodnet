@@ -1,0 +1,50 @@
+namespace bloodnet
+
+priv fn named(mut g: Grid) -> Vec<Cluster> {
+    let s: Scan = Scan.new()
+    s.anchor = .Some(Pos.at(0i32, 0i32, 0i32, 0i32))
+    s.run(mut g)
+    let m: Sheet = Sheet.new()
+    m.update(s, View.Top, Layer.Health)
+    let out: Vec<Cluster> = m.clusters.clone()
+    m.update(s, View.Tree, Layer.Health)
+    assert m.clusters.is_empty()
+    out
+}
+
+test "devices of a kind that lie close together share a name" {
+    let g: Grid = Grid.new()
+    let _: bool = g.place(Pos.at(0i32, 0i32, 0i32, 0i32), Kind.Heart)
+    for x in 1i32..21i32 {
+        let _: bool = g.place(Pos.at(0i32, x, 0i32, 0i32), Kind.Capillary)
+    }
+    // Two pairs with a gap of two, and one far away.
+    for x in [2i32, 3i32, 6i32, 7i32, 20i32] {
+        let _: bool = g.place(Pos.at(0i32, x, 0i32, 1i32), Kind.Drive)
+    }
+    let _: bool = g.place(Pos.at(0i32, 4i32, 0i32, 1i32), Kind.Workcell)
+    let all: Vec<Cluster> = named(mut g)
+    assert all.len() == 3u64
+    assert all[0u64].label() == "4 Drives" && all[0u64].things == 2u64
+    assert all[0u64].u0 == 2.0f32 && all[0u64].u1 == 7.0f32
+    assert [c.label() for c in all].contains("Drive") && !([c.label() for c in all].contains("Controller"))
+}
+
+test "a crafting CPU is one thing by name" {
+    let g: Grid = Grid.new()
+    let _: bool = g.place(Pos.at(0i32, 0i32, 0i32, 0i32), Kind.Heart)
+    for (y, kind) in [(0i32, Kind.Cortex), (1i32, Kind.Memory1k)] {
+        let _: bool = g.place(Pos.at(0i32, 1i32, y, 0i32), kind)
+    }
+    let all: Vec<Cluster> = named(mut g)
+    assert all.len() == 1u64 && all[0u64].label() == "Crafting CPU" && all[0u64].count == 2u64
+}
+
+test "energy cells of several sizes share the plain name" {
+    let g: Grid = Grid.new()
+    let _: bool = g.place(Pos.at(0i32, 0i32, 0i32, 0i32), Kind.Heart)
+    let _: bool = g.place(Pos.at(0i32, 1i32, 0i32, 0i32), Kind.CoreCell)
+    let _: bool = g.place(Pos.at(0i32, 2i32, 0i32, 0i32), Kind.DenseCell)
+    let all: Vec<Cluster> = named(mut g)
+    assert all.len() == 1u64 && all[0u64].label() == "2 Energy Cells"
+}

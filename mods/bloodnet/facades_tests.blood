@@ -1,0 +1,122 @@
+namespace bloodnet
+
+priv fn fp(x: i32) -> Pos {
+    Pos.at(0i32, x, 64i32, 0i32)
+}
+
+test "a facade goes on a free side of a cable and on nothing else" {
+    let g: Grid = Grid.unmetered()
+    assert g.place(fp(0i32), Kind.Vein) && g.place(fp(1i32), Kind.Heart) && g.place(fp(3i32), Kind.Hub)
+    let up: Pos = fp(0i32).on(FACE_UP)
+    assert g.graph.facade_seat(fp(0i32), FACE_UP) == .Ok(up)
+    // From behind the cable, against the block next to it.
+    assert g.graph.facade_seat(fp(1i32), FACE_WEST) == .Ok(fp(0i32).on(FACE_EAST))
+    assert g.graph.facade_seat(fp(3i32), FACE_UP) is .Err(_)
+    assert g.graph.facade_seat(fp(9i32), FACE_UP) is .Err(_)
+
+    assert g.cover(up, "minecraft:stone") && !g.cover(up, "minecraft:dirt")
+    assert !g.cover(fp(1i32).on(FACE_UP), "minecraft:stone") && !g.cover(fp(0i32), "minecraft:stone")
+    assert g.graph.facade_seat(fp(0i32), FACE_UP) is .Err(_)
+    // It is no part: the network does not know it, and the cable cannot go before it.
+    assert g.graph.nodes.len() == 3u64 && g.graph.nodes[0u64].parts == 0u8
+    assert g.remove(fp(0i32)) is .None
+    assert g.cover(fp(0i32).on(FACE_DOWN), "minecraft:stone") && g.facades.names.len() == 1u64
+    assert g.uncover(up) == .Some(0u64) && g.uncover(up) is .None
+    assert g.uncover(fp(0i32).on(FACE_DOWN)) == .Some(0u64)
+    assert g.remove(fp(0i32)) == .Some(Kind.Vein)
+}
+
+test "a facade hides an anchor and leaves a hole for any other part" {
+    let g: Graph = Graph.new()
+    let pos: Pos = fp(0i32)
+    let bits: u8 = (1u8 << FACE_NORTH) | (1u8 << FACE_SOUTH)
+    assert g.add(pos, Kind.Vein) && g.add(pos.on(FACE_NORTH), Kind.Anchor) && g.add(pos.on(FACE_SOUTH), Kind.Console)
+    assert g.open_parts(0u64) == bits
+    g.nodes[0u64].covers = bits
+    assert g.open_parts(0u64) == 1u8 << FACE_SOUTH
+    // From the north at the middle, and at the rim; the same from the south.
+    let eye: f64 = 64.5f64
+    assert g.aim(Ray.look(0.5f64, eye, -3.0f64, 0.0f32, 0.0f32), 0u64) == Aim.Facade { face: FACE_NORTH }
+    assert g.aim(Ray.look(0.05f64, eye, -3.0f64, 0.0f32, 0.0f32), 0u64) == Aim.Facade { face: FACE_NORTH }
+    assert g.aim(Ray.look(0.5f64, eye, 4.0f64, 180.0f32, 0.0f32), 0u64) == Aim.Part { face: FACE_SOUTH }
+    assert g.aim(Ray.look(0.05f64, eye, 4.0f64, 180.0f32, 0.0f32), 0u64) == Aim.Facade { face: FACE_SOUTH }
+    // The same for the exact points a click gives.
+    assert g.aim_point(0u64, 0.5f64, 0.5f64, 0.0f64) == Aim.Facade { face: FACE_NORTH }
+    assert g.aim_point(0u64, 0.5f64, 0.5f64, 1.0f64) == Aim.Part { face: FACE_SOUTH }
+    assert g.aim_point(0u64, 0.05f64, 0.5f64, 1.0f64) == Aim.Facade { face: FACE_SOUTH }
+    assert plate_number(FACE_SOUTH, .None) == 3u8
+    assert plate_number(FACE_SOUTH, .Some(Kind.Console)) == 9u8 && plate_number(FACE_SOUTH, .Some(Kind.Intake)) == 15u8
+    // Tunnels and all the terminals are twelve pixels wide and need the wide hole.
+    for kind in [Kind.Tunnel, Kind.Monitor, Kind.PatternDesk, Kind.PatternIndex, Kind.CraftDesk] {
+        assert plate_number(FACE_SOUTH, .Some(kind)) == 9u8
+    }
+}
+
+test "a cable with facades is shown as a block of its own" {
+    let live: Live = live_fresh()
+    live.shapes = Shapes.new()
+    live.grid.begin_tick()
+    let pos: Pos = fp(0i32)
+    assert live.grid.place(pos, Kind.Vein) && live.grid.cover(pos.on(FACE_WEST), "minecraft:stone")
+    let on: Vec<Reshape> = live.grid.reshape(live.shapes, pos, false)
+    // West is the last property and a facade the last of its three values.
+    assert on.len() == 1u64 && on[0u64].state == live.shapes.covered + 2u32 && live.grid.just_swapped(pos)
+    assert live.grid.place(pos.on(FACE_DOWN), Kind.Intake)
+    assert live.grid.reshape(live.shapes, pos, false)[0u64].state == live.shapes.covered + 243u32 + 2u32
+    assert live.shapes.carapace(0u8, PARTS_ALL) == live.shapes.covered + CARAPACE_STATES - 1u32
+    // Without bloodnet's data it can still be told that this was a cable.
+    assert live.shapes.stands_for(live.shapes.covered + 2u32) == .Some(true)
+    // Everything on it drops with it.
+    live.strip_all(pos, false)
+    assert live.drops.len() == 1u64 && live.drops[0u64].look == .Some(0u64)
+    let .Some(vein) = live.shapes.base(Kind.Vein, TINT_PLAIN) else { assert false; return }
+    let bare: Vec<Reshape> = live.grid.reshape(live.shapes, pos, false)
+    assert bare[0u64].state == live.shapes.stand_in(1u8, 0u8, true) && !vein.holds(bare[0u64].state)
+}
+
+test "facades come back with the world" {
+    let g: Grid = Grid.unmetered()
+    assert g.place(fp(0i32), Kind.Vein) && g.place(fp(0i32).on(FACE_UP), Kind.Anchor) && g.place(fp(1i32), Kind.Vein)
+    assert g.cover(fp(0i32).on(FACE_UP), "minecraft:stone") && g.cover(fp(0i32).on(FACE_NORTH), "other:deep/slate")
+    assert g.cover(fp(1i32).on(FACE_UP), "other:deep/slate")
+    let bytes: Vec<u8> = g.encode()
+    let .Some(back) = Grid.decode(bytes) else { assert false; return }
+    let at: u64 = back.graph.find(fp(0i32)) ?? NONE
+    assert back.graph.nodes[at].covers == (1u8 << FACE_UP) | (1u8 << FACE_NORTH)
+    let .Some(look) = back.facades.on.lookup(fp(1i32).on(FACE_UP)) else { assert false; return }
+    assert back.facades.names[look] == "other:deep/slate" && back.facades.on.len() == 3u64
+    assert back.encode() == bytes
+}
+
+test "a facade keeps the name of its block in its data" {
+    assert facade_data("other:deep/slate")
+        == "{\"minecraft:custom_data\":{\"marrow:materials\":{\"side\":\"other:deep/slate\"}},\"minecraft:item_name\":{\"translate\":\"item.bloodnet.facade.of\",\"with\":[{\"translate\":\"block.other.deep.slate\"}]}}"
+    // As the game writes it: a text entry has its kind, the key and the value, each with its length.
+    let raw: Vec<u8> = [10u8, 10u8, 0u8, 16u8]
+    let key: [u8] = "marrow:materials"
+    for c in key {
+        raw.push(c)
+    }
+    let rest: [u8] = "\u{8}\u{0}\u{4}side\u{0}\u{b}mc:sideways\u{0}\u{0}"
+    for c in rest {
+        raw.push(c)
+    }
+    assert name_in_data(raw.view_of()) == .Some("mc:sideways")
+    assert name_in_data(raw.view_of()[0u64..30u64]) is .None
+}
+
+test "four anchors around a block make facades of it" {
+    let anchor: marrow.StackHandle = stack_of(id_of("anchor"), 3u64)
+    let none: marrow.StackHandle = marrow.stack_handle_empty()
+    let stone: u64 = marrow.channel_hash("minecraft:stone")
+    let input: marrow.CraftInput = marrow.CraftInput {
+        recipe_hash: id_of("facade"), width: 3u8, height: 3u8,
+        slots: [none, anchor, none, anchor, stack_of(stone, 1u64), anchor, none, anchor, none]
+    }
+    assert facade_core(input) == .Some(stone)
+    input.slots[0u64] = anchor
+    assert facade_core(input) is .None
+    input.slots[0u64] = none
+    input.slots[7u64] = none
+    assert facade_core(input) is .None
+}

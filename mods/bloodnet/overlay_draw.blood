@@ -1,0 +1,202 @@
+namespace bloodnet
+
+// Draws the overlay in the world. Everything is drawn twice: faintly through walls, and clearly
+// where it is in plain sight, so that front and back can be told apart. What the layer has nothing
+// to say about stays in the background, and what the player looks at comes forward with its way to
+// the Controller while the rest steps back.
+
+/// The colour of what the player looks at.
+pub const LAY_LOOK: u32 = 0xFFFFFFFFu32
+
+/// Up to here a cable is drawn as a box; farther off it is too thin for its sides to be told apart.
+priv const BOXES_NEAR: f32 = 16.0f32
+
+/// How strongly a voice is drawn in plain sight and through walls, and its lines in pixels.
+priv fn Voice.ink(v: Voice) -> (f32, f32, f32) {
+    match v {
+        .Silent => (0.10f32, 0.0f32, 1.0f32),
+        .Quiet => (0.34f32, 0.16f32, 1.0f32),
+        .Plain => (0.85f32, 0.55f32, 2.0f32),
+        .Loud => (1.0f32, 0.75f32, 2.0f32),
+    }
+}
+
+/// The outline of a group. `rest` is how strongly it is drawn.
+priv fn Paint.outline(mut p: Paint, e: Eye, g: Group, rgba: u32, voice: Voice, rest: f32) {
+    if !e.sees(g.lo, g.hi) {
+        return
+    }
+    let (clear, under, wide): (f32, f32, f32) = voice.ink()
+    let k: f32 = fade_far(e.far_box(g.lo, g.hi)) * rest
+    p.edges(e, g.edges, wide, dimmed(rgba, under * k), dimmed(rgba, clear * k))
+}
+
+/// The edges of a shape as the eye sees it: those behind it are left out, so that it looks solid.
+priv fn Paint.edges(mut p: Paint, e: Eye, edges: Vec<Edge>, wide: f32, under: u32, clear: u32) {
+    for d in edges {
+        if d.faces(e.at) {
+            p.line(e, d.a, d.b, wide, under, clear)
+        }
+    }
+}
+
+/// Draws the overlay. Call with every frame of the world.
+pub fn Live.draw_overlay(mut live: Live) needs { marrow.Core, marrow.Gpu } {
+    if live.screen != Screen.Closed || !live.analyser.tool || !live.scan.ready {
+        return
+    }
+    let zero: Pos = live.scan.spots[live.scan.root].pos
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    if cam.dim != zero.dim {
+        return
+    }
+    let layer: Layer = live.analyser.layer
+    live.overlay.update(live.scan, layer)
+    let now: u64 = marrow.Core.wall_time_ns()
+    let gone: f32 = (least(minus(now, live.overlay.drawn_ns), 200000000u64) / 1000u64).to_f32() / 1000000.0f32
+    live.overlay.drawn_ns = now
+    let look: Ray = Ray.look(cam.x, cam.y, cam.z, cam.yaw, cam.pitch)
+    live.overlay.focus.follow(live.scan, live.scan.met_by(look), gone)
+    let .Some(m) = marrow.Gpu.camera_matrices() else { return }
+    let high: f32 = 1.0f32 / most_of(m.proj[5u64].abs(), 0.01f32)
+    let e: Eye = Eye {
+        at: Point { x: (cam.x - zero.x.to_f64() - 0.5f64).to_f32(), y: (cam.y - zero.y.to_f64() - 0.5f64).to_f32(), z: (cam.z - zero.z.to_f64() - 0.5f64).to_f32() }
+        ahead: Point { x: look.dx.to_f32(), y: look.dy.to_f32(), z: look.dz.to_f32() }
+        right: Point { x: m.view[0u64], y: m.view[4u64], z: m.view[8u64] }
+        up: Point { x: m.view[1u64], y: m.view[5u64], z: m.view[9u64] }
+        // A little more than the screen shows, for the sway of the view when walking.
+        wide: 1.1f32 / most_of(m.proj[0u64].abs(), 0.01f32), high: high * 1.1f32, pixel: high / 360.0f32
+    }
+    let secs: f32 = ((now / 1000000u64) % 3600000u64).to_f32() / 1000.0f32
+    live.brushes.wipe()
+    paint(live.overlay, live.scan, e, mut live.brushes, secs)
+    if live.analyser.picked is .Some(pos) {
+        let (at, half): (Point, Point) = live.scan.extent(pos, 0.04f32)
+        live.brushes.mark(e, at, half)
+    }
+    live.brushes.draw()
+}
+
+/// Everything but the selected block.
+priv fn paint(o: Overlay, s: Scan, e: Eye, mut p: Paint, secs: f32) {
+    // While something is looked at the rest steps back.
+    let rest: f32 = 1.0f32 - 0.4f32 * o.focus.glow
+    for w in o.wires {
+        if !e.sees(w.a, w.b) {
+            continue
+        }
+        let far: f32 = e.far_box(w.a, w.b)
+        let (_, under, wide): (f32, f32, f32) = w.voice.ink()
+        let k: f32 = fade_far(far) * rest
+        let thick: f32 = wide + (if w.half > 0.2f32 { 1.0f32 } else if w.half > 0.13f32 { 0.5f32 } else { 0.0f32 })
+        p.line(e, w.a, w.b, thick, dimmed(w.rgba, (if w.hop { 0.7f32 } else { under }) * k), 0u32)
+    }
+    for c in o.skins {
+        if !e.sees(c.lo, c.hi) {
+            continue
+        }
+        let (clear, _, _): (f32, f32, f32) = c.voice.ink()
+        let far: f32 = e.far_box(c.lo, c.hi)
+        let rgba: u32 = dimmed(c.rgba, clear * 0.92f32 * fade_far(far) * rest)
+        if far < BOXES_NEAR {
+            p.clear.block(e, c.lo, c.hi, rgba, rgba, c.shut)
+        } else {
+            p.ribbon(e, c.lo, c.hi, dimmed(rgba, 0.86f32))
+        }
+    }
+    for f in o.fills {
+        if f.pm == 0u64 || !e.sees(f.lo, f.hi) {
+            continue
+        }
+        let k: f32 = fade_far(e.far_box(f.lo, f.hi)) * (if f.voice == Voice.Loud { 1.0f32 } else { rest })
+        let up: f32 = f.lo.y + (f.hi.y - f.lo.y) * f.pm.to_f32() / 1000.0f32
+        let hi: Point = Point { y: up, ..f.hi }
+        p.clear.block(e, f.lo, hi, dimmed(f.rgba, 0.62f32 * k), dimmed(f.rgba, 0.62f32 * k), f.shut & 60u8)
+        p.under.block(e, f.lo, hi, dimmed(f.rgba, 0.10f32 * k), dimmed(f.rgba, 0.10f32 * k), f.shut & 60u8)
+    }
+    for g in o.shapes {
+        p.outline(e, g.group, g.rgba, g.voice, rest)
+    }
+    for w in o.wires {
+        if w.along + w.against > 0u64 && (o.layer == Layer.Traffic || o.layer == Layer.Health) && e.sees(w.a, w.b) {
+            let k: f32 = rest * (if o.layer == Layer.Traffic { 1.0f32 } else { 0.35f32 })
+            p.darts(e, w, false, s.most_flow, secs, k)
+            p.darts(e, w, true, s.most_flow, secs, k)
+        }
+    }
+    // Trouble is bright through any wall, and washed in its colour with a slow swell.
+    let swell: f32 = 0.72f32 + 0.28f32 * std.f32.sin(secs * 2.6f32)
+    for g in o.alarms {
+        if !e.sees(g.group.lo, g.group.hi) {
+            continue
+        }
+        // A Drive that is nearly full has its colour already.
+        for i in (if o.layer == Layer.Storage { Vec.new<u64>() } else { g.group.spots.clone() }) {
+            let (at, half): (Point, Point) = s.extent(s.spots[i].pos, 0.01f32)
+            let lo: Point = Point { x: at.x - half.x, y: at.y - half.y, z: at.z - half.z }
+            let hi: Point = Point { x: at.x + half.x, y: at.y + half.y, z: at.z + half.z }
+            p.under.block(e, lo, hi, dimmed(g.rgba, 0.22f32 * swell), dimmed(g.rgba, 0.05f32), 0u8)
+            p.clear.block(e, lo, hi, dimmed(g.rgba, 0.45f32 * swell), dimmed(g.rgba, 0.10f32), 0u8)
+        }
+        p.edges(e, g.group.edges, 2.0f32, dimmed(g.rgba, 0.5f32), g.rgba)
+    }
+    if o.focus.glow > 0.0f32 {
+        if o.focus.spot is .Some(pos) {
+            focus_on(o, s, e, mut p, pos, secs)
+        }
+    }
+}
+
+/// How long the light on the way to the Controller is, in blocks, and how many it goes a second.
+priv const LIGHT_LONG: f32 = 3.0f32
+priv const LIGHT_SPEED: f32 = 9.0f32
+
+/// What the player looks at: its outline, and the way to the Controller with a light that runs
+/// along it.
+priv fn focus_on(o: Overlay, s: Scan, e: Eye, mut p: Paint, pos: Pos, secs: f32) {
+    let glow: f32 = o.focus.glow
+    let line: u32 = dimmed(LAY_LOOK, 0.9f32 * glow)
+    let soft: u32 = dimmed(LAY_LOOK, 0.62f32 * glow)
+    let total: f32 = 0.0f32
+    for k in 1u64..o.focus.path.len() {
+        total = total + reach_of(o.focus.path[k - 1u64], o.focus.path[k])
+    }
+    // The light comes round again a moment after it has reached the end.
+    let turn: f32 = total + LIGHT_LONG + 6.0f32
+    let head: f32 = secs * LIGHT_SPEED - (secs * LIGHT_SPEED / turn).floor() * turn
+    let done: f32 = 0.0f32
+    for k in 1u64..o.focus.path.len() {
+        let a: Point = o.focus.path[k - 1u64]
+        let b: Point = o.focus.path[k]
+        let len: f32 = reach_of(a, b)
+        p.above(e, a, b, (2.0f32, 2.0f32), (0.02f32, 0.02f32), (soft, soft))
+        let (from, to): (f32, f32) = (into(head - LIGHT_LONG - done, 0.0f32, len), into(head - done, 0.0f32, len))
+        if to > from {
+            let c: (u32, u32) = (dimmed(LAY_LOOK, glow * (from + done - head + LIGHT_LONG) / LIGHT_LONG), dimmed(LAY_LOOK, glow * (to + done - head + LIGHT_LONG) / LIGHT_LONG))
+            p.above(e, mix(a, b, from / len), mix(a, b, to / len), (2.0f32, 3.0f32), (0.02f32, 0.03f32), c)
+        }
+        done = done + len
+    }
+    if s.at.lookup(pos) is .Some(i) {
+        if !s.spots[i].kind.is_cable() {
+            let (at, half): (Point, Point) = s.extent(pos, 0.01f32)
+            p.edges(e, box_edges(Point { x: at.x - half.x, y: at.y - half.y, z: at.z - half.z }, Point { x: at.x + half.x, y: at.y + half.y, z: at.z + half.z }), 1.5f32, dimmed(line, 0.35f32), line)
+        }
+    }
+}
+
+/// Marks the selected block: brackets at its corners, and a pole above it to be seen from afar.
+priv fn Paint.mark(mut p: Paint, e: Eye, at: Point, half: Point) {
+    for sx in [-1.0f32, 1.0f32] {
+        for sy in [-1.0f32, 1.0f32] {
+            for sz in [-1.0f32, 1.0f32] {
+                let c: Point = Point { x: at.x + sx * half.x, y: at.y + sy * half.y, z: at.z + sz * half.z }
+                p.above(e, c, Point { x: c.x - sx * half.x * 0.5f32, ..c }, (2.0f32, 2.0f32), (0.0f32, 0.0f32), (LAY_LOOK, LAY_LOOK))
+                p.above(e, c, Point { y: c.y - sy * half.y * 0.5f32, ..c }, (2.0f32, 2.0f32), (0.0f32, 0.0f32), (LAY_LOOK, LAY_LOOK))
+                p.above(e, c, Point { z: c.z - sz * half.z * 0.5f32, ..c }, (2.0f32, 2.0f32), (0.0f32, 0.0f32), (LAY_LOOK, LAY_LOOK))
+            }
+        }
+    }
+    let foot: Point = Point { y: at.y + half.y, ..at }
+    p.above(e, foot, Point { y: foot.y + 6.0f32, ..foot }, (1.5f32, 1.5f32), (0.03f32, 0.03f32), (LAY_LOOK, faded(LAY_LOOK, 0u32)))
+}

@@ -1,0 +1,277 @@
+namespace bloodnet
+
+// What the Network Tool writes beside the blocks: the faults and what to do about them, and on
+// every other layer the few figures that matter most.
+
+/// Notes that are kept at most.
+priv const NOTES_MAX: u64 = 8u64
+
+/// The largest weight there is; faults come before anything else.
+priv const HEAVY: u64 = 1u64 << 62u64
+
+/// "3 Drives" for several of a kind, or just its name.
+pub fn Kind.counted(k: Kind, n: u64) -> str {
+    let name: str = k.label()
+    if n == 1u64 {
+        return name
+    }
+    if name.ends_with("y") {
+        return "${n} ${name[0u64..name.len() - 1u64]}ies"
+    }
+    if name.ends_with("s") { "${n} ${name}es" } else { "${n} ${name}s" }
+}
+
+/// What a group is called: a crafting CPU or a line by that name, others by what they are.
+pub fn Group.label(g: Group) -> str {
+    if g.kind.family() == Kind.Cortex.family() {
+        return "Crafting CPU"
+    }
+    if g.kind == Kind.Litho && g.spots.len() > 1u64 {
+        return LINE_LABEL.clone()
+    }
+    if g.kind == Kind.Heart { "Controller" } else { g.kind.counted(g.spots.len()) }
+}
+
+/// A note about a group, with nothing in it yet.
+priv fn note_at(s: Scan, g: Group) -> Note {
+    let at: Point = g.middle()
+    Note {
+        at, top: Point { y: g.hi.y, ..at }, pos: s.spots[g.spots[0u64]].pos, sign: g.kind.glyph(), title: "", advice: "", item: 0u64
+        rgba: LAY_CALM, voice: Voice.Plain, weight: 0u64, count: 1u64
+    }
+}
+
+/// The middle of a stretch as a place for a note.
+priv fn note_on(s: Scan, w: Stretch) -> Note {
+    let at: Point = Point { x: (w.a.x + w.b.x) * 0.5f32, y: (w.a.y + w.b.y) * 0.5f32, z: (w.a.z + w.b.z) * 0.5f32 }
+    Note { at, top: Point { y: at.y + w.half, ..at }, pos: s.spots[s.root].pos, sign: GLYPH_CABLE, title: "", advice: "", item: 0u64, rgba: w.rgba, voice: w.voice, weight: 0u64, count: 1u64 }
+}
+
+/// How close, in blocks, two notes that say the same may not be: the pieces of one cable carry the
+/// same.
+priv const NOTE_APART: f32 = 10.0f32
+
+/// True when the two are about places close to each other.
+priv fn Note.near(a: Note, b: Note) -> bool {
+    (a.at.x - b.at.x).abs() + (a.at.y - b.at.y).abs() + (a.at.z - b.at.z).abs() < NOTE_APART
+}
+
+/// Everything worth a note on layer `l`, the most important first.
+pub fn Scan.notes(s: Scan, l: Layer, groups: Vec<Group>, wires: Vec<Stretch>) -> Vec<Note> {
+    let out: Vec<Note> = match l {
+        .Health => s.fault_notes(),
+        .Channels => s.channel_notes(wires),
+        .Energy => s.energy_notes(groups),
+        .Traffic => s.traffic_notes(wires),
+        .Storage => s.storage_notes(groups),
+        .Distance => s.distance_notes(),
+        .Age => s.age_notes(),
+    }
+    out.sort_by { (a: Note, b: Note) -> std.Ordering => b.weight.cmp(a.weight) }
+    if out.len() > NOTES_MAX {
+        out.truncate(NOTES_MAX)
+    }
+    out
+}
+
+/// One note for each fault; blocks with the same fault that touch share one.
+priv fn Scan.fault_notes(s: Scan) -> Vec<Note> {
+    let out: Vec<Note> = Vec.new<Note>()
+    let tags: Vec<u64> = Vec.filled<u64>(s.spots.len(), NONE)
+    for n in 0u64..s.findings.len() {
+        let f: Fault = s.findings[n].fault
+        let at: u64 = s.at.lookup(f.pos) ?? s.root
+        if tags[at] != NONE {
+            continue
+        }
+        let same: u64 = n
+        for k in 0u64..n {
+            let was: Fault = s.findings[k].fault
+            if was.kind == f.kind && was.block == f.block && was.value == f.value {
+                same = k
+                break
+            }
+        }
+        tags[at] = same
+    }
+    for g in s.join(tags) {
+        let f: Fault = s.findings[tags[g.spots[0u64]]].fault
+        let n: Note = note_at(s, g)
+        let bad: Severity = f.kind.severity()
+        n.sign = match bad { .Failure => GLYPH_FAILURE, .Warning => GLYPH_WARNING, .Note => GLYPH_NOTE, }
+        n.title = f.kind.title(f.block)
+        n.advice = f.advice()
+        n.rgba = trouble_color(bad)
+        n.voice = Voice.Loud
+        n.weight = HEAVY + (match bad { .Failure => 2u64, .Warning => 1u64, .Note => 0u64, }) * 1000u64
+        n.count = g.spots.len()
+        add_near(mut out, move n)
+    }
+    out
+}
+
+/// Adds a note, or counts its blocks to one near by that says the same.
+priv fn add_near(mut out: Vec<Note>, move n: Note) {
+    for i in 0u64..out.len() {
+        if out[i].title == n.title && out[i].near(n) {
+            out[i].count = out[i].count + n.count
+            return
+        }
+    }
+    out.push(n)
+}
+
+/// Adds a note about a cable unless the same is said near by already.
+priv fn add_once(mut out: Vec<Note>, move n: Note) {
+    for o in out {
+        if o.title == n.title && o.item == n.item && o.near(n) {
+            return
+        }
+    }
+    out.push(n)
+}
+
+/// Who goes without, which cable is full, and what the busiest carry.
+priv fn Scan.channel_notes(s: Scan, wires: Vec<Stretch>) -> Vec<Note> {
+    let out: Vec<Note> = Vec.new<Note>()
+    for g in s.join([if p.starved { 1u64 } else { NONE } for p in s.spots]) {
+        let n: Note = note_at(s, g)
+        n.title = "No channel"
+        n.count = g.spots.len()
+        n.sign = GLYPH_FAILURE
+        n.rgba = LAY_BAD
+        n.voice = Voice.Loud
+        n.weight = HEAVY
+        add_near(mut out, move n)
+    }
+    if s.summary.hearts == 0u64 {
+        return out
+    }
+    for w in wires {
+        if w.channels == 0u64 || w.limit == 0u64 || w.hop {
+            continue
+        }
+        let n: Note = note_on(s, w)
+        n.title = "${w.channels} of ${w.limit}"
+        n.weight = if w.voice == Voice.Loud { HEAVY - 1000u64 + w.channels } else { w.channels }
+        add_once(mut out, move n)
+    }
+    out
+}
+
+/// Who makes energy, what is stored, and who uses the most.
+priv fn Scan.energy_notes(s: Scan, groups: Vec<Group>) -> Vec<Note> {
+    let out: Vec<Note> = Vec.new<Note>()
+    let pm: u64 = permille(s.summary.energy, s.summary.energy_cap)
+    for g in groups {
+        let made: u64 = 0u64
+        let used: u64 = 0u64
+        let room: u64 = 0u64
+        for i in g.spots {
+            made = made + s.spots[i].made
+            used = used + s.spots[i].used
+            if s.spots[i].kind.keeps_energy() {
+                room = room + s.spots[i].kind.spec().energy
+            }
+        }
+        let n: Note = note_at(s, g)
+        if made > 0u64 {
+            n.title = "+${bu_rate(made)} BU a tick"
+            n.rgba = LAY_MAKES
+            n.weight = HEAVY + made
+        } else if g.kind == Kind.CreativeCell {
+            n.title = "Endless energy"
+            n.rgba = LAY_CREATIVE
+            n.weight = HEAVY - 1u64
+        } else if room > 0u64 {
+            n.title = "${percent(pm)} of ${short_count(room / MILLI)} BU"
+            n.rgba = LAY_KEEPS
+            n.weight = HEAVY - 2u64
+        } else if used * 3u64 >= s.most_used && used > 0u64 {
+            n.title = "-${bu_rate(used)} BU a tick"
+            n.rgba = LAY_USES
+            n.weight = used
+        } else {
+            continue
+        }
+        out.push(n)
+    }
+    out
+}
+
+/// What the busiest cables carry.
+priv fn Scan.traffic_notes(s: Scan, wires: Vec<Stretch>) -> Vec<Note> {
+    let out: Vec<Note> = Vec.new<Note>()
+    for w in wires {
+        let flow: u64 = w.along + w.against
+        if flow == 0u64 {
+            continue
+        }
+        let n: Note = note_on(s, w)
+        n.title = "${rate_text(flow)}/s"
+        n.item = w.item
+        n.weight = flow
+        add_once(mut out, move n)
+    }
+    out
+}
+
+/// How full each wall of Drives is, and which Drives are nearly full.
+priv fn Scan.storage_notes(s: Scan, groups: Vec<Group>) -> Vec<Note> {
+    let out: Vec<Note> = Vec.new<Note>()
+    for g in groups {
+        if g.kind != Kind.Drive {
+            continue
+        }
+        let held: u64 = 0u64
+        let room: u64 = 0u64
+        for i in g.spots {
+            held = held + s.spots[i].held
+            room = room + s.spots[i].room
+        }
+        let n: Note = note_at(s, g)
+        n.title = if room == 0u64 { "${g.label()}, no cells" } else { "${g.label()}, ${percent(permille(held, room))} full" }
+        n.weight = room
+        out.push(n)
+    }
+    for g in s.join([if p.kind == Kind.Drive && p.room > 0u64 && permille(p.held, p.room) >= NEARLY_FULL_PM { 1u64 } else { NONE } for p in s.spots]) {
+        let n: Note = note_at(s, g)
+        n.title = if g.spots.len() == 1u64 { "Drive nearly full" } else { "${g.label()} nearly full" }
+        n.sign = GLYPH_WARNING
+        n.rgba = LAY_WARN
+        n.voice = Voice.Loud
+        n.weight = HEAVY + g.spots.len()
+        out.push(n)
+    }
+    out
+}
+
+/// The block that is the farthest from the root.
+priv fn Scan.distance_notes(s: Scan) -> Vec<Note> {
+    let far: u64 = s.root
+    for i in 0u64..s.spots.len() {
+        if s.spots[i].depth > s.spots[far].depth {
+            far = i
+        }
+    }
+    if far == s.root {
+        return Vec.new<Note>()
+    }
+    let at: Point = s.point(s.spots[far].pos)
+    [Note { at, top: at, pos: s.spots[far].pos, sign: GLYPH_DISTANCE, title: "Farthest, ${s.spots[far].depth} blocks", advice: "", item: 0u64, rgba: LAY_CALM, voice: Voice.Plain, weight: 1u64, count: 1u64 }]
+}
+
+/// Where something was wrong last.
+priv fn Scan.age_notes(s: Scan) -> Vec<Note> {
+    let out: Vec<Note> = Vec.new<Note>()
+    for g in s.join([if age_color(s.tick, p.last_fault) == LAY_QUIET { NONE } else { p.last_fault } for p in s.spots]) {
+        let i: u64 = g.spots[0u64]
+        let n: Note = note_at(s, g)
+        let when: str = ago(s.tick, s.spots[i].last_fault)
+        n.title = if when == "now" { "Fault now" } else { "Fault ${when} ago" }
+        n.rgba = age_color(s.tick, s.spots[i].last_fault)
+        n.weight = s.spots[i].last_fault
+        out.push(n)
+    }
+    out
+}

@@ -1,0 +1,159 @@
+namespace bloodnet
+
+priv const IO_IRON: u64 = 11u64
+priv const IO_DIRT: u64 = 22u64
+priv const IO_WATER: u64 = 900u64
+
+priv fn iop(x: i32) -> Pos {
+    Pos.at(0i32, x, 64i32, 0i32)
+}
+
+/// A Drive with one cell, joined to an IO Port by a Dense Cable. Node 0 is the port.
+priv fn port_grid() -> Grid {
+    let g: Grid = Grid.unmetered()
+    let _: bool = g.place(iop(0i32), Kind.IoPort)
+    let _: bool = g.place(iop(1i32), Kind.Artery)
+    let _: bool = g.place(iop(2i32), Kind.Drive)
+    let _: u64 = g.slot_put(2u64, 0u64, g.new_cell(3u8, Stuff.Items))
+    g.fluids.insert(IO_WATER, true)
+    g
+}
+
+priv fn run_io(mut g: Grid, ticks: u64) {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    for _ in 0u64..ticks {
+        g.begin_tick()
+        let _: bool = provide { marrow.SimHost(s) } { g.run_ports() }
+    }
+}
+
+/// Items an IO Port without cards moves in a tick.
+priv fn port_rate() -> u64 {
+    Tuning.usual().port / MILLI
+}
+
+test "an IO Port empties a cell into the network and passes it on" {
+    let g: Grid = port_grid()
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    g.cells[1u64].force(IO_IRON, 600u64)
+    g.cells[1u64].force(IO_DIRT, 100u64)
+    assert g.slot_put(0u64, 0u64, id) == id
+    // What is in the port is not in the network yet.
+    assert g.states[0u64].ledger.total == 0u64 && g.states[0u64].ledger.cells == 1u64
+    run_io(mut g, 1u64)
+    assert g.states[0u64].ledger.total == port_rate() && g.cells[1u64].total == 700u64 - port_rate()
+    assert g.graph.nodes[0u64].slots[0u64] == id
+    run_io(mut g, 2u64)
+    assert g.states[0u64].ledger.count(IO_IRON) == 600u64 && g.states[0u64].ledger.count(IO_DIRT) == 100u64
+    assert g.cells[1u64].total == 0u64
+    assert g.graph.nodes[0u64].slots[0u64] == 0u64 && g.graph.nodes[0u64].slots[PORT_SIDE] == id
+}
+
+test "an IO Port fills a cell with what its program lets in" {
+    let g: Grid = port_grid()
+    assert g.store(0u64, IO_IRON, 9000u64).stored == 9000u64 && g.store(0u64, IO_DIRT, 50u64).stored == 50u64
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    g.cells[1u64].program = Program.of_items([IO_IRON])
+    let _: u64 = g.slot_put(0u64, 0u64, id)
+    g.graph.nodes[0u64].port = PortPlan { fill: true, pass: PassWhen.Full }
+    run_io(mut g, 10u64)
+    assert g.cells[1u64].total == 10u64 * port_rate()
+    run_io(mut g, 25u64)
+    assert g.cells[1u64].count(IO_IRON) == 8128u64 && g.cells[1u64].count(IO_DIRT) == 0u64
+    assert g.states[0u64].ledger.count(IO_IRON) == 872u64
+    assert g.graph.nodes[0u64].slots[PORT_SIDE] == id
+}
+
+test "a cell passes on when it is done, and waits when its side is full" {
+    let g: Grid = port_grid()
+    let _: Receipt = g.store(0u64, IO_IRON, 100u64)
+    g.states[0u64].ledger.set_rule(Rule { keep: 40u64, ..Rule.of(IO_IRON) })
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    let _: u64 = g.slot_put(0u64, 0u64, id)
+    g.graph.nodes[0u64].port = PortPlan { fill: true, pass: PassWhen.Full }
+    run_io(mut g, 5u64)
+    // It takes what the plan does not keep back, and is far from full.
+    assert g.cells[1u64].total == 60u64 && g.graph.nodes[0u64].slots[0u64] == id
+    g.graph.nodes[0u64].port = PortPlan { fill: true, pass: PassWhen.Done }
+    for s in PORT_SIDE..PORT_SIDE * 2u64 {
+        let _: u64 = g.slot_put(0u64, s, g.new_cell(0u8, Stuff.Items))
+    }
+    run_io(mut g, 2u64)
+    assert g.graph.nodes[0u64].slots[0u64] == id
+    let _: u64 = g.slot_take(0u64, PORT_SIDE + 3u64)
+    run_io(mut g, 1u64)
+    assert g.graph.nodes[0u64].slots[PORT_SIDE + 3u64] == id
+    // The settings and the cells are still there after a reload.
+    let .Some(back) = Grid.decode(g.encode().view_of()) else { assert false; return }
+    let port: u64 = back.graph.find(iop(0i32)) ?? NONE
+    assert back.graph.nodes[port].port == PortPlan { fill: true, pass: PassWhen.Done }
+    assert back.graph.nodes[port].slots[PORT_SIDE + 3u64] == id
+}
+
+test "a network stores and gives back fluid like items, and an IO Port moves it" {
+    let g: Grid = port_grid()
+    let drive: u64 = 2u64
+    // Items cells do not take it; a fluid cell does.
+    assert g.deposit(0u64, IO_WATER, 1000u64).stored == 0u64
+    let _: u64 = g.slot_put(drive, 1u64, g.new_cell(1u8, Stuff.Fluids))
+    g.begin_tick()
+    assert g.deposit(0u64, IO_WATER, 64000u64) == Receipt { stored: 64000u64, voided: 0u64, refused: 0u64 }
+    assert g.states[0u64].ledger.count(IO_WATER) == 64000u64
+    // Traffic counts it by the eighth of a bucket.
+    assert g.graph.nodes[0u64].passed == 512u64
+    assert g.withdraw(0u64, IO_WATER, 1000u64) == 1000u64
+    assert g.withdraw(0u64, IO_WATER, 1500u64) == 1500u64
+    // Handed back when it cannot be delivered.
+    assert g.restore(0u64, IO_WATER, 1500u64) == 0u64
+    assert g.states[0u64].ledger.count(IO_WATER) == 63000u64
+    let id: u64 = g.new_cell(0u8, Stuff.Fluids)
+    let _: u64 = g.slot_put(0u64, 0u64, id)
+    g.graph.nodes[0u64].port = PortPlan { fill: true, pass: PassWhen.Done }
+    run_io(mut g, 1u64)
+    let at: u64 = g.cell_of.lookup(id) ?? 0u64
+    assert g.cells[at].count(IO_WATER) == port_rate() * FLUID_PER_ITEM
+    run_io(mut g, 2u64)
+    assert g.cells[at].count(IO_WATER) == 63000u64 && g.states[0u64].ledger.total == 0u64
+    assert g.graph.nodes[0u64].slots[PORT_SIDE] == id
+}
+
+test "a Workbench joins nothing" {
+    let g: Grid = Grid.unmetered()
+    assert g.place(iop(0i32), Kind.Vein) && g.place(iop(1i32), Kind.Workbench) && g.place(iop(2i32), Kind.Vein)
+    assert g.graph.nets.len() == 3u64
+    // A cell lying on it is in no network.
+    let _: u64 = g.slot_put(1u64, 0u64, g.new_cell(0u8, Stuff.Items))
+    for s in g.states {
+        assert s.ledger.cells == 0u64
+    }
+}
+
+test "Acceleration Cards double what an IO Port moves, and a Redstone Card stops it" {
+    for cards in 0u64..4u64 {
+        let g: Grid = port_grid()
+        g.graph.nodes[0u64].set_cards(Upgrade.Speed, cards)
+        let id: u64 = g.new_cell(3u8, Stuff.Items)
+        g.cells[1u64].force(IO_IRON, 9000u64)
+        assert g.slot_put(0u64, 0u64, id) == id
+        run_io(mut g, 3u64)
+        assert g.states[0u64].ledger.total == 3u64 * [256u64, 512u64, 1024u64, 2048u64][cards]
+    }
+    let g: Grid = port_grid()
+    let id: u64 = g.new_cell(3u8, Stuff.Items)
+    g.cells[1u64].force(IO_IRON, 9000u64)
+    assert g.slot_put(0u64, 0u64, id) == id
+    g.graph.nodes[0u64].set_cards(Upgrade.Redstone, 1u64)
+    run_io(mut g, 1u64)
+    assert g.states[0u64].ledger.total == port_rate()
+    g.graph.nodes[0u64].gate.set(When.WithSignal)
+    run_io(mut g, 2u64)
+    assert g.states[0u64].ledger.total == port_rate()
+    let _: bool = g.graph.nodes[0u64].gate.hear(true)
+    run_io(mut g, 1u64)
+    assert g.states[0u64].ledger.total == 2u64 * port_rate()
+    // Both are still there after a reload.
+    let .Some(back) = Grid.decode(g.encode().view_of()) else { assert false; return }
+    let port: u64 = back.graph.find(iop(0i32)) ?? NONE
+    assert back.graph.nodes[port].upgrades.has(Upgrade.Redstone) && back.graph.nodes[port].gate.when == When.WithSignal
+}

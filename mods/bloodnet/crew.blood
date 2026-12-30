@@ -1,0 +1,274 @@
+namespace bloodnet
+
+// bloodnet's own blocks are more than their block in the world: a Drive holds cells, a cable
+// carries parts and facades, a Pattern Provider holds patterns, a crafting CPU works on a job. When
+// a piece of the world is moved, all of that has to come along.
+
+/// Where `p` is, counted from the lowest corner of the box `at`.
+priv fn Bounds.within(at: Bounds, p: Pos) -> Pos {
+    Pos { dim: 0i32, x: p.x - at.x, y: p.y - at.y, z: p.z - at.z, side: p.side }
+}
+
+/// A block of a crafting CPU that has only some of its blocks in the box `at`. Its job and what it
+/// holds cannot be cut in two.
+pub fn Grid.cut_cpu(g: Grid, at: Bounds) -> Option<Pos> {
+    for n in g.graph.nodes {
+        if !n.kind.in_cpu() || !at.has(n.pos) {
+            continue
+        }
+        for c in g.crafts.cpus {
+            if c.covers(n.pos) && !(at.has(c.low) && at.has(c.high)) {
+                return .Some(n.pos)
+            }
+        }
+    }
+    .None
+}
+
+/// Takes the records of autocrafting for the blocks in the box `at` out of the world's.
+priv fn Grid.take_crafts(mut g: Grid, at: Bounds, mut crew: Crew) {
+    let supplies: Vec<Supply> = std.mem.replace<Vec<Supply>>(mut g.crafts.supplies, Vec.new<Supply>())
+    for s in supplies {
+        let mine: Supply = s.clone()
+        if at.has(s.pos.block()) {
+            mine.pos = at.within(s.pos)
+            crew.supplies.push(move mine)
+        } else {
+            g.crafts.supplies.push(move mine)
+        }
+    }
+    let benches: Vec<Assembler> = std.mem.replace<Vec<Assembler>>(mut g.crafts.benches, Vec.new<Assembler>())
+    for b in benches {
+        let mine: Assembler = b.clone()
+        if at.has(b.pos.block()) {
+            mine.pos = at.within(b.pos)
+            // Without its Provider beside it, an Assembler drops what it made.
+            mine.giver = if at.has(b.giver.block()) { at.within(b.giver) } else { mine.pos }
+            crew.benches.push(move mine)
+        } else {
+            g.crafts.benches.push(move mine)
+        }
+    }
+    let cpus: Vec<Cpu> = std.mem.replace<Vec<Cpu>>(mut g.crafts.cpus, Vec.new<Cpu>())
+    for c in cpus {
+        let mine: Cpu = c.clone()
+        if at.has(c.low) && at.has(c.high) {
+            mine.low = at.within(c.low)
+            mine.high = at.within(c.high)
+            crew.cpus.push(move mine)
+        } else {
+            g.crafts.cpus.push(move mine)
+        }
+    }
+}
+
+/// Puts them back for the piece of `size` that now lies at `at` after `turn` quarter turns. The
+/// networks are worked out afterwards.
+priv fn Grid.put_crafts(mut g: Grid, crew: Crew, size: Bounds, at: Bounds, turn: u8) {
+    for s in crew.supplies {
+        let mine: Supply = s.clone()
+        mine.pos = turn_pos(s.pos, size, at, turn)
+        for i in 0u64..mine.out.len() {
+            let face: u8 = turn_face(mine.out[i].face, turn)
+            mine.out[i].face = face
+        }
+        g.crafts.supplies.push(move mine)
+    }
+    for b in crew.benches {
+        let mine: Assembler = b.clone()
+        mine.pos = turn_pos(b.pos, size, at, turn)
+        mine.giver = turn_pos(b.giver, size, at, turn)
+        g.crafts.benches.push(move mine)
+    }
+    for c in crew.cpus {
+        let mine: Cpu = c.clone()
+        let (a, b): (Pos, Pos) = (turn_pos(c.low, size, at, turn), turn_pos(c.high, size, at, turn))
+        mine.low = Pos.at(at.dim, if a.x < b.x { a.x } else { b.x }, a.y, if a.z < b.z { a.z } else { b.z })
+        mine.high = Pos.at(at.dim, if a.x < b.x { b.x } else { a.x }, b.y, if a.z < b.z { b.z } else { a.z })
+        mine.home = NONE
+        g.crafts.cpus.push(move mine)
+    }
+}
+
+/// A block of a fabrication line that has only some of its machines in the box `at`. The wafers go with its
+/// Lithography Machine, so those in the others would have to begin again.
+pub fn Grid.cut_line(g: Grid, at: Bounds) -> Option<Pos> {
+    for l in g.fabs.lines {
+        let inside: Option<Pos> = .None
+        let cut: bool = false
+        for pos in l.blocks {
+            if at.has(pos) {
+                inside = .Some(pos)
+            } else {
+                cut = true
+            }
+        }
+        if cut && inside is .Some(pos) {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+/// Takes the records of the lines and Mask Writers in the box `at` out of the world's.
+priv fn Grid.take_fabs(mut g: Grid, at: Bounds, mut crew: Crew) {
+    let lines: Vec<FabLine> = std.mem.replace<Vec<FabLine>>(mut g.fabs.lines, Vec.new<FabLine>())
+    for l in lines {
+        let mine: FabLine = l.clone()
+        if at.has(l.pos) {
+            mine.pos = at.within(l.pos)
+            mine.blocks = [at.within(pos) for pos in l.blocks]
+            crew.lines.push(move mine)
+        } else {
+            g.fabs.lines.push(move mine)
+        }
+    }
+    let desks: Vec<MaskDesk> = std.mem.replace<Vec<MaskDesk>>(mut g.fabs.desks, Vec.new<MaskDesk>())
+    for d in desks {
+        let mine: MaskDesk = d.clone()
+        if at.has(d.pos) {
+            mine.pos = at.within(d.pos)
+            crew.desks.push(move mine)
+        } else {
+            g.fabs.desks.push(move mine)
+        }
+    }
+}
+
+/// Puts them back, turned like the blocks. Which machines are in which line is worked out afterwards.
+priv fn Grid.put_fabs(mut g: Grid, crew: Crew, size: Bounds, at: Bounds, turn: u8) {
+    for l in crew.lines {
+        let mine: FabLine = l.clone()
+        mine.pos = turn_pos(l.pos, size, at, turn)
+        mine.blocks = [turn_pos(pos, size, at, turn) for pos in l.blocks]
+        mine.last = NONE
+        g.fabs.lines.push(move mine)
+    }
+    for d in crew.desks {
+        let mine: MaskDesk = d.clone()
+        mine.pos = turn_pos(d.pos, size, at, turn)
+        g.fabs.desks.push(move mine)
+    }
+}
+
+/// Takes every block and part of ours in the box `at` out of the world's networks. Their energy
+/// comes with them.
+pub fn Grid.take_crew(mut g: Grid, at: Bounds) -> Crew {
+    let crew: Crew = Crew.none()
+    let places: Vec<Pos> = Vec.new<Pos>()
+    for pass in 0u64..2u64 {
+        // Parts come off first; what carries them cannot be taken away before.
+        for n in g.graph.nodes {
+            if at.has(n.pos.block()) && n.pos.is_part() == (pass == 0u64) {
+                places.push(n.pos)
+            }
+        }
+    }
+    if places.is_empty() {
+        return crew
+    }
+    g.spread_energy()
+    let homes: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..places.len() {
+        // Kept with what carries them first, so that they can be put back in that order.
+        let pos: Pos = places[places.len() - 1u64 - i]
+        let .Some(node) = g.graph.find(pos) else { continue }
+        let n: Node = g.graph.nodes[node].clone()
+        n.pos = at.within(pos)
+        let plan: u64 = NONE
+        if n.home != NONE {
+            for h in 0u64..homes.len() {
+                if homes[h] == n.home {
+                    plan = h
+                }
+            }
+            if plan == NONE {
+                plan = homes.len()
+                homes.push(n.home)
+                let l: Ledger = Ledger.new()
+                l.adopt_plan(g.states[n.home].ledger.clone(), true)
+                crew.plans.push(move l)
+            }
+        }
+        n.home = plan
+        if n.kind == Kind.Monitor {
+            if g.board_of.lookup(pos) is .Some(b) {
+                crew.boards.push((n.pos, g.boards[b].clone()))
+            }
+        }
+        crew.nodes.push(move n)
+    }
+    g.take_crafts(at, mut crew)
+    g.take_fabs(at, mut crew)
+    for pos in places {
+        for face in 0u8..6u8 {
+            if !pos.is_part() {
+                if g.uncover(pos.on(face)) is .Some(look) {
+                    crew.facades.push((at.within(pos).on(face), g.facades.names[look].clone()))
+                }
+            }
+        }
+        if g.graph.find(pos) is .Some(node) {
+            // The port of a tunnel closes; what waits in it is with the piece already.
+            if g.graph.nodes[node].end.wired {
+                g.remnants.push(Remnant { pos, mode: g.graph.nodes[node].end.mode, load: Load.none() })
+            }
+        }
+        let _: Option<Kind> = g.graph.remove(pos)
+        let _: Option<u64> = g.board_of.remove(pos)
+    }
+    g.relink()
+    crew
+}
+
+/// Puts the blocks of `crew` into the world's networks again. The piece they belong to was
+/// `size` large when it was lifted and now lies at `at` after `turn` quarter turns. Returns where
+/// they are.
+pub fn Grid.put_crew(mut g: Grid, crew: Crew, size: Bounds, at: Bounds, turn: u8) -> Vec<Pos> {
+    let out: Vec<Pos> = Vec.new<Pos>()
+    if crew.nodes.is_empty() {
+        return out
+    }
+    g.spread_energy()
+    let homes: Vec<u64> = Vec.new<u64>()
+    for plan in crew.plans {
+        let s: u64 = claim_state(mut g, Pos.at(at.dim, at.x, at.y, at.z))
+        g.states[s].ledger.adopt_plan(plan.clone(), true)
+        homes.push(s)
+    }
+    for n in crew.nodes {
+        let pos: Pos = turn_pos(n.pos, size, at, turn)
+        if !g.graph.add(pos, n.kind) {
+            continue
+        }
+        let i: u64 = g.graph.nodes.len() - 1u64
+        let home: u64 = if n.home < homes.len() { homes[n.home] } else { NONE }
+        let parts: u8 = g.graph.nodes[i].parts
+        let front: u8 = turn_face(n.front, turn)
+        let end: End = End { live: false, open: false, carrier: NONE, through: 0u64, wired: false, sent: 0u64, ..n.end }
+        g.graph.nodes[i] = Node { pos, home, parts, front, end, covers: 0u8, leap: .None, fused: false, net: NONE, parent: NONE, probed: false, ports: 0u32, shape: 0u8, shown: 0u32, swapped: 0u64, ..n.clone() }
+        out.push(pos)
+    }
+    for (seat, name) in crew.facades {
+        let _: bool = g.cover(turn_pos(seat, size, at, turn), name)
+    }
+    g.put_crafts(crew, size, at, turn)
+    g.put_fabs(crew, size, at, turn)
+    for (pos, board) in crew.boards {
+        let to: Pos = turn_pos(pos, size, at, turn)
+        if g.graph.index.contains(to) {
+            g.board_of.insert(to, g.boards.len())
+            g.boards.push(board.clone())
+        }
+    }
+    g.relink()
+    out
+}
+
+/// Where the block or part that was at `p`, counted from the lowest corner of a piece of `size`,
+/// is once the piece lies at `at` after `turn` quarter turns.
+pub fn turn_pos(p: Pos, size: Bounds, at: Bounds, turn: u8) -> Pos {
+    let (x, z): (i32, i32) = size.turn_spot(turn, p.x, p.z)
+    let side: u8 = if p.is_part() { turn_face(p.side, turn) } else { p.side }
+    Pos { dim: at.dim, x: at.x + x, y: at.y + p.y, z: at.z + z, side }
+}

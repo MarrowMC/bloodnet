@@ -1,0 +1,77 @@
+{
+  "parent": "minecraft:block/block",
+  "textures": {
+    "skin": "bloodnet:block/tunnel",
+    "particle": "bloodnet:block/tunnel"
+  },
+  "elements": [
+    {
+      "from": [
+        2,
+        2,
+        0
+      ],
+      "to": [
+        14,
+        14,
+        2
+      ],
+      "faces": {
+        "north": {
+          "uv": [
+            0.25,
+            0.25,
+            6.25,
+            6.25
+          ],
+          "texture": "#skin"
+        },
+        "south": {
+          "uv": [
+            6.75,
+            0.25,
+            12.75,
+            6.25
+          ],
+          "texture": "#skin"
+        },
+        "west": {
+          "uv": [
+            13.25,
+            0.25,
+            14.25,
+            6.25
+          ],
+          "texture": "#skin"
+        },
+        "east": {
+          "uv": [
+            13.25,
+            0.25,
+            14.25,
+            6.25
+          ],
+          "texture": "#skin"
+        },
+        "up": {
+          "uv": [
+            0.25,
+            6.75,
+            6.25,
+            7.75
+          ],
+          "texture": "#skin"
+        },
+        "down": {
+          "uv": [
+            0.25,
+            6.75,
+            6.25,
+            7.75
+          ],
+          "texture": "#skin"
+        }
+      }
+    }
+  ]
+}

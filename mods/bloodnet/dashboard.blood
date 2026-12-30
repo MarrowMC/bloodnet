@@ -1,0 +1,317 @@
+namespace bloodnet
+
+/// Most widgets one dashboard holds.
+pub const BOARD_WIDGETS_MAX: u64 = 8u64
+
+/// What a dashboard widget measures.
+@derive(Copy, Eq)
+pub enum Gauge {
+    /// Bytes in use against the size of all cells.
+    Storage,
+    /// Items moved per second.
+    Traffic,
+    /// Number of open faults.
+    Faults,
+    /// Different items in storage.
+    Types,
+    /// Items stored per second, all items together.
+    Inflow,
+    /// Items taken out per second, all items together.
+    Outflow,
+    /// Stock of one chosen item, against its limit if the plan sets one.
+    Stock,
+    /// How many of one chosen item came in over the last minute.
+    ItemIn,
+    /// How many of one chosen item went out over the last minute.
+    ItemOut,
+    /// Items destroyed by `Void` rules per second.
+    Voided,
+    /// Energy stored against what fits.
+    Energy,
+    /// Energy that came in per tick.
+    EnergyIn,
+    /// Energy used per tick.
+    EnergyOut,
+}
+
+/// How a widget is drawn.
+@derive(Copy, Eq)
+pub enum Look {
+    /// A number.
+    Number,
+    /// A bar from empty to full.
+    Bar,
+    /// A chart of the last minute.
+    Chart,
+}
+
+/// One tile of a dashboard.
+@derive(Copy, Eq)
+pub struct Widget {
+    pub gauge: Gauge
+    pub look: Look
+    /// The item for the gauges that are about one item; 0 otherwise.
+    pub item: u64
+}
+
+/// A dashboard: an ordered list of widgets shown by one Monitor.
+pub struct Board {
+    pub widgets: Vec<Widget>
+}
+
+/// The dashboard a new Monitor starts with.
+pub fn Board.standard() -> Board {
+    Board {
+        widgets: [
+            Widget { gauge: Gauge.Storage, look: Look.Bar, item: 0u64 },
+            Widget { gauge: Gauge.Traffic, look: Look.Chart, item: 0u64 },
+            Widget { gauge: Gauge.Inflow, look: Look.Chart, item: 0u64 },
+            Widget { gauge: Gauge.Faults, look: Look.Number, item: 0u64 },
+        ]
+    }
+}
+
+/// Adds a widget at the end. Returns false when the dashboard is full.
+pub fn Board.add(mut b: Board, w: Widget) -> bool {
+    if b.widgets.len() >= BOARD_WIDGETS_MAX {
+        return false
+    }
+    b.widgets.push(w)
+    true
+}
+
+/// Removes widget `i`, keeping the others in order. Returns false when there is no such widget.
+pub fn Board.drop(mut b: Board, i: u64) -> bool {
+    if i >= b.widgets.len() {
+        return false
+    }
+    for j in i..(b.widgets.len() - 1u64) {
+        b.widgets[j] = b.widgets[j + 1u64]
+    }
+    b.widgets.truncate(b.widgets.len() - 1u64)
+    true
+}
+
+/// Swaps widget `i` with the one before it. Returns false when it is already first.
+pub fn Board.raise(mut b: Board, i: u64) -> bool {
+    if i == 0u64 || i >= b.widgets.len() {
+        return false
+    }
+    b.widgets.swap(i, i - 1u64)
+    true
+}
+
+/// The gauge after `g` in the order players cycle through.
+pub fn Gauge.next(g: Gauge) -> Gauge {
+    match g {
+        .Storage => Gauge.Traffic,
+        .Traffic => Gauge.Faults,
+        .Faults => Gauge.Types,
+        .Types => Gauge.Inflow,
+        .Inflow => Gauge.Outflow,
+        .Outflow => Gauge.Voided,
+        .Voided => Gauge.Stock,
+        .Stock => Gauge.ItemIn,
+        .ItemIn => Gauge.ItemOut,
+        .ItemOut => Gauge.Energy,
+        .Energy => Gauge.EnergyIn,
+        .EnergyIn => Gauge.EnergyOut,
+        .EnergyOut => Gauge.Storage,
+    }
+}
+
+/// The look after `l` in the order players cycle through.
+pub fn Look.next(l: Look) -> Look {
+    match l {
+        .Number => Look.Bar,
+        .Bar => Look.Chart,
+        .Chart => Look.Number,
+    }
+}
+
+/// True for gauges that are about one chosen item.
+pub fn Gauge.per_item(g: Gauge) -> bool {
+    g is .Stock | .ItemIn | .ItemOut
+}
+
+/// Short title of the gauge.
+pub fn Gauge.label(g: Gauge) -> str {
+    match g {
+        .Storage => "Storage, bytes",
+        .Traffic => "Traffic",
+        .Faults => "Faults",
+        .Types => "Item types",
+        .Inflow => "Stored per second",
+        .Outflow => "Taken per second",
+        .Stock => "In stock",
+        .ItemIn => "In, last minute",
+        .ItemOut => "Out, last minute",
+        .Voided => "Destroyed per second",
+        .Energy => "Energy",
+        .EnergyIn => "Energy in, a tick",
+        .EnergyOut => "Energy used, a tick",
+    }
+}
+
+/// Stable number for a gauge, used in save data.
+pub fn Gauge.code(g: Gauge) -> u8 {
+    match g {
+        .Storage => 1u8,
+        .Traffic => 2u8,
+        .Faults => 3u8,
+        .Types => 4u8,
+        .Inflow => 5u8,
+        .Outflow => 6u8,
+        .Stock => 7u8,
+        .ItemIn => 8u8,
+        .ItemOut => 9u8,
+        .Voided => 10u8,
+        .Energy => 11u8,
+        .EnergyIn => 12u8,
+        .EnergyOut => 13u8,
+    }
+}
+
+/// The gauge saved as `code`, if there is one.
+pub fn Gauge.from_code(code: u8) -> Option<Gauge> {
+    match code {
+        1u8 => .Some(Gauge.Storage),
+        2u8 => .Some(Gauge.Traffic),
+        3u8 => .Some(Gauge.Faults),
+        4u8 => .Some(Gauge.Types),
+        5u8 => .Some(Gauge.Inflow),
+        6u8 => .Some(Gauge.Outflow),
+        7u8 => .Some(Gauge.Stock),
+        8u8 => .Some(Gauge.ItemIn),
+        9u8 => .Some(Gauge.ItemOut),
+        10u8 => .Some(Gauge.Voided),
+        11u8 => .Some(Gauge.Energy),
+        12u8 => .Some(Gauge.EnergyIn),
+        13u8 => .Some(Gauge.EnergyOut),
+        _ => .None,
+    }
+}
+
+/// Stable number for a look, used in save data.
+pub fn Look.code(l: Look) -> u8 {
+    match l {
+        .Number => 1u8,
+        .Bar => 2u8,
+        .Chart => 3u8,
+    }
+}
+
+/// The look saved as `code`, if there is one.
+pub fn Look.from_code(code: u8) -> Option<Look> {
+    match code {
+        1u8 => .Some(Look.Number),
+        2u8 => .Some(Look.Bar),
+        3u8 => .Some(Look.Chart),
+        _ => .None,
+    }
+}
+
+/// What a widget shows right now.
+pub struct Reading {
+    /// The headline number.
+    pub value: u64
+    /// What `value` is measured against; 0 when the gauge has no upper end.
+    pub full: u64
+    /// The last minute, oldest first; empty when the gauge keeps no history.
+    pub history: Vec<u64>
+    /// True when the number wants attention.
+    pub alert: bool
+}
+
+/// Reads widget `w` for network `net`.
+pub fn Grid.read(g: Grid, net: u64, w: Widget) -> Reading {
+    let empty: Reading = Reading {
+        value: 0u64
+        full: 0u64
+        history: Vec.new<u64>()
+        alert: false
+    }
+    if net >= g.graph.nets.len() {
+        return empty
+    }
+    let at: u64 = g.graph.nets[net].state
+    let used: u64 = g.states[at].ledger.used
+    let capacity: u64 = g.states[at].ledger.capacity
+    match w.gauge {
+        .Storage => Reading {
+            value: used
+            full: capacity
+            history: g.states[at].meter.fill.to_vec()
+            alert: permille(used, capacity) >= NEARLY_FULL_PM
+            ..empty
+        },
+        .Traffic => Reading {
+            value: g.states[at].meter.flow.last()
+            history: g.states[at].meter.flow.to_vec()
+            ..empty
+        },
+        .Faults => {
+            let n: u64 = g.faults(net).len()
+            Reading { value: n, alert: n > 0u64, ..empty }
+        },
+        .Types => Reading { value: g.states[at].ledger.stacks.len(), ..empty },
+        .Inflow => Reading {
+            value: g.states[at].meter.ins.last()
+            history: g.states[at].meter.ins.to_vec()
+            ..empty
+        },
+        .Outflow => Reading {
+            value: g.states[at].meter.outs.last()
+            history: g.states[at].meter.outs.to_vec()
+            ..empty
+        },
+        .Voided => Reading {
+            value: g.states[at].meter.voids.last()
+            history: g.states[at].meter.voids.to_vec()
+            alert: g.states[at].meter.voids.last() > 0u64
+            ..empty
+        },
+        .Energy => Reading {
+            value: g.energy_of(at) / MILLI
+            full: (g.energy_of(at) + g.energy_room(at)) / MILLI
+            history: [v / MILLI for v in g.states[at].meter.energy.to_vec()]
+            alert: g.power_left(at) is .Some(_)
+            ..empty
+        },
+        .EnergyIn => Reading {
+            value: g.states[at].made / MILLI
+            history: [v / (MILLI * TICKS_PER_SECOND) for v in g.states[at].meter.made.to_vec()]
+            ..empty
+        },
+        .EnergyOut => Reading {
+            value: g.states[at].spent / MILLI
+            history: [v / (MILLI * TICKS_PER_SECOND) for v in g.states[at].meter.spent.to_vec()]
+            ..empty
+        },
+        .Stock => {
+            let limit: u64 = if g.states[at].ledger.rule(w.item) is .Some(r) { r.limit } else { 0u64 }
+            let history: Vec<u64> = if g.states[at].meter.item_slot.lookup(w.item) is .Some(slot) {
+                g.states[at].meter.items[slot].stock.to_vec()
+            } else {
+                Vec.new<u64>()
+            }
+            Reading { value: g.states[at].ledger.count(w.item), full: limit, history: move history, ..empty }
+        },
+        .ItemIn => {
+            let history: Vec<u64> = if g.states[at].meter.item_slot.lookup(w.item) is .Some(slot) {
+                g.states[at].meter.items[slot].ins.to_vec()
+            } else {
+                Vec.new<u64>()
+            }
+            Reading { value: g.states[at].meter.inflow(w.item), history: move history, ..empty }
+        },
+        .ItemOut => {
+            let history: Vec<u64> = if g.states[at].meter.item_slot.lookup(w.item) is .Some(slot) {
+                g.states[at].meter.items[slot].outs.to_vec()
+            } else {
+                Vec.new<u64>()
+            }
+            Reading { value: g.states[at].meter.outflow(w.item), history: move history, ..empty }
+        },
+    }
+}

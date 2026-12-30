@@ -1,0 +1,143 @@
+namespace bloodnet
+
+// The View Cells that narrow down what a Terminal lists. They lie in the Terminal, or in the
+// Wireless Terminal the list is opened from.
+
+/// What holds the View Cells of a list.
+@derive(Copy, Eq)
+pub enum ViewPlace {
+    Nowhere,
+    /// The Terminal at this node.
+    Block { node: u64 },
+    /// The Wireless Terminal at this index in the records.
+    Handset { at: u64 },
+}
+
+/// What holds the View Cells of the open screen.
+pub fn Live.view_place(live: Live) -> ViewPlace {
+    if live.reach.handset != 0u64 {
+        return if live.grid.handset_at(live.reach.handset) is .Some(at) { ViewPlace.Handset { at } } else { ViewPlace.Nowhere }
+    }
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else { return ViewPlace.Nowhere }
+    if live.grid.graph.nodes[node].kind.is_terminal() { ViewPlace.Block { node } } else { ViewPlace.Nowhere }
+}
+
+/// The ids of the cells in its slots, 0 for an empty one. Nothing when it has no slots.
+pub fn Grid.view_slots(g: Grid, place: ViewPlace) -> Vec<u64> {
+    match place {
+        .Nowhere => Vec.new<u64>(),
+        .Block { node } => g.graph.nodes[node].slots.clone(),
+        .Handset { at } => [id for id in g.reach.handsets[at].views],
+    }
+}
+
+/// Puts the cell `id` in slot `slot`, or empties the slot with 0.
+pub fn Grid.set_view(mut g: Grid, place: ViewPlace, slot: u64, id: u64) {
+    match place {
+        .Nowhere => {}
+        .Block { node } => {
+            let _: u64 = if id == 0u64 { g.slot_take(node, slot) } else { g.slot_put(node, slot, id) }
+        }
+        .Handset { at } => { g.reach.handsets[at].views[slot] = id }
+    }
+}
+
+/// The View Cells that go for the open screen. None when it is opened from elsewhere.
+pub fn Live.view_cells(live: Live) -> Vec<u64> {
+    [id for id in live.grid.view_slots(live.view_place()) if id != 0u64]
+}
+
+/// Puts the View Cell in inventory slot `ui` into the first free slot.
+pub fn Live.view_in(mut live: Live, ui: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let slot: u16 = inv_slot(ui)
+    let h: Held = held_of(marrow.WorldRead.player_slot_get(live.screen_player, slot))
+    let place: ViewPlace = live.view_place()
+    if h.count == 0u64 || place == ViewPlace.Nowhere {
+        return
+    }
+    if h.item != id_of(VIEW_CELL_PATH) {
+        live.say("Only View Cells go in here.")
+        return
+    }
+    let slots: Vec<u64> = live.grid.view_slots(place)
+    let free: u64 = NONE
+    for i in 0u64..slots.len() {
+        if slots[i] == 0u64 && free == NONE {
+            free = i
+        }
+    }
+    if free == NONE {
+        live.say("There is no free slot for a cell.")
+        return
+    }
+    let .Cell { id } = live.grid.cell_in(h) else {
+        live.say(CELL_UNKNOWN)
+        return
+    }
+    if !marrow.WorldWrite.set_player_slot(live.screen_player, slot, stack_of(h.item, h.count - 1u64)) {
+        let _: bool = live.grid.retire_blank(id)
+        return
+    }
+    live.grid.set_view(place, free, id)
+    live.dirty = true
+}
+
+/// Hands the View Cell in slot `slot` to the player.
+pub fn Live.view_out(mut live: Live, slot: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let place: ViewPlace = live.view_place()
+    let slots: Vec<u64> = live.grid.view_slots(place)
+    if slot >= slots.len() || slots[slot] == 0u64 {
+        return
+    }
+    live.grid.set_view(place, slot, 0u64)
+    if !live.cell_to_player(live.screen_player, slots[slot]) {
+        live.grid.set_view(place, slot, slots[slot])
+        live.say("Your inventory has no room for the cell.")
+    }
+}
+
+/// Save section of the View Cells in Wireless Terminals. It comes after the one of the terminals.
+pub const SECTION_HANDSET_VIEWS: u8 = 41u8
+
+/// Writes the View Cells of every Wireless Terminal that has any.
+pub fn ReachData.put_views(r: ReachData) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for h in r.handsets {
+        if !h.has_views() {
+            continue
+        }
+        out.push_u64_le(h.id)
+        for id in h.views {
+            out.push_u64_le(id)
+        }
+    }
+    out
+}
+
+/// Reads them back.
+pub fn ReachData.get_views(mut r: ReachData, data: Vec<u8>) -> Option<bool> {
+    let from: std.bytes.Reader = std.bytes.Reader.new(data.view_of())
+    for _ in 0u64..data.len() / (8u64 + VIEW_SLOTS * 8u64) {
+        let id: u64 = from.u64_le()?
+        let views: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+        for i in 0u64..VIEW_SLOTS {
+            views[i] = from.u64_le()?
+        }
+        for h in 0u64..r.handsets.len() {
+            if r.handsets[h].id == id {
+                r.handsets[h].views = views
+            }
+        }
+    }
+    .Some(true)
+}
+
+/// True when there is a View Cell in it.
+pub fn Handset.has_views(h: Handset) -> bool {
+    for id in h.views {
+        if id != 0u64 {
+            return true
+        }
+    }
+    false
+}

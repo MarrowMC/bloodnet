@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "DQD",
+    "GGG",
+    "III"
+  ],
+  "key": {
+    "G": "minecraft:glass",
+    "D": "minecraft:glowstone_dust",
+    "Q": "minecraft:quartz",
+    "I": "minecraft:iron_ingot"
+  },
+  "result": {
+    "id": "bloodnet:blank_pattern",
+    "count": 2
+  }
+}

@@ -1,0 +1,439 @@
+namespace bloodnet
+
+// What the analyser colours a network by. Each layer turns the figures of a block or of a link
+// into a colour; the map, the legend and the overlay in the world all ask here, so a layer looks
+// the same everywhere and can be changed in one place.
+//
+// Red is kept for trouble. What is selected or looked at is white.
+
+/// Drawn where a layer has nothing to say.
+pub const LAY_QUIET: u32 = 0x3C4454FFu32
+/// A device that is simply there.
+pub const LAY_PLAIN: u32 = 0xC4CBD8FFu32
+/// A device of a network that has stopped.
+pub const LAY_OFF: u32 = 0x5D6474FFu32
+pub const LAY_BAD: u32 = 0xF04A55FFu32
+pub const LAY_WARN: u32 = 0xF0B24AFFu32
+pub const LAY_NOTE: u32 = 0x8FB3D9FFu32
+pub const LAY_FINE: u32 = 0x67C08AFFu32
+pub const LAY_MAKES: u32 = 0x9ABA3CFFu32
+pub const LAY_USES: u32 = 0x5B8DEFFFu32
+pub const LAY_KEEPS: u32 = 0xD6DCE8FFu32
+/// Blocks only creative mode has are purple, as they are in the world. Nothing else is.
+pub const LAY_CREATIVE: u32 = 0x9652E0FFu32
+
+/// What the map shows.
+@derive(Copy, Eq)
+pub enum Layer {
+    /// What does not work.
+    Health,
+    /// How many channels each cable carries, and which device has none.
+    Channels,
+    /// Who makes energy and who uses it.
+    Energy,
+    /// What moves where.
+    Traffic,
+    /// How full each Drive is.
+    Storage,
+    /// How far each block is from the Controller.
+    Distance,
+    /// How long ago each block last had a fault.
+    Age,
+}
+
+/// Every layer, the most important first.
+pub fn all_layers() -> Vec<Layer> {
+    [Layer.Health, Layer.Energy, Layer.Channels, Layer.Storage, Layer.Traffic, Layer.Distance, Layer.Age]
+}
+
+/// The layer after this one, back to the first after the last.
+pub fn Layer.after(l: Layer) -> Layer {
+    let all: Vec<Layer> = all_layers()
+    for i in 0u64..all.len() {
+        if all[i] == l {
+            return all[(i + 1u64) % all.len()]
+        }
+    }
+    Layer.Health
+}
+
+/// Its name.
+pub fn Layer.label(l: Layer) -> str {
+    match l {
+        .Health => "Health",
+        .Channels => "Channels",
+        .Energy => "Energy",
+        .Traffic => "Traffic",
+        .Storage => "Storage",
+        .Distance => "Distance",
+        .Age => "Last fault",
+    }
+}
+
+/// Its sign.
+pub fn Layer.glyph(l: Layer) -> u64 {
+    match l {
+        .Health => GLYPH_HEALTH,
+        .Channels => GLYPH_CHANNELS,
+        .Energy => GLYPH_ENERGY,
+        .Traffic => GLYPH_TRAFFIC,
+        .Storage => GLYPH_STORAGE,
+        .Distance => GLYPH_DISTANCE,
+        .Age => GLYPH_CLOCK,
+    }
+}
+
+/// A colour between two others; `t` runs from 0 to 1.
+pub fn blend(a: u32, b: u32, t: f32) -> u32 {
+    let k: f32 = if t < 0.0f32 { 0.0f32 } else if t > 1.0f32 { 1.0f32 } else { t }
+    let out: u32 = 0u32
+    for i in 0u32..4u32 {
+        let shift: u32 = 24u32 - i * 8u32
+        let x: f32 = ((a >> shift) & 0xFFu32).to_f32()
+        let y: f32 = ((b >> shift) & 0xFFu32).to_f32()
+        out = out | ((x + (y - x) * k + 0.5f32).floor().to_u32() << shift)
+    }
+    out
+}
+
+/// The same colour, see-through: `alpha` runs from 0 to 255.
+pub fn faded(rgba: u32, alpha: u32) -> u32 {
+    (rgba & 0xFFFFFF00u32) | (alpha & 0xFFu32)
+}
+
+/// A colour on a scale of three; `t` runs from 0 to 1.
+priv fn scale3(lo: u32, mid: u32, hi: u32, t: f32) -> u32 {
+    if t < 0.5f32 { blend(lo, mid, t * 2.0f32) } else { blend(mid, hi, t * 2.0f32 - 1.0f32) }
+}
+
+/// `part` of `whole` from 0 to 1, with the low end pulled up so that a little still shows.
+priv fn portion(part: u64, whole: u64) -> f32 {
+    if whole == 0u64 {
+        return 0.0f32
+    }
+    std.f32.sqrt(least(part, whole).to_f32() / whole.to_f32())
+}
+
+/// The colour of a cable that carries `used` of `limit` channels; without a limit all in use look
+/// alike.
+pub fn channel_color(used: u64, limit: u64) -> u32 {
+    if used == 0u64 {
+        return LAY_QUIET
+    }
+    if limit == 0u64 {
+        return 0xC4DCFFFFu32
+    }
+    if used >= limit {
+        return LAY_WARN
+    }
+    blend(0x4A6CA8FFu32, 0xC4DCFFFFu32, used.to_f32() / limit.to_f32())
+}
+
+/// The colour for moving `part` when the busiest cable moves `whole`.
+pub fn traffic_color(part: u64, whole: u64) -> u32 {
+    if part == 0u64 {
+        return LAY_QUIET
+    }
+    scale3(0x27607AFFu32, 0x49BFE0FFu32, 0xEAFBFFFFu32, portion(part, whole))
+}
+
+/// The colour of a Drive that is `pm` thousandths full.
+pub fn fill_color(pm: u64) -> u32 {
+    if pm >= NEARLY_FULL_PM {
+        return LAY_WARN
+    }
+    blend(0x2C6E62FFu32, 0x74E0B8FFu32, pm.to_f32() / 1000.0f32)
+}
+
+/// The colour `depth` steps from the root when the farthest block is `far` away.
+pub fn distance_color(depth: u32, far: u32) -> u32 {
+    let t: f32 = if far == 0u32 { 0.0f32 } else { depth.to_f32() / far.to_f32() }
+    scale3(0xF1F5FFFFu32, 0x7C9BDCFFu32, 0x2C4377FFu32, t)
+}
+
+/// The colour of a block's sign where nothing else is to be said about it: `plain`, or purple for
+/// what only creative mode has.
+pub fn kind_color(k: Kind, plain: u32) -> u32 {
+    if k is .CreativeCell | .CreativeSource { LAY_CREATIVE } else { plain }
+}
+
+/// How long ago a fault can be to count as one of the steps of the `Age` layer, in seconds, with
+/// the step's colour and name.
+pub fn age_steps() -> Vec<(u64, u32, str)> {
+    [
+        (5u64, LAY_BAD, "now"),
+        (60u64, 0xF0B24AFFu32, "1 min"),
+        (600u64, 0xB08A4CFFu32, "10 min"),
+        (3600u64, 0x7A6748FFu32, "1 hour"),
+    ]
+}
+
+/// The colour of a block whose last fault was at tick `last`; 0 means never.
+pub fn age_color(now: u64, last: u64) -> u32 {
+    if last == 0u64 {
+        return LAY_QUIET
+    }
+    let secs: u64 = minus(now, last) / TICKS_PER_SECOND
+    for (until, rgba, _) in age_steps() {
+        if secs < until {
+            return rgba
+        }
+    }
+    LAY_QUIET
+}
+
+/// The colour a cable is drawn in: its dye, calmed down for a dark map. Red dye is turned to a
+/// dusty rose, because red means trouble here.
+pub fn tint_color(tint: u8) -> u32 {
+    let colors: [u32; 17] = [
+        0xE4E7ECFFu32, 0xD98A4EFFu32, 0xB767B8FFu32, 0x6FA8D8FFu32, 0xD9C25CFFu32, 0x8FBF5AFFu32, 0xD99BB0FFu32, 0x666D7BFFu32,
+        0xA3A9B4FFu32, 0x4FA3A8FFu32, 0x8A63C4FFu32, 0x5470C6FFu32, 0x8A6A4FFFu32, 0x5E8C52FFu32, 0xA8707AFFu32, 0x454A56FFu32,
+        0x8590A4FFu32,
+    ]
+    if tint < 17u8 { colors[tint.to_u64()] } else { colors[16u64] }
+}
+
+/// The colour for a fault of severity `s`.
+pub fn trouble_color(s: Severity) -> u32 {
+    match s {
+        .Failure => LAY_BAD,
+        .Warning => LAY_WARN,
+        .Note => LAY_NOTE,
+    }
+}
+
+/// True for the blocks whose job is to store energy.
+pub fn Kind.keeps_energy(k: Kind) -> bool {
+    k is .EnergyCell | .DenseCell | .CoreCell | .CreativeCell
+}
+
+/// The colour of spot `i` on a layer, and whether the layer has anything to say about it.
+pub fn Scan.spot_color(s: Scan, l: Layer, i: u64) -> (u32, bool) {
+    let p: Spot = s.spots[i]
+    match l {
+        .Health => {
+            if p.trouble is .Some(t) {
+                return (trouble_color(t), true)
+            }
+            if p.starved {
+                return (LAY_BAD, true)
+            }
+            if !s.summary.online {
+                return (LAY_OFF, false)
+            }
+            (if p.kind.is_cable() { tint_color(p.tint) } else { kind_color(p.kind, LAY_PLAIN) }, true)
+        }
+        .Channels => {
+            if p.starved {
+                return (LAY_BAD, true)
+            }
+            if p.kind.is_cable() {
+                return (channel_color(p.channels, p.limit), p.channels > 0u64)
+            }
+            (if p.served || p.kind == Kind.Heart { LAY_PLAIN } else { LAY_QUIET }, p.served || p.kind == Kind.Heart)
+        }
+        .Energy => {
+            if p.made > 0u64 {
+                return (blend(0x5C7028FFu32, LAY_MAKES, portion(p.made, s.most_made)), true)
+            }
+            if p.kind.keeps_energy() {
+                return (LAY_KEEPS, true)
+            }
+            if p.used > 0u64 {
+                return (blend(0x34548CFFu32, 0x8DB4FFFFu32, portion(p.used, s.most_used)), true)
+            }
+            (LAY_QUIET, false)
+        }
+        .Traffic => {
+            let flow: u64 = p.up + p.down
+            (traffic_color(flow, s.most_flow), flow > 0u64)
+        }
+        .Storage => {
+            if p.kind != Kind.Drive || p.room == 0u64 {
+                return (LAY_QUIET, false)
+            }
+            if p.held > p.room {
+                return (LAY_BAD, true)
+            }
+            (fill_color(permille(p.held, p.room)), true)
+        }
+        .Distance => (distance_color(p.depth, s.summary.max_depth), true),
+        .Age => (age_color(s.tick, p.last_fault), age_color(s.tick, p.last_fault) != LAY_QUIET),
+    }
+}
+
+/// How much a layer makes of something in the world. What is fine stays in the background, so that
+/// what matters is seen first.
+@derive(Copy, Eq)
+pub enum Voice {
+    /// The layer has nothing to say about it.
+    Silent,
+    /// It is as it should be.
+    Quiet,
+    /// It is what the layer is about.
+    Plain,
+    /// The player should see to it.
+    Loud,
+}
+
+/// Its place in the order from silent to loud.
+pub fn Voice.rank(v: Voice) -> u8 {
+    match v {
+        .Silent => 0u8,
+        .Quiet => 1u8,
+        .Plain => 2u8,
+        .Loud => 3u8,
+    }
+}
+
+/// The colour of a sound network in the world: one for all of it, so that only a fault has a colour.
+pub const LAY_CALM: u32 = 0xA9B8D0FFu32
+
+/// How much layer `l` makes of spot `i`.
+pub fn Scan.voice(s: Scan, l: Layer, i: u64) -> Voice {
+    let p: Spot = s.spots[i]
+    match l {
+        .Health => if p.starved || p.trouble is .Some(_) { Voice.Loud } else { Voice.Quiet },
+        .Channels => {
+            if p.starved || (p.kind.is_cable() && s.summary.hearts > 0u64 && at_limit(p.channels, p.limit)) {
+                Voice.Loud
+            } else if p.kind.is_cable() {
+                if p.channels > 0u64 { Voice.Plain } else { Voice.Silent }
+            } else if p.served || p.kind == Kind.Heart {
+                Voice.Quiet
+            } else {
+                Voice.Silent
+            }
+        }
+        .Energy => {
+            if p.made > 0u64 || p.kind.keeps_energy() {
+                Voice.Plain
+            } else if p.used == 0u64 || p.kind.is_cable() {
+                Voice.Silent
+            } else if p.used * 3u64 >= s.most_used {
+                // Of those that use energy only the largest are worth a look.
+                Voice.Plain
+            } else {
+                Voice.Quiet
+            }
+        }
+        .Traffic => if p.up + p.down > 0u64 { Voice.Plain } else { Voice.Silent },
+        .Storage => {
+            if p.kind != Kind.Drive || p.room == 0u64 {
+                Voice.Silent
+            } else if p.held > p.room || permille(p.held, p.room) >= NEARLY_FULL_PM {
+                Voice.Loud
+            } else {
+                Voice.Plain
+            }
+        }
+        .Distance => Voice.Plain,
+        .Age => {
+            if age_color(s.tick, p.last_fault) == LAY_QUIET {
+                Voice.Silent
+            } else if minus(s.tick, p.last_fault) < 60u64 * TICKS_PER_SECOND {
+                Voice.Loud
+            } else {
+                Voice.Plain
+            }
+        }
+    }
+}
+
+/// The colour of spot `i` in the world.
+pub fn Scan.world_color(s: Scan, l: Layer, i: u64) -> u32 {
+    let (rgba, _): (u32, bool) = s.spot_color(l, i)
+    if l == Layer.Health && s.summary.online && s.voice(l, i) == Voice.Quiet {
+        return kind_color(s.spots[i].kind, LAY_CALM)
+    }
+    if l == Layer.Traffic {
+        return flow_color(s.spots[i].up + s.spots[i].down, s.most_flow)
+    }
+    if rgba == LAY_PLAIN { LAY_CALM } else { rgba }
+}
+
+/// The colour for moving `part` in the world when the busiest cable moves `whole`.
+pub fn flow_color(part: u64, whole: u64) -> u32 {
+    if part == 0u64 { LAY_QUIET } else { blend(0x27607AFFu32, 0x49BFE0FFu32, portion(part, whole)) }
+}
+
+/// How much a layer makes of a stretch of cable drawn in `rgba`.
+pub fn Layer.link_voice(l: Layer, rgba: u32) -> Voice {
+    if l == Layer.Health {
+        Voice.Quiet
+    } else if rgba == LAY_QUIET {
+        Voice.Silent
+    } else if l == Layer.Channels && (rgba == LAY_WARN || rgba == LAY_BAD) {
+        Voice.Loud
+    } else {
+        Voice.Plain
+    }
+}
+
+/// The colour of the link between spot `child` and the next block towards the root.
+pub fn Scan.link_color(s: Scan, l: Layer, child: u64) -> u32 {
+    let up: u64 = s.spots[child].parent
+    // The link looks like the cable at one of its ends; between two devices, like either.
+    let cable: u64 = if up == NONE || s.spots[child].kind.is_cable() { child } else { up }
+    match l {
+        .Health => {
+            let (rgba, _): (u32, bool) = s.spot_color(l, cable)
+            if s.spots[cable].kind.is_cable() || !s.summary.online { rgba } else { tint_color(TINT_PLAIN) }
+        }
+        .Channels => {
+            // What passes a link is what its far end has taken; only cables fill up.
+            let used: u64 = s.spots[child].channels
+            if s.spots[child].starved { LAY_BAD } else { channel_color(used, s.spots[cable].limit) }
+        }
+        .Energy | .Storage => LAY_QUIET,
+        .Traffic => traffic_color(s.spots[child].up + s.spots[child].down, s.most_flow),
+        .Distance => distance_color(s.spots[child].depth, s.summary.max_depth),
+        .Age => if s.spots[cable].kind.is_cable() { age_color(s.tick, s.spots[cable].last_fault) } else { LAY_QUIET },
+    }
+}
+
+/// An amount in tenths a second, as text: "0.4", "12", "1.2k".
+pub fn rate_text(tenths: u64) -> str {
+    if tenths < 100u64 && tenths % 10u64 != 0u64 {
+        return "${tenths / 10u64}.${tenths % 10u64}"
+    }
+    short_count((tenths + 5u64) / 10u64)
+}
+
+/// What the figures of a spot say on a layer, in a few words; empty when there is nothing to say.
+pub fn Scan.spot_figure(s: Scan, l: Layer, i: u64) -> str {
+    let p: Spot = s.spots[i]
+    match l {
+        .Health => if p.trouble is .Some(_) { "" } else if p.starved { "No channel" } else if s.summary.online { "Working" } else { "Stopped" },
+        .Channels => {
+            if p.starved {
+                "No channel"
+            } else if p.kind == Kind.Heart {
+                "Gives out ${s.summary.channels} channels"
+            } else if p.kind.is_cable() {
+                if s.summary.hearts == 0u64 { "Carries channels for ${s.summary.channels} devices" } else { "Carries ${of_limit(p.channels, p.limit)} channels" }
+            } else if p.served {
+                "Has its channel"
+            } else {
+                "Needs no channel"
+            }
+        }
+        .Energy => {
+            if p.made > 0u64 {
+                "Makes ${bu_rate(p.made)} BU a tick"
+            } else if p.used > 0u64 {
+                "Uses ${bu_rate(p.used)} BU a tick"
+            } else if p.kind == Kind.CreativeCell {
+                "Endless energy"
+            } else if p.kind.keeps_energy() {
+                "Stores ${short_count(p.kind.spec().energy / MILLI)} BU"
+            } else {
+                "Uses no energy"
+            }
+        }
+        .Traffic => if p.up + p.down == 0u64 { "Nothing moves here" } else { "${rate_text(p.up + p.down)} items a second" },
+        .Storage => if p.kind != Kind.Drive { "" } else if p.room == 0u64 { "No cells" } else if p.packed > 0u64 { "${percent(permille(p.held, p.room))} full, ${p.packed} of ${p.cells} cells full" } else { "${percent(permille(p.held, p.room))} full" },
+        .Distance => if p.depth == 0u32 { "Every route leads here" } else if p.depth == 1u32 { "1 block away" } else { "${p.depth} blocks away" },
+        .Age => if p.last_fault == 0u64 { "No fault so far" } else { "Last fault ${ago(s.tick, p.last_fault)}" },
+    }
+}

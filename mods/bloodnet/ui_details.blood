@@ -1,0 +1,653 @@
+namespace bloodnet
+
+// The panel on the right of the analyser: everything about the selected block, or every figure of the
+// network. What matters most for the block comes first and large, and what is as it should be is left
+// out or stands at the end.
+
+/// Items towards the root, and away from it.
+pub const AN_IN: u32 = 0x3FB4D8FFu32
+pub const AN_OUT: u32 = 0xD6DCE8FFu32
+/// Storage in use.
+pub const AN_STORE: u32 = 0x4FB79AFFu32
+
+/// Writes the panel from the top down and keeps count of how far it got.
+priv struct Column {
+    pub px: Pixels
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    /// Where the panel ends.
+    pub low: f32
+    pub sm: f32
+}
+
+/// What is left free over the heading of a section.
+priv const HEAD_GAP: f32 = 8.0f32
+
+/// The heading of a section.
+priv fn Column.head(mut c: Column, title: str) needs { marrow.Ui } {
+    c.y = c.y + HEAD_GAP
+    ink_text(title, c.x, c.y, c.sm, INK_TEXT)
+    c.y = c.y + ink_row(c.sm) + 2.0f32
+}
+
+/// A large figure with what it means beside it.
+priv fn Column.figure(mut c: Column, figure: str, unit: str, rgba: u32) needs { marrow.Ui } {
+    let big: f32 = c.px.large()
+    let k: f32 = if ink_width(figure, big) + 4.0f32 + ink_width(unit, c.sm) <= c.w { big } else { 1.0f32 }
+    let base: f32 = c.y + (8.0f32 * big).floor()
+    ink_text(figure, c.x, base - (8.0f32 * k).floor(), k, rgba)
+    let left: f32 = c.x + ink_width(figure, k) + 4.0f32
+    ink_text(ink_fit(unit, c.x + c.w - left, c.sm), left, base - 7.0f32, c.sm, INK_SOFT)
+    c.y = base + 4.0f32
+}
+
+/// What something is on the left, how much on the right.
+priv fn Column.pair(mut c: Column, what: str, value: str, rgba: u32) needs { marrow.Ui } {
+    let left: f32 = ink_right(value, c.x + c.w, c.y, c.sm, rgba)
+    ink_text(ink_fit(what, left - c.x - 3.0f32, c.sm), c.x, c.y, c.sm, INK_SOFT)
+    c.y = c.y + ink_row(c.sm)
+}
+
+priv fn Column.text(mut c: Column, s: str, rgba: u32) needs { marrow.Ui } {
+    c.y = ink_block(s, c.x, c.y, c.w, c.sm, rgba)
+}
+
+/// A bar filled to `part` of `whole`.
+priv fn Column.gauge(mut c: Column, part: u64, whole: u64, rgba: u32) needs { marrow.Ui } {
+    ink(c.x, c.y, c.w, 3.0f32, 0x232936FFu32)
+    ink(c.x, c.y, c.w * permille(part, whole).to_f32() / 1000.0f32, 3.0f32, rgba)
+    c.y = c.y + 6.0f32
+}
+
+/// The panel.
+pub fn draw_details(mut live: Live, r: marrow.Rect, m: Mouse) needs { marrow.Ui } {
+    let px: Pixels = live.analyser.pixels.clone()
+    let sm: f32 = px.small()
+    // What does not fit is reached by scrolling; how tall it is was seen when it was last drawn.
+    let of: str = if live.analyser.picked is .Some(pos) { pos_text(pos) } else { "all" }
+    let tall: f32 = live.analyser.tall
+    let at: f32 = if tall > r.h { ink_scroll(m, "bloodnet.an.details.${of}", r, tall, 18.0f32) } else { 0.0f32 }
+    let c: Column = Column { px, x: r.x + AN_EDGE, y: r.y + AN_EDGE - at, w: r.w - AN_EDGE * 2.0f32, low: r.y + r.h - 3.0f32, sm }
+    marrow.Ui.push_clip(r)
+    if live.analyser.picked is .Some(pos) {
+        if live.scan.at.lookup(pos) is .Some(i) {
+            draw_block(mut live, mut c, i)
+        } else {
+            draw_gone(mut live, mut c, pos)
+        }
+    } else if live.scan.alone() {
+        draw_block(mut live, mut c, 0u64)
+    } else {
+        draw_whole(mut live, mut c)
+    }
+    live.analyser.tall = c.y + at - r.y + 3.0f32
+    if tall > r.h {
+        ink(r.x + r.w - 2.0f32, r.y + at * r.h / tall, 1.0f32, r.h * r.h / tall, 0x3A4356FFu32)
+    }
+    marrow.Ui.pop_clip()
+}
+
+/// The sign and the name at the top, and a cross that takes the selection away.
+priv fn draw_name(mut live: Live, mut c: Column, glyph: u64, rgba: u32, name: str) needs { marrow.Ui } {
+    ink_plate(c.x, c.y, 16.0f32, 16.0f32, 0x1D222DFFu32)
+    ink_sign(c.px, glyph, c.x + 2.0f32, c.y + 2.0f32, 12u64, rgba)
+    let wide: f32 = c.w - 32.0f32
+    if ui_text_w(name) <= wide {
+        ui_text("bloodnet.an.name", name, c.x + 20.0f32, c.y + 1.0f32, INK_TEXT)
+    } else {
+        ui_text("bloodnet.an.name", ui_fit(name, wide), c.x + 20.0f32, c.y + 1.0f32, INK_TEXT)
+    }
+    if !live.scan.alone() && ink_button(c.px, "bloodnet.an.clear", "Close", GLYPH_CLOSE, c.x + c.w - 10.0f32, c.y - 2.0f32, false) {
+        live.analyser.picked = .None
+        live.analyser.facts = false
+    }
+}
+
+/// What the block is doing, in a few words, and the colour that goes with it.
+priv fn state_of_spot(s: Scan, i: u64) -> (str, u32) {
+    let p: Spot = s.spots[i]
+    if p.trouble is .Some(t) {
+        for f in s.findings {
+            if f.fault.pos == p.pos {
+                return (f.fault.kind.state(), trouble_color(t))
+            }
+        }
+    }
+    if p.kind.stands_alone() {
+        return ("Needs no network", INK_SOFT)
+    }
+    if !s.summary.online {
+        return ("Stopped with its network", LAY_BAD)
+    }
+    if p.starved {
+        return ("Has no channel", LAY_BAD)
+    }
+    if p.up + p.down > 0u64 {
+        return ("Working, items moving", LAY_FINE)
+    }
+    if p.made > 0u64 { ("Working, making energy", LAY_FINE) } else { ("Working", LAY_FINE) }
+}
+
+/// The one figure that matters most about a block, what it counts, its colour, and a share of a
+/// whole to show under it. Nothing for a block that has none.
+pub fn Scan.lead(s: Scan, i: u64) -> Option<(str, str, u32, Option<u64>)> {
+    let p: Spot = s.spots[i]
+    let m: Summary = s.summary
+    if p.kind.is_cable() {
+        if m.hearts == 0u64 || p.limit == 0u64 {
+            return .None
+        }
+        return .Some(("${p.channels} of ${p.limit}", "channels", if at_limit(p.channels, p.limit) { LAY_WARN } else { INK_TEXT }, .Some(permille(p.channels, p.limit))))
+    }
+    if p.room > 0u64 {
+        let pm: u64 = permille(p.held, p.room)
+        return .Some((percent(pm), "${short_count(p.held)} of ${short_count(p.room)} bytes", if pm >= NEARLY_FULL_PM { LAY_WARN } else { INK_TEXT }, .Some(pm)))
+    }
+    if p.made > 0u64 {
+        return .Some(("+${bu_rate(p.made)}", "BU a tick", INK_TEXT, .None))
+    }
+    if p.kind == Kind.CreativeCell {
+        return .Some(("Endless", "energy", INK_TEXT, .None))
+    }
+    if p.kind.keeps_energy() || p.kind == Kind.Heart {
+        let pm: u64 = permille(m.energy, m.energy_cap)
+        return .Some((if m.endless { "Endless" } else { percent(pm) }, if m.endless { "energy" } else { "of its energy" }, if m.online { INK_TEXT } else { LAY_BAD }, if m.endless { .None } else { .Some(pm) }))
+    }
+    if p.up + p.down > 0u64 {
+        return .Some((rate_text(p.up + p.down), if p.up == 0u64 { "a second out of the network" } else if p.down == 0u64 { "a second into the network" } else { "a second" }, INK_TEXT, .None))
+    }
+    .None
+}
+
+priv fn draw_block(mut live: Live, mut c: Column, i: u64) needs { marrow.Ui } {
+    let p: Spot = live.scan.spots[i]
+    draw_name(mut live, mut c, p.kind.glyph(), kind_color(p.kind, INK_TEXT), p.kind.label())
+    let known: bool = live.scan.version == live.grid.graph.version && live.scan.summary.online
+    let (state, rgba): (str, u32) = if p.kind.is_fab() && known && !p.starved && p.trouble is .None { live.grid.fab_word(p.pos) } else { state_of_spot(live.scan, i) }
+    ink_plate(c.x + 20.0f32, c.y + 11.0f32, 4.0f32, 4.0f32, rgba)
+    ink_text(ink_fit(state, c.w - 28.0f32, c.sm), c.x + 27.0f32, c.px.mid(c.y + 13.0f32), c.sm, if rgba == LAY_FINE { INK_SOFT } else { rgba })
+    c.y = c.y + 22.0f32
+    for f in live.scan.findings {
+        // A stopped network is explained at every block of it.
+        if f.fault.pos != p.pos && live.scan.summary.online {
+            continue
+        }
+        draw_trouble(mut c, f.fault)
+        break
+    }
+    if live.scan.lead(i) is .Some((figure, unit, rgba, part)) {
+        c.y = c.y + 2.0f32
+        c.figure(figure, unit, rgba)
+        if part is .Some(pm) {
+            c.gauge(pm, 1000u64, if rgba != INK_TEXT { rgba } else if p.kind.is_cable() { channel_color(pm, 1000u64) } else if p.room > 0u64 { fill_color(pm) } else { LAY_KEEPS })
+        }
+    }
+    if p.kind.bays() > 0u64 && !p.kind.is_terminal() {
+        draw_cells(live, mut c, p)
+    }
+    if p.kind.is_fab() && known {
+        draw_fab(live, mut c, p)
+    }
+    if !p.kind.stands_alone() {
+        draw_route(mut live, mut c, i)
+    }
+    draw_moving(live, mut c, i)
+    c.head("Details")
+    draw_energy(live, mut c, i)
+    draw_settings(live, mut c, p)
+    let dim: str = if p.pos.dim == 0i32 { "Overworld" } else if p.pos.dim == -1i32 { "Nether" } else if p.pos.dim == 1i32 { "End" } else { "dimension ${p.pos.dim}" }
+    c.pair(if p.pos.is_part() { "${dim}, ${side_name(p.pos.side)}" } else { dim }, pos_text(p.pos), INK_TEXT)
+}
+
+/// What is wrong with the block and what to do, on a plate of its own.
+priv fn draw_trouble(mut c: Column, f: Fault) needs { marrow.Ui } {
+    let rgba: u32 = trouble_color(f.kind.severity())
+    let wide: f32 = c.w - 13.0f32
+    let lines: u64 = ui_wrap(f.reason(), wide / c.sm).len() + ui_wrap(f.advice(), wide / c.sm).len()
+    let h: f32 = lines.to_f32() * ink_row(c.sm) + 9.0f32
+    ink_plate(c.x, c.y, c.w, h, faded(rgba, 0x1Cu32))
+    ink(c.x, c.y, 2.0f32, h, rgba)
+    let y: f32 = ink_block(f.advice(), c.x + 7.0f32, c.y + 4.0f32, wide, c.sm, INK_TEXT)
+    let _: f32 = ink_block(f.reason(), c.x + 7.0f32, y + 2.0f32, wide, c.sm, INK_SOFT)
+    c.y = c.y + h + 4.0f32
+}
+
+/// The side of a block in words.
+pub fn side_name(side: u8) -> str {
+    match side {
+        0u8 => "bottom",
+        1u8 => "top",
+        2u8 => "north side",
+        3u8 => "south side",
+        4u8 => "west side",
+        5u8 => "east side",
+        _ => "whole block",
+    }
+}
+
+/// A few blocks in a row on a route that look the same.
+priv struct Leg {
+    pub from: u64
+    pub to: u64
+    pub spot: u64
+}
+
+/// The route from `route[1]` on, cut where the cable, its dye or its channels change.
+priv fn legs_of(s: Scan, route: Vec<u64>) -> Vec<Leg> {
+    let out: Vec<Leg> = Vec.new<Leg>()
+    let from: u64 = 1u64
+    while from < route.len() {
+        let a: Spot = s.spots[route[from]]
+        let end: u64 = from + 1u64
+        while end < route.len() {
+            let b: Spot = s.spots[route[end]]
+            if b.kind != a.kind || b.tint != a.tint || b.channels != a.channels {
+                break
+            }
+            end = end + 1u64
+        }
+        out.push(Leg { from: from - 1u64, to: end - 1u64, spot: route[from] })
+        from = end
+    }
+    out
+}
+
+/// The way to the root: the cables it takes, and under them how many channels each carries.
+/// A stretch can be clicked to go there.
+priv fn draw_route(mut live: Live, mut c: Column, i: u64) needs { marrow.Ui } {
+    let route: Vec<u64> = live.scan.route(i)
+    let routed: bool = live.scan.summary.hearts > 0u64
+    if route.len() < 2u64 || live.scan.spots[i].kind == Kind.Heart {
+        c.head(if routed { "All routes end here" } else { "The root: all routes end here" })
+        c.pair("Channels in use", if routed { "${live.scan.summary.channels}" } else { of_limit(live.scan.summary.channels, live.scan.summary.ad_hoc) }, INK_TEXT)
+        return
+    }
+    let top: f32 = c.y + HEAD_GAP
+    c.head(if routed { "Route to the Controller" } else { "Route to the root" })
+    let _: f32 = ink_right(if route.len() == 2u64 { "1 block" } else { "${route.len() - 1u64} blocks" }, c.x + c.w, top, c.sm, INK_SOFT)
+    let steps: f32 = (route.len() - 1u64).to_f32()
+    let x: f32 = c.x + 11.0f32
+    let w: f32 = c.w - 22.0f32
+    let y: f32 = c.y + 4.0f32
+    ink_sign(c.px, live.scan.spots[i].kind.glyph(), c.x, c.y, 8u64, kind_color(live.scan.spots[i].kind, INK_TEXT))
+    ink_sign(c.px, if routed { GLYPH_HEART } else { GLYPH_ROOT }, c.x + c.w - 8.0f32, c.y, 8u64, INK_TEXT)
+    let bars: f32 = 10.0f32
+    let legs: Vec<Leg> = legs_of(live.scan, route)
+    let carried: bool = false
+    for k in 0u64..legs.len() {
+        let p: Spot = live.scan.spots[legs[k].spot]
+        let t: f32 = if p.kind == Kind.Capillary { c.px.stroke(0.6f32) } else if p.kind.is_dense() { c.px.stroke(3.0f32) } else { c.px.stroke(1.6f32) }
+        let x0: f32 = whole_pixel(c.px, x + w * legs[k].from.to_f32() / steps)
+        let x1: f32 = whole_pixel(c.px, x + w * legs[k].to.to_f32() / steps)
+        ink(x0, y - t * 0.5f32, x1 - x0, t, if p.kind.is_cable() { tint_color(p.tint) } else { INK_TEXT })
+        if !routed || p.limit == 0u64 {
+            continue
+        }
+        carried = true
+        let r: marrow.Rect = marrow.rect(x0, c.y + 11.0f32, x1 - x0 - c.px.one(), bars)
+        let label: str = "${p.kind.label()}: ${p.channels} of ${p.limit} channels"
+        let hit: marrow.Interaction = marrow.Ui.sense("bloodnet.an.leg.${k}", marrow.UiRole.Button, label, r)
+        ink(r.x, r.y, r.w, bars, if hit.hovered { 0x2B3242FFu32 } else { 0x1D222DFFu32 })
+        let h: f32 = whole_pixel(c.px, bars * least(p.channels, p.limit).to_f32() / p.limit.to_f32())
+        ink(r.x, r.y + bars - h, r.w, h, channel_color(p.channels, p.limit))
+        if hit.hovered {
+            ink_tip(c.px, label)
+        }
+        if hit.clicked {
+            live.analyser.show(p.pos)
+        }
+    }
+    c.y = c.y + (if carried { 11.0f32 + bars + 3.0f32 } else { 11.0f32 })
+    if routed && !live.scan.spots[i].starved && live.scan.version == live.grid.graph.version {
+        if live.grid.graph.tightest(live.scan.spots[i].node) is .Some(hop) {
+            c.pair("Fullest cable", "${hop.channels} of ${hop.limit} channels", if hop.channels >= hop.limit { LAY_WARN } else { INK_TEXT })
+        }
+    }
+    draw_own_channel(mut live, mut c, i)
+}
+
+/// Whether the block has its channel, and where the way is full when it has none.
+priv fn draw_own_channel(mut live: Live, mut c: Column, i: u64) needs { marrow.Ui } {
+    let p: Spot = live.scan.spots[i]
+    if live.scan.summary.hearts == 0u64 {
+        c.pair("Channels of the network", of_limit(live.scan.summary.wanted, live.scan.summary.ad_hoc), if p.starved { LAY_BAD } else { INK_TEXT })
+        return
+    }
+    if p.kind.is_cable() {
+        // How many it carries is the large figure at the top already.
+        return
+    }
+    if !p.starved {
+        c.pair("Channel", if p.served { "has one" } else { "needs none" }, INK_TEXT)
+        return
+    }
+    if live.scan.version != live.grid.graph.version {
+        return
+    }
+    if live.grid.graph.tightest(p.node) is .Some(hop) {
+        let hit: marrow.Interaction = marrow.Ui.sense("bloodnet.an.tight", marrow.UiRole.Button, "Show the block that is full", marrow.rect(c.x, c.y - 1.0f32, c.w, ink_row(c.sm)))
+        if hit.hovered {
+            ink_plate(c.x - 2.0f32, c.y - 2.0f32, c.w + 4.0f32, ink_row(c.sm) + 1.0f32, 0x1D222DFFu32)
+            ink_tip(c.px, "Show it on the map")
+        }
+        c.pair("Full: ${hop.kind.label()}", "${hop.channels} of ${hop.limit}", LAY_BAD)
+        if hit.clicked {
+            live.analyser.layer = Layer.Channels
+            live.analyser.show(hop.pos)
+        }
+    }
+}
+
+priv fn draw_energy(live: Live, mut c: Column, i: u64) needs { marrow.Ui } {
+    let p: Spot = live.scan.spots[i]
+    let holds: u64 = p.kind.spec().energy
+    if p.used > 0u64 {
+        c.pair("Uses", "${bu_rate(p.used)} BU/t", INK_TEXT)
+    }
+    if p.kind != Kind.CreativeCell && (p.kind.keeps_energy() || p.kind == Kind.Heart) {
+        // The network fills its stores evenly, so each holds its share.
+        let pm: u64 = permille(live.scan.summary.energy, live.scan.summary.energy_cap)
+        c.pair("Stores", "${short_count(holds / 1000u64 * pm / MILLI)} of ${short_count(holds / MILLI)} BU", INK_TEXT)
+    }
+}
+
+/// The storage cells in a block, laid out as they sit in it: a Drive has two columns, an IO Port
+/// has the cells it works on at the left and those it is done with at the right.
+priv fn draw_cells(live: Live, mut c: Column, p: Spot) needs { marrow.Ui } {
+    let port: bool = p.kind == Kind.IoPort
+    if p.room == 0u64 {
+        c.head("Storage cells")
+    }
+    if live.scan.version != live.grid.graph.version {
+        return
+    }
+    let slots: Vec<u64> = live.grid.graph.nodes[p.node].slots.clone()
+    if p.kind == Kind.Drive && p.cells > 0u64 {
+        c.pair("Cells", if p.packed > 0u64 { "${p.cells}, ${p.packed} full" } else { "${p.cells}" }, INK_TEXT)
+        c.y = c.y + 2.0f32
+    }
+    let columns: u64 = least(slots.len(), 2u64)
+    let rows: u64 = slots.len() / columns
+    let w: f32 = ((c.w - 2.0f32 * (columns - 1u64).to_f32()) / columns.to_f32()).floor()
+    if port {
+        ink_text("to work on", c.x, c.y, c.sm, INK_SOFT)
+        ink_text("done", c.x + w + 2.0f32, c.y, c.sm, INK_SOFT)
+        c.y = c.y + ink_row(c.sm)
+    }
+    let crowded: u64 = 0u64
+    for k in 0u64..slots.len() {
+        let (col, row): (u64, u64) = if port { (k / rows, k % rows) } else { (k % columns, k / columns) }
+        let r: marrow.Rect = marrow.rect(c.x + col.to_f32() * (w + 2.0f32), c.y + row.to_f32() * 10.0f32, w, 9.0f32)
+        let .Some(at) = live.grid.cell_of.lookup(slots[k]) else {
+            ink(r.x, r.y, r.w, r.h, 0x171B24FFu32)
+            continue
+        }
+        if live.grid.cells[at].light() == CellLight.TypesFull {
+            crowded = crowded + 1u64
+        }
+        draw_cell(live.grid.cells[at], c.px, k, r)
+    }
+    c.y = c.y + rows.to_f32() * 10.0f32 + 1.0f32
+    if crowded > 0u64 {
+        c.text(if crowded == 1u64 { "One cell has no room for new types." } else { "${crowded} cells have no room for new types." }, LAY_WARN)
+    }
+}
+
+/// One cell: its size, how full it is, and the rest under the mouse.
+priv fn draw_cell(cell: Cell, px: Pixels, k: u64, r: marrow.Rect) needs { marrow.Ui } {
+    let sm: f32 = px.small()
+    let hit: marrow.Interaction = marrow.Ui.sense("bloodnet.an.cell.${k}", marrow.UiRole.Button, cell_label(cell), r)
+    ink(r.x, r.y, r.w, r.h, if hit.hovered { 0x2B3242FFu32 } else { 0x1D222DFFu32 })
+    if cell.view {
+        ink_text("View Cell", r.x + 2.0f32, r.y + 2.0f32, sm, INK_TEXT)
+    } else {
+        let pm: u64 = permille(cell.used(), cell.bytes())
+        // A single item is to be seen too.
+        let part: f32 = whole_pixel(px, r.w * pm.to_f32() / 1000.0f32)
+        let least_part: f32 = if cell.total > 0u64 { 1.0f32 } else { 0.0f32 }
+        let rgba: u32 = if cell.light() == CellLight.TypesFull { LAY_WARN } else { fill_color(pm) }
+        ink(r.x, r.y, if part > least_part { part } else { least_part }, r.h, faded(rgba, 0x70u32))
+        ink_text(cell_size(cell.tier), r.x + 2.0f32, r.y + 2.0f32, sm, INK_TEXT)
+        if cell.stuff == Stuff.Fluids {
+            ink_text("fluid", r.x + 4.0f32 + ink_width(cell_size(cell.tier), sm), r.y + 2.0f32, sm, INK_SOFT)
+        }
+        let _: f32 = ink_right(if cell.total == 0u64 { "empty" } else { percent(pm) }, r.x + r.w - 2.0f32, r.y + 2.0f32, sm, if cell.total == 0u64 { INK_FAINT } else { INK_TEXT })
+    }
+    if hit.hovered {
+        let tip: str = cell_label(cell)
+        for line in cell.lines() {
+            tip = "${tip}, ${line}"
+        }
+        ink_tip(px, tip)
+    }
+}
+
+/// The line a machine is in, or what a Mask Writer writes: what it does, and how it is set up.
+priv fn draw_fab(live: Live, mut c: Column, p: Spot) needs { marrow.Ui } {
+    let l: Option<u64> = live.grid.fabs.line_of.lookup(p.pos)
+    c.head(if l is .Some(_) { LINE_LABEL } else { "What it does" })
+    // What is wrong with the block itself stands over this already.
+    if p.trouble is .None {
+        c.text(live.grid.fab_text(p.pos, live.names), INK_SOFT)
+    }
+    for (what, value) in live.grid.fab_rows(p.pos, live.names) {
+        c.pair(what, ink_fit(value, c.w * 0.62f32, c.sm), INK_TEXT)
+    }
+}
+
+/// What passes the block: a graph of the last minute and the items it is.
+priv fn draw_moving(live: Live, mut c: Column, i: u64) needs { marrow.Ui } {
+    let p: Spot = live.scan.spots[i]
+    if p.kind.is_power() && p.up + p.down == 0u64 {
+        return
+    }
+    let (up, down): (Vec<f32>, Vec<f32>) = live.scan.minute(i)
+    let device: bool = !p.kind.is_cable() && p.kind != Kind.Heart
+    // A Drive is filled by what comes from the root, a bus fills the network with what goes there.
+    let (a, b): (str, str) = if p.kind == Kind.Drive { ("Taken out", "Put in") } else if device { ("Into the network", "Out of it") } else { ("Towards root", "Away from it") }
+    if !live.scan.summary.online && p.up + p.down == 0u64 {
+        return
+    }
+    let most_up: f32 = highest(up)
+    let most_down: f32 = highest(down)
+    let top: f32 = round_top(if most_up > most_down { most_up } else { most_down }, 5.0f32)
+    if most_up == 0.0f32 && most_down == 0.0f32 {
+        return
+    }
+    let top_y: f32 = c.y + HEAD_GAP
+    c.head("Items, last minute")
+    let h: f32 = 13.0f32
+    let _: f32 = ink_right("0 - ${short_count(top.to_u64())}/s", c.x + c.w, top_y, c.sm, INK_FAINT)
+    let plot: Plot = Plot { x: c.x, base: c.y + h, w: c.w, h, slots: SERIES_LEN, top, down: false }
+    if most_up > 0.0f32 {
+        draw_line(c.px, plot, up, AN_IN)
+        ink(c.x, c.y + h, c.w, c.px.one(), INK_RULE)
+        c.y = c.y + h + 2.0f32
+    }
+    if most_down > 0.0f32 {
+        // Under the first graph and upside down, so that the two can be told apart at a glance.
+        draw_line(c.px, Plot { base: if most_up > 0.0f32 { c.y - 1.0f32 } else { c.y + h }, down: most_up > 0.0f32, ..plot }, down, AN_OUT)
+        ink(c.x, if most_up > 0.0f32 { c.y - 2.0f32 } else { c.y + h }, c.w, c.px.one(), INK_RULE)
+        c.y = c.y + h + 1.0f32
+    }
+    c.y = c.y + 2.0f32
+    for (what, rate, rgba, seen) in [(a, p.up, AN_IN, most_up), (b, p.down, AN_OUT, most_down)] {
+        if seen == 0.0f32 {
+            continue
+        }
+        ink(c.x, c.y + 2.0f32, 5.0f32, 2.0f32, rgba)
+        let _: f32 = ink_right("${rate_text(rate)}/s", c.x + c.w, c.y, c.sm, INK_TEXT)
+        ink_text(what, c.x + 8.0f32, c.y, c.sm, INK_SOFT)
+        c.y = c.y + ink_row(c.sm)
+    }
+    c.y = c.y + 1.0f32
+    let items: Vec<(u64, u64, u64)> = live.scan.through(i)
+    for k in 0u64..least(items.len(), 3u64) {
+        marrow.Ui.item("bloodnet.an.item.${k}", live.icon(items[k].0), marrow.rect(c.x, c.y, 8.0f32, 8.0f32))
+        let rate: u64 = items[k].1 + items[k].2
+        // Fluids are counted by the eighth of a bucket.
+        let left: f32 = ink_right(if live.grid.fluids.contains(items[k].0) { "${rate_text(rate / 8u64)} buckets/s" } else { "${rate_text(rate)}/s" }, c.x + c.w, c.y + 2.0f32, c.sm, INK_SOFT)
+        ink_text(ink_fit(live.names.label(items[k].0), left - c.x - 13.0f32, c.sm), c.x + 11.0f32, c.y + 2.0f32, c.sm, INK_SOFT)
+        c.y = c.y + 9.0f32
+    }
+}
+
+/// How the block is set up, for the kinds that have something to set.
+priv fn draw_settings(live: Live, mut c: Column, p: Spot) needs { marrow.Ui } {
+    if live.scan.version != live.grid.graph.version {
+        return
+    }
+    let n: u64 = p.node
+    let rows: Vec<(str, str)> = Vec.new<(str, str)>()
+    if p.kind is .Intake | .Outlet {
+        let bus: Bus = live.grid.graph.nodes[n].bus
+        let set: u64 = 0u64
+        for item in bus.list {
+            if item != 0u64 {
+                set = set + 1u64
+            }
+        }
+        rows.push((if live.grid.graph.nodes[n].upgrades.has(Upgrade.Inverter) && set > 0u64 { "All but" } else { "Item" }, if set > 1u64 { "${live.names.label(bus.first())} and ${set - 1u64} more" } else if set == 1u64 { live.names.label(bus.first()) } else if p.kind == Kind.Intake { "anything" } else { "none" }))
+        rows.push(("Moves at most", "${live.grid.graph.nodes[n].bus_rate(live.grid.graph.tuning)} a second"))
+        if live.grid.graph.nodes[n].probed {
+            rows.push(("Container", if live.grid.graph.nodes[n].ports > 0u32 { "found" } else { "none" }))
+        }
+    }
+    if p.kind.is_provider() {
+        if live.grid.crafts.supply_of.lookup(p.pos) is .Some(s) {
+            let sides: Vec<u8> = live.grid.sides_of(s)
+            rows.push(("Sends to", if sides.len() == 1u64 { "${side_name(sides[0u64])} only" } else { "all sides" }))
+            rows.push(("Locks", live.grid.crafts.supplies[s].lock.text()))
+        }
+        rows.push(("Priority", "${live.grid.graph.nodes[n].rank}"))
+    }
+    if p.kind == Kind.StorageBus {
+        rows.push(("Faces", if live.grid.graph.nodes[n].bus.faces.len() == 0u64 { "nothing" } else { live.grid.graph.nodes[n].bus.faces.clone() }))
+        rows.push(("Network may", live.grid.graph.nodes[n].depot.way_text()))
+    }
+    if p.kind.is_interface() {
+        let kinds: u64 = [item for item in live.grid.graph.nodes[n].bus.list if item != 0u64].len()
+        rows.push(("Keeps in stock", if kinds == 0u64 { "nothing" } else { "${kinds} of ${SHELF_SLOTS} slots" }))
+    }
+    if p.kind is .Drive | .StorageBus || p.kind.is_interface() {
+        rows.push(("Priority", "${live.grid.graph.nodes[n].rank}"))
+    }
+    if p.kind == Kind.IoPort {
+        let plan: PortPlan = live.grid.graph.nodes[n].port
+        rows.push(("Does", if plan.fill { "fills cells" } else { "empties cells" }))
+        rows.push(("Passes a cell on", plan.pass.text()))
+    }
+    if p.kind is .Toggle | .ToggleInverted {
+        rows.push(("Lets through", if live.grid.graph.nodes[n].open { "yes" } else { "no" }))
+    }
+    if p.kind.is_emitter() {
+        if p.kind == Kind.LevelEmitter {
+            let item: u64 = live.grid.graph.nodes[n].level.item
+            rows.push(("Counts", if item == 0u64 { "everything" } else { live.names.label(item) }))
+        }
+        rows.push(("Redstone", if live.grid.graph.nodes[n].level.on { "on" } else { "off" }))
+        rows.push(("Is on", live.grid.level_rule(n)))
+    }
+    if p.kind == Kind.Tunnel {
+        let end: End = live.grid.graph.nodes[n].end
+        rows.push(("Carries", end.mode.label()))
+        rows.push(("Link", if end.link == 0u32 { "none" } else { link_text(end.link) }))
+        rows.push(("Is", if end.output { "an output" } else { "the input" }))
+    }
+    if p.kind == Kind.Burner {
+        let fuel: u64 = live.grid.graph.nodes[n].fuel_count
+        rows.push(("Fuel", if fuel == 0u64 { "none waiting" } else { "${fuel} ${live.names.label(live.grid.graph.nodes[n].fuel_item)}" }))
+    }
+    if p.kind.is_cable() && p.tint != TINT_PLAIN {
+        rows.push(("Dye", tint_name(p.tint)))
+    }
+    for (what, value) in rows {
+        c.pair(what, ink_fit(value, c.w * 0.62f32, c.sm), INK_TEXT)
+    }
+}
+
+/// The name of a dye.
+pub fn tint_name(tint: u8) -> str {
+    let names: Vec<str> = ["white", "orange", "magenta", "light blue", "yellow", "lime", "pink", "gray", "light gray", "cyan", "purple", "blue", "brown", "green", "red", "black"]
+    if tint.to_u64() < names.len() { names[tint.to_u64()].clone() } else { "none" }
+}
+
+/// What was removed at `pos` last, and when; nothing if the log does not know.
+pub fn Live.gone(live: Live, pos: Pos) -> Option<(str, str)> {
+    let n: u64 = live.grid.log.filled
+    while n > 0u64 {
+        n = n - 1u64
+        if live.grid.log.at(n) is .Some(e) {
+            if e.pos == pos && e.kind == EventKind.Removed {
+                return .Some((if Kind.from_code(e.a.to_u8()) is .Some(k) { k.label() } else { "Block" }, ago(live.grid.tick, e.tick)))
+            }
+        }
+    }
+    .None
+}
+
+/// The selected block is not there any more: what is known about it.
+priv fn draw_gone(mut live: Live, mut c: Column, pos: Pos) needs { marrow.Ui } {
+    let (name, when): (str, str) = live.gone(pos) ?? ("Empty place", "")
+    draw_name(mut live, mut c, GLYPH_REMOVED, INK_TEXT, name)
+    ink_text(if when.len() > 0u64 { "Removed ${if when == "now" { "just now" } else { "${when} ago" }}" } else { "Not in this network" }, c.x + 20.0f32, c.y + 11.0f32, c.sm, INK_SOFT)
+    c.y = c.y + 20.0f32
+    c.head("Details")
+    c.pair("It was at", pos_text(pos), INK_TEXT)
+}
+
+/// Every figure of the network, and what it is built of.
+priv fn draw_whole(mut live: Live, mut c: Column) needs { marrow.Ui } {
+    let m: Summary = live.scan.summary
+    ui_text("bloodnet.an.name", "Whole network", c.x, c.y, INK_TEXT)
+    if ink_button(c.px, "bloodnet.an.clear", "Close", GLYPH_CLOSE, c.x + c.w - 10.0f32, c.y - 2.0f32, false) {
+        live.analyser.facts = false
+    }
+    c.y = c.y + 12.0f32
+    c.text("Click a block on the map to see what it does.", INK_FAINT)
+    c.head("Energy")
+    if m.endless {
+        c.pair("Stored", "endless", INK_TEXT)
+    } else {
+        c.pair("Stored", "${short_count(m.energy / MILLI)} of ${short_count(m.energy_cap / MILLI)} BU", INK_TEXT)
+    }
+    c.pair("Made", "${bu_rate(m.made)} BU/t", INK_TEXT)
+    c.pair("Used", "${bu_rate(m.spent)} BU/t", INK_TEXT)
+    if live.scan.state < live.grid.states.len() {
+        if live.grid.power_left(live.scan.state) is .Some(secs) {
+            c.pair("Lasts", duration(secs), if secs < LOW_POWER_SECONDS { LAY_WARN } else { INK_TEXT })
+        }
+    }
+    c.head("Channels")
+    let missing: u64 = minus(m.wanted, m.channels)
+    c.pair("In use", if m.hearts == 0u64 { of_limit(m.channels, m.ad_hoc) } else { "${m.channels}" }, INK_TEXT)
+    if missing > 0u64 {
+        c.pair("Devices without one", "${missing}", LAY_BAD)
+    }
+    c.pair("Longest way", if m.max_depth == 1u32 { "1 block" } else { "${m.max_depth} blocks" }, INK_TEXT)
+    c.head("Storage")
+    if m.cells == 0u64 {
+        c.text("No storage cells.", INK_SOFT)
+    } else {
+        c.pair("In use", "${short_count(m.used)} of ${short_count(m.capacity)} bytes", INK_TEXT)
+        c.pair("Cells", "${m.cells}", INK_TEXT)
+        c.pair("Items", group(minus(m.stored, live.scan.fluid)), INK_TEXT)
+        if live.scan.fluid > 0u64 {
+            c.pair("Fluids", "${group(live.scan.fluid / 1000u64)} buckets", INK_TEXT)
+        }
+        c.pair("Different ones", "${m.types}", INK_TEXT)
+    }
+    c.head("Built of")
+    for (kind, n) in live.scan.kinds {
+        if kind.is_cable() {
+            let t: f32 = c.px.stroke(if kind == Kind.Capillary { 0.6f32 } else if kind.is_dense() { 2.6f32 } else { 1.3f32 })
+            ink(c.x, c.y + 4.0f32 - t * 0.5f32, 8.0f32, t, tint_color(TINT_PLAIN))
+        } else {
+            ink_sign(c.px, kind.glyph(), c.x, c.y, 8u64, kind_color(kind, INK_SOFT))
+        }
+        let _: f32 = ink_right(group(n), c.x + c.w, c.y + 1.0f32, c.sm, INK_TEXT)
+        ink_text(kind.label(), c.x + 12.0f32, c.y + 1.0f32, c.sm, INK_SOFT)
+        c.y = c.y + 9.0f32
+    }
+}

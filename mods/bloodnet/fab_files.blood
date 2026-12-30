@@ -1,0 +1,188 @@
+namespace bloodnet
+
+// Finds the files that say what can be made in a fabrication line and with a Mask Writer. fab_book.blood
+// understands them.
+//
+// They come from two places:
+//   - Marrow puts the recipes of all mods into one block of numbers when a pack is built ("MRC2", see
+//     cookbook.blood). Of a recipe the game does not know it keeps the whole text, but only the hash of the name.
+//     It has left out those whose conditions are not met.
+//   - The folder `marrow_recipe` of every data pack, in which the mods' own files are too. A file there stands in
+//     for one of the same name from a mod.
+// The game itself never looks into `marrow_recipe`. In `recipe`, a data pack with a type of recipe that the game
+// does not know keeps the whole world from loading.
+
+/// The types of recipe that are ours.
+pub const MASK_TYPE: str = "bloodnet:mask"
+pub const CIRCUIT_TYPE: str = "bloodnet:lithography"
+pub const OPTICS_TYPE: str = "bloodnet:optics"
+/// Where data packs have them, and how their files end.
+priv const RECIPE_FOLDER: str = "marrow_recipe"
+priv const RECIPE_END: str = ".json"
+/// Marrow's number for a recipe the game does not know, and how long a list of files may get.
+priv const KIND_CUSTOM: u8 = 9u8
+priv const LISTING_MAX: i64 = 4194304i64
+
+/// One recipe file.
+pub struct FabFile {
+    /// The hash of its name, `addon:mask_clock`.
+    pub id: u64
+    /// Its name, or nothing where only the hash is known.
+    pub name: str
+    pub text: Vec<u8>
+    /// True for the file of a data pack that lies over another one of this name.
+    pub over: bool
+}
+
+/// What Marrow's block of recipes has for us.
+pub struct PackRecipes {
+    pub ours: Vec<FabFile>
+    /// The hashes of the names of all others.
+    pub others: Set<u64>
+}
+
+/// Picks our recipes out of Marrow's block. Nothing when it is not a whole one.
+pub fn PackRecipes.read(raw: [u8]) -> Option<PackRecipes> {
+    let list: Vec<BookText> = book_texts(raw)?
+    let out: PackRecipes = PackRecipes { ours: Vec.new<FabFile>(), others: Set.new<u64>() }
+    for t in list {
+        if t.kind == KIND_CUSTOM && (t.made == marrow.channel_hash(MASK_TYPE) || t.made == marrow.channel_hash(CIRCUIT_TYPE) || t.made == marrow.channel_hash(OPTICS_TYPE)) {
+            out.ours.push(FabFile { id: t.id, name: "", text: raw[t.from..t.to].to_vec(), over: false })
+        } else {
+            let _: bool = out.others.insert(t.id)
+        }
+    }
+    .Some(move out)
+}
+
+/// The name of the recipe in the file `id` of a data pack: `addon:clock/mask` for
+/// `addon:marrow_recipe/clock/mask.json`.
+pub fn recipe_name(id: str) -> Option<str> {
+    let at: u64 = try { id.find(":")? } catch { std.NotFound { .. } => return .None }
+    let start: u64 = at + 1u64 + RECIPE_FOLDER.len() + 1u64
+    if start + RECIPE_END.len() >= id.len() {
+        return .None
+    }
+    .Some("${id[0u64..at]}:${id[start..id.len() - RECIPE_END.len()]}")
+}
+
+/// Room for as many bytes as Marrow says there are; an error is a number below 0.
+priv fn room(len: i64) -> Vec<u8> {
+    Vec.filled<u8>(if len > 0i64 { len.to_u64() } else { 0u64 }, 0u8)
+}
+
+/// The files of the data packs. Those that Marrow's block knows to be something else are not even opened.
+priv fn data_pack_files(others: Set<u64>) -> Vec<FabFile> needs { marrow.Data } {
+    let out: Vec<FabFile> = Vec.new<FabFile>()
+    let none: [u8; 0] = []
+    let len: i64 = marrow.Data.list_data_resources(marrow.DATA_DOMAIN_SERVER, RECIPE_FOLDER, RECIPE_END, mut none)
+    if len <= 0i64 || len > LISTING_MAX {
+        return out
+    }
+    let list: Vec<u8> = Vec.filled<u8>(len.to_u64(), 0u8)
+    if marrow.Data.list_data_resources(marrow.DATA_DOMAIN_SERVER, RECIPE_FOLDER, RECIPE_END, mut list.view_of_mut()) != len {
+        return out
+    }
+    for line in std.text.from_utf8_lossy(list.view_of()).split("\n") {
+        // The file, and how many packs have it. The last of them counts.
+        let row: Vec<str> = line.split("\t")
+        if row.len() != 2u64 {
+            continue
+        }
+        let packs: u32 = try { std.num.parse_u64(row[1u64])?.to_u32() } catch { _ => continue }
+        let .Some(name) = recipe_name(row[0u64]) else { continue }
+        let id: u64 = marrow.channel_hash(name)
+        if packs == 0u32 || (packs == 1u32 && others.contains(id)) {
+            continue
+        }
+        let size: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_SERVER, row[0u64], packs - 1u32, mut none)
+        let text: Vec<u8> = room(size)
+        if size > 0i64 && marrow.Data.read_data_resource(marrow.DATA_DOMAIN_SERVER, row[0u64], packs - 1u32, mut text.view_of_mut()) != size {
+            text.clear()
+        }
+        out.push(FabFile { id, name: move name, text: move text, over: packs > 1u32 })
+    }
+    out
+}
+
+/// Marrow's block with the recipes of all mods, or nothing in it.
+priv fn mod_recipes() -> Vec<u8> needs { marrow.Data } {
+    let none: [u8; 0] = []
+    let section: u8 = pack.SECT_RECIPE_GRAPH.to_u8()
+    let len: i64 = marrow.Data.read_clot_section(section, mut none)
+    let raw: Vec<u8> = room(len)
+    if len > 0i64 && marrow.Data.read_clot_section(section, mut raw.view_of_mut()) != len {
+        raw.clear()
+    }
+    raw
+}
+
+/// The hashes of all items there are, or nothing when that is not known.
+priv fn all_items() -> Set<u64> needs { marrow.Data } {
+    let out: Set<u64> = Set.new<u64>()
+    let items: u64 = marrow.channel_hash("minecraft:item")
+    let none: [u8; 0] = []
+    let len: i64 = marrow.Data.registry_ids(items, mut none)
+    let list: Vec<u8> = room(len)
+    if len > 0i64 && marrow.Data.registry_ids(items, mut list.view_of_mut()) == len {
+        for name in std.text.from_utf8_lossy(list.view_of()).split("\n") {
+            if name.len() > 0u64 {
+                let _: bool = out.insert(marrow.channel_hash(name))
+            }
+        }
+    }
+    // A list without our own items is not the whole one.
+    if !out.contains(id_of("etchant")) {
+        out.clear()
+    }
+    out
+}
+
+/// Reads everything there is to make, and says in the log how much that is and which files were left out. Nothing
+/// when not one file of ours can be found, which cannot be right: bloodnet has some itself.
+pub fn read_fab_book() -> Option<FabBook> needs { marrow.Core, marrow.Data } {
+    let raw: Vec<u8> = mod_recipes()
+    let block: Option<PackRecipes> = PackRecipes.read(raw.view_of())
+    let whole: bool = block is .Some(_)
+    let found: PackRecipes = match block {
+        .Some(p) => p,
+        .None => PackRecipes { ours: Vec.new<FabFile>(), others: Set.new<u64>() },
+    }
+    let files: Vec<FabFile> = data_pack_files(found.others)
+    if found.ours.is_empty() && files.is_empty() {
+        return .None
+    }
+    if !whole {
+        marrow.Core.log(marrow.LogLevel.Warn, "bloodnet: cannot read the recipes of the mods (${raw.len()} bytes), so only those of data packs count")
+    }
+    let skipped: Vec<str> = Vec.new<str>()
+    let book: FabBook = FabBook.of(found.ours, files, all_items(), mut skipped)
+    for line in skipped {
+        marrow.Core.log(marrow.LogLevel.Warn, "bloodnet: ${line}")
+    }
+    let optics: u64 = [m for m in book.masks if m.fits != 0u8].len()
+    marrow.Core.log(marrow.LogLevel.Info, "bloodnet: ${book.masks.len() - optics} masks, ${book.recipes.len()} circuits and ${optics} ${if optics == 1u64 { "set" } else { "sets" }} of optics can be made")
+    .Some(book)
+}
+
+/// Reads what can be made some time after a world was loaded, and again when its data packs were read again.
+/// The game's own recipes are then read again too.
+pub fn Live.read_fabs(mut live: Live) needs { marrow.Core, marrow.Data } {
+    if live.grid.tick % BOOK_EVERY != 0u64 {
+        return
+    }
+    let revision: u64 = marrow.Data.data_revision()
+    if live.grid.fabs.book.ready && live.grid.fabs.book.revision == revision {
+        return
+    }
+    let .Some(book) = read_fab_book() else {
+        // Not ready is better than empty: lines would take their wafers for ones that nobody can finish.
+        if !live.grid.fabs.book.missing {
+            marrow.Core.log(marrow.LogLevel.Warn, "bloodnet: found no recipe for masks and circuits, trying again every second")
+        }
+        live.grid.fabs.book.missing = true
+        return
+    }
+    live.cookbook.ready = live.cookbook.ready && !live.grid.fabs.book.ready
+    live.grid.fabs.book = FabBook { revision, ..book }
+}

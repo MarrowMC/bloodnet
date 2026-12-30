@@ -1,0 +1,256 @@
+namespace bloodnet
+
+// How each player likes the list of what a network has. The choices are the player's, not the
+// block's: every Terminal opens the way they left the last one.
+
+/// What the list goes by.
+@derive(Copy, Eq)
+pub enum SortBy {
+    /// What there is most of first.
+    Amount,
+    /// A to Z.
+    Name,
+    /// By the mod it is from, then A to Z.
+    Mod,
+}
+
+/// Whether the list has what is there or what could be made.
+@derive(Copy, Eq)
+pub enum Show {
+    Both,
+    Stored,
+    Craftable,
+}
+
+/// Whether the list has items or fluids.
+@derive(Copy, Eq)
+pub enum Sorts {
+    Both,
+    Items,
+    Fluids,
+}
+
+/// How many rows of the list a Terminal shows.
+@derive(Copy, Eq)
+pub enum Tall {
+    Short,
+    Normal,
+    Tall,
+    /// As many as the window has room for.
+    Full,
+}
+
+/// Which Pattern Providers a Pattern Access Terminal shows.
+@derive(Copy, Eq)
+pub enum Roster {
+    /// The ones that are set to be listed.
+    Listed,
+    /// Those of them with an empty pattern slot.
+    Roomy,
+    /// The ones that are not to be listed too.
+    All,
+}
+
+/// One player's choices.
+@derive(Copy, Eq)
+pub struct Habit {
+    /// The player's id in the game, in two halves.
+    pub who: (u64, u64)
+    pub sort: SortBy
+    /// The other way round: the least first, or Z to A.
+    pub turned: bool
+    pub show: Show
+    pub sorts: Sorts
+    pub tall: Tall
+    /// What is chosen in the settings window.
+    pub options: Options
+    pub roster: Roster
+}
+
+/// The choices in the settings window of a Terminal.
+@derive(Copy, Eq)
+pub struct Options {
+    /// What the player ordered stays in a row of its own above the list.
+    pub pins: bool
+    /// Say when a crafting job the player ordered is done.
+    pub tells: bool
+    /// Empty the squares when a Crafting or Pattern Encoding Terminal closes.
+    pub clears: bool
+    /// Open with the last search text.
+    pub remembers: bool
+    /// Open with the cursor in the search box.
+    pub focuses: bool
+}
+
+/// The choices of a player who never opened the window.
+pub fn Options.new() -> Options {
+    Options { pins: true, tells: true, clears: false, remembers: true, focuses: false }
+}
+
+/// The choices as one number for the save. A bit is set where a choice is not the usual one, so
+/// that a save from before there were any reads as the usual ones.
+priv fn Options.code(o: Options) -> u8 {
+    let bits: [bool; 5] = [!o.pins, !o.tells, o.clears, !o.remembers, o.focuses]
+    let n: u8 = 0u8
+    for i in 0u8..5u8 {
+        if bits[i.to_u64()] {
+            n = n | (1u8 << i)
+        }
+    }
+    n
+}
+
+priv fn Options.of(n: u8) -> Options {
+    Options { pins: (n & 1u8) == 0u8, tells: (n & 2u8) == 0u8, clears: (n & 4u8) != 0u8, remembers: (n & 8u8) == 0u8, focuses: (n & 16u8) != 0u8 }
+}
+
+/// The choices of a player who has made none.
+pub fn Habit.new(who: (u64, u64)) -> Habit {
+    Habit { who, sort: SortBy.Amount, turned: false, show: Show.Both, sorts: Sorts.Both, tall: Tall.Normal, options: Options.new(), roster: Roster.Listed }
+}
+
+/// The choice after `n` of `count`, or with `back` the one before it.
+priv fn round(n: u64, count: u64, back: bool) -> u64 {
+    (n + (if back { count - 1u64 } else { 1u64 })) % count
+}
+
+priv fn SortBy.code(s: SortBy) -> u64 {
+    match s { .Amount => 0u64, .Name => 1u64, .Mod => 2u64 }
+}
+
+priv fn SortBy.of(n: u64) -> SortBy {
+    match n { 1u64 => SortBy.Name, 2u64 => SortBy.Mod, _ => SortBy.Amount }
+}
+
+/// The next way to sort, or the one before.
+pub fn SortBy.next(s: SortBy, back: bool) -> SortBy {
+    SortBy.of(round(s.code(), 3u64, back))
+}
+
+priv fn Show.code(s: Show) -> u64 {
+    match s { .Both => 0u64, .Stored => 1u64, .Craftable => 2u64 }
+}
+
+priv fn Show.of(n: u64) -> Show {
+    match n { 1u64 => Show.Stored, 2u64 => Show.Craftable, _ => Show.Both }
+}
+
+/// The next choice, or the one before.
+pub fn Show.next(s: Show, back: bool) -> Show {
+    Show.of(round(s.code(), 3u64, back))
+}
+
+priv fn Sorts.code(s: Sorts) -> u64 {
+    match s { .Both => 0u64, .Items => 1u64, .Fluids => 2u64 }
+}
+
+priv fn Sorts.of(n: u64) -> Sorts {
+    match n { 1u64 => Sorts.Items, 2u64 => Sorts.Fluids, _ => Sorts.Both }
+}
+
+/// The next choice, or the one before.
+pub fn Sorts.next(s: Sorts, back: bool) -> Sorts {
+    Sorts.of(round(s.code(), 3u64, back))
+}
+
+priv fn Roster.code(s: Roster) -> u64 {
+    match s { .Listed => 0u64, .Roomy => 1u64, .All => 2u64 }
+}
+
+priv fn Roster.of(n: u64) -> Roster {
+    match n { 1u64 => Roster.Roomy, 2u64 => Roster.All, _ => Roster.Listed }
+}
+
+/// The next choice, or the one before.
+pub fn Roster.next(s: Roster, back: bool) -> Roster {
+    Roster.of(round(s.code(), 3u64, back))
+}
+
+priv fn Tall.code(t: Tall) -> u64 {
+    match t { .Normal => 0u64, .Tall => 1u64, .Full => 2u64, .Short => 3u64 }
+}
+
+priv fn Tall.of(n: u64) -> Tall {
+    match n { 1u64 => Tall.Tall, 2u64 => Tall.Full, 3u64 => Tall.Short, _ => Tall.Normal }
+}
+
+/// Rows of the list this comes to where at least `min` are needed and `fit` have room.
+pub fn Tall.rows(t: Tall, min: u64, fit: u64) -> u64 {
+    let want: u64 = match t { .Short => 3u64, .Normal => 5u64, .Tall => 9u64, .Full => fit }
+    most(least(want, fit), min)
+}
+
+/// The next height that looks any different here, or the one before. The same again when the
+/// window has room for no other.
+pub fn Tall.next(t: Tall, back: bool, min: u64, fit: u64) -> Tall {
+    let n: u64 = t.code()
+    for _ in 0u64..3u64 {
+        n = round(n, 4u64, back)
+        if Tall.of(n).rows(min, fit) != t.rows(min, fit) {
+            return Tall.of(n)
+        }
+    }
+    t
+}
+
+/// The choices of player `who`, as an index in `Grid.habits`.
+pub fn Grid.habit_of(mut g: Grid, who: (u64, u64)) -> u64 {
+    for i in 0u64..g.habits.len() {
+        if g.habits[i].who == who {
+            return i
+        }
+    }
+    g.habits.push(Habit.new(who))
+    g.searches.push("")
+    g.habits.len() - 1u64
+}
+
+/// The most bytes of a search text that are kept.
+priv const SEARCH_BYTES: u64 = 160u64
+
+/// Save section with every player's choices.
+pub const SECTION_HABITS: u8 = 40u8
+
+/// Writes the choices. Each player's take a length first, so that more can be added later.
+pub fn Grid.put_habits(g: Grid) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in 0u64..g.habits.len() {
+        let h: Habit = g.habits[i]
+        let search: str = if g.searches[i].len() > SEARCH_BYTES { "" } else { g.searches[i].clone() }
+        out.push((22u64 + search.len()).to_u8())
+        out.push_u64_le(h.who.0)
+        out.push_u64_le(h.who.1)
+        out.push(h.sort.code().to_u8())
+        out.push(if h.turned { 1u8 } else { 0u8 })
+        out.push(h.show.code().to_u8())
+        out.push(h.sorts.code().to_u8())
+        out.push(h.tall.code().to_u8())
+        out.push(h.options.code() | (h.roster.code().to_u8() << 5u8))
+        for b in 0u64..search.len() {
+            out.push(search.byte(b))
+        }
+    }
+    out
+}
+
+/// Reads the choices back.
+pub fn Grid.get_habits(mut g: Grid, data: Vec<u8>) -> Option<bool> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data.view_of())
+    while r.remaining() > 0u64 {
+        let len: u8 = r.u8()?
+        let who: (u64, u64) = (r.u64_le()?, r.u64_le()?)
+        let sort: SortBy = SortBy.of(r.u8()?.to_u64())
+        let turned: bool = r.u8()? == 1u8
+        let show: Show = Show.of(r.u8()?.to_u64())
+        let sorts: Sorts = Sorts.of(r.u8()?.to_u64())
+        let tall: Tall = Tall.of(r.u8()?.to_u64())
+        let more: u8 = if len > 21u8 { r.u8()? } else { 0u8 }
+        let search: Vec<u8> = Vec.new<u8>()
+        for _ in 22u8..len {
+            search.push(r.u8()?)
+        }
+        g.habits.push(Habit { who, sort, turned, show, sorts, tall, options: Options.of(more), roster: Roster.of((more >> 5u8).to_u64()) })
+        g.searches.push(std.text.from_utf8_lossy(search.view_of()))
+    }
+    .Some(true)
+}

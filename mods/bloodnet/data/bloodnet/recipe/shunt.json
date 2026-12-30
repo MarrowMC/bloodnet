@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "IEI",
+    "FLF",
+    "IEI"
+  ],
+  "key": {
+    "I": "minecraft:iron_ingot",
+    "E": "minecraft:ender_pearl",
+    "F": "bloodnet:filament",
+    "L": "bloodnet:lattice"
+  },
+  "result": {
+    "id": "bloodnet:shunt",
+    "count": 2
+  }
+}

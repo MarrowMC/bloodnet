@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "IFI",
+    "LCL",
+    "IFI"
+  ],
+  "key": {
+    "I": "minecraft:iron_ingot",
+    "F": "bloodnet:filament",
+    "L": "bloodnet:circuit_memory",
+    "C": "minecraft:chest"
+  },
+  "result": {
+    "id": "bloodnet:drive",
+    "count": 1
+  }
+}

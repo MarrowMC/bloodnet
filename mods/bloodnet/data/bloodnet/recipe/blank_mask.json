@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "NGN",
+    "GGG",
+    "NGN"
+  ],
+  "key": {
+    "N": "minecraft:iron_nugget",
+    "G": "minecraft:glass"
+  },
+  "result": {
+    "id": "bloodnet:blank_mask",
+    "count": 1
+  }
+}

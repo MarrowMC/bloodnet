@@ -1,0 +1,102 @@
+namespace bloodnet
+
+// The look-at label: point at any bloodnet block and the screen says what it is, what it does,
+// how its network is doing and what a right-click will open.
+
+/// How far the label reaches, in blocks, and how finely the line of sight is walked.
+priv const LOOK_REACH: f64 = 5.0f64
+priv const LOOK_STEP: f64 = 0.125f64
+
+/// The first bloodnet block or part on the line of sight from an eye at `(ex, ey, ez)` turned
+/// `yaw` and `pitch` degrees, the way the game measures them. Blocks of other mods and of the
+/// game do not block the line.
+pub fn Graph.looked_at(g: Graph, dim: i32, ex: f64, ey: f64, ez: f64, yaw: f32, pitch: f32) -> Option<Pos> {
+    if g.nodes.len() == 0u64 {
+        return .None
+    }
+    let r: Ray = Ray.look(ex, ey, ez, yaw, pitch)
+    let t: f64 = 0.0f64
+    while t <= LOOK_REACH {
+        let x: f64 = r.x + r.dx * t
+        let y: f64 = r.y + r.dy * t
+        let z: f64 = r.z + r.dz * t
+        let pos: Pos = Pos.at(dim, x.floor().to_i32(), y.floor().to_i32(), z.floor().to_i32())
+        if g.index.lookup(pos) is .Some(at) {
+            if !g.nodes[at].is_dressed() {
+                return .Some(pos)
+            }
+            // Past the parts of this block the line goes on.
+            match g.aim(r, at) {
+                .Part { face } => return .Some(pos.on(face)),
+                .Cable | .Facade { .. } => return .Some(pos),
+                .Nothing => {}
+            }
+        }
+        t = t + LOOK_STEP
+    }
+    .None
+}
+
+/// Draws the label in the top right corner when the camera looks at a bloodnet block.
+pub fn draw_look(live: Live) needs { marrow.Gpu, marrow.Core, marrow.Ui } {
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    let .Some(at) = live.grid.graph.looked_at(cam.dim, cam.x, cam.y, cam.z, cam.yaw, cam.pitch) else { return }
+    let .Some(node) = live.grid.graph.find(at) else { return }
+    let kind: Kind = live.grid.graph.nodes[node].kind
+    let tint: u8 = live.grid.graph.nodes[node].tint
+    let online: bool = live.grid.graph.online(node)
+    let w: f32 = 214.0f32
+    let tw: f32 = w - 34.0f32
+    let about: Vec<str> = ui_wrap(live.grid.graph.tuning.about(kind), tw)
+    let alone: bool = kind.stands_alone()
+    let status: str = if alone {
+        ""
+    } else if !online {
+        live.grid.offline_text(node)
+    } else if kind.is_bus() {
+        live.grid.bus_text(node, live.names)
+    } else if kind == Kind.StorageBus {
+        live.grid.depot_text(node, live.names)
+    } else if kind.is_interface() {
+        live.grid.shelf_text(node, live.names)
+    } else if kind.is_provider() {
+        live.grid.supply_text(node, live.names)
+    } else if kind == Kind.Tunnel {
+        live.grid.tunnel_text(node)
+    } else if kind.is_dial() {
+        live.dial_text(node)
+    } else if kind.is_fab() {
+        live.grid.fab_text(at, live.names)
+    } else {
+        let s: Summary = live.grid.summary(live.grid.graph.nodes[node].net)
+        "${if kind.is_smart() { "${of_limit(live.grid.graph.nodes[node].channels, live.grid.graph.tuning.channels_of(kind))} channels in use. " } else { "" }}${if s.hearts == 0u64 { "Ad-hoc network" } else { "Network" }} of ${s.blocks} blocks holding ${live.grid.stored_text(live.grid.graph.nets[live.grid.graph.nodes[node].net].state)}. ${energy_line(s)}"
+    }
+    let job: str = if online { live.job_line(at) } else { "" }
+    let state: Vec<str> = ui_wrap(if job.len() > 0u64 { job } else { status }, tw)
+    let usage: str = if kind.is_dial() { live.grid.dial_help(node) } else { kind.usage() }
+    let rows: u64 = 1u64 + about.len() + state.len() + ui_wrap(usage, tw).len()
+    let h: f32 = 9.0f32 + rows.to_f32() * UI_ROW
+    let (vw, _): (f32, f32) = marrow.Ui.viewport()
+    // The top left corner belongs to Marrow's frame counter and to a pinned dashboard.
+    let x: f32 = vw - w - 4.0f32
+    let y: f32 = 4.0f32
+    ui_rect(x, y, w, h, 0x101216E0u32)
+    ui_rect(x, y, 2.0f32, h, UI_ACCENT)
+    marrow.Ui.item("bloodnet.look.icon", ui_item(id_of(kind.path_in(tint)), 1u64), marrow.rect(x + 8.0f32, y + 5.0f32, 16.0f32, 16.0f32))
+    let tx: f32 = x + 30.0f32
+    let ty: f32 = y + 5.0f32
+    ui_text("bloodnet.look.name", kind.label_in(tint), tx, ty, UI_TEXT)
+    if !alone {
+        ui_text_right("bloodnet.look.state", if online { "Online" } else { "Offline" }, x + w - 6.0f32, ty, if online { UI_OK } else { UI_BAD })
+    }
+    ty = ty + UI_ROW
+    for i in 0u64..about.len() {
+        ui_text("bloodnet.look.about.${i}", about[i], tx, ty, UI_DIM)
+        ty = ty + UI_ROW
+    }
+    for i in 0u64..state.len() {
+        ui_text("bloodnet.look.status.${i}", state[i], tx, ty, if online { UI_TEXT } else { UI_WARN })
+        ty = ty + UI_ROW
+    }
+    let _: f32 = ui_paragraph("bloodnet.look.use", usage, tx, ty, tw, 4u64, UI_ACCENT)
+}

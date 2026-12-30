@@ -1,0 +1,77 @@
+{
+  "parent": "minecraft:block/block",
+  "textures": {
+    "skin": "bloodnet:block/spine",
+    "particle": "bloodnet:block/spine"
+  },
+  "elements": [
+    {
+      "from": [
+        4,
+        4,
+        4
+      ],
+      "to": [
+        12,
+        12,
+        12
+      ],
+      "faces": {
+        "north": {
+          "uv": [
+            9.75,
+            0.25,
+            13.75,
+            4.25
+          ],
+          "texture": "#skin"
+        },
+        "south": {
+          "uv": [
+            9.75,
+            0.25,
+            13.75,
+            4.25
+          ],
+          "texture": "#skin"
+        },
+        "west": {
+          "uv": [
+            9.75,
+            0.25,
+            13.75,
+            4.25
+          ],
+          "texture": "#skin"
+        },
+        "east": {
+          "uv": [
+            9.75,
+            0.25,
+            13.75,
+            4.25
+          ],
+          "texture": "#skin"
+        },
+        "up": {
+          "uv": [
+            9.75,
+            0.25,
+            13.75,
+            4.25
+          ],
+          "texture": "#skin"
+        },
+        "down": {
+          "uv": [
+            9.75,
+            0.25,
+            13.75,
+            4.25
+          ],
+          "texture": "#skin"
+        }
+      }
+    }
+  ]
+}

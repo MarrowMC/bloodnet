@@ -1,0 +1,17 @@
+{
+  "parent": "bloodnet:block/gray_dyed_artery_item",
+  "display": {
+    "gui": {
+      "rotation": [
+        30,
+        225,
+        0
+      ],
+      "scale": [
+        1.111,
+        1.111,
+        1.111
+      ]
+    }
+  }
+}

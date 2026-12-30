@@ -1,0 +1,208 @@
+namespace bloodnet
+
+priv fn i_pos(x: i32, y: i32) -> Pos {
+    Pos.at(0i32, x, 64i32 + y, 0i32)
+}
+
+priv fn i_item(name: str) -> u64 {
+    marrow.channel_hash("minecraft:${name}")
+}
+
+/// A Drive with an empty cell at x = -1 and a line of cable from there to x = 3, with an Interface on
+/// top of the cable at 0.
+priv fn i_world() -> Grid {
+    let g: Grid = Grid.unmetered()
+    assert g.place(i_pos(-1i32, 0i32), Kind.Drive)
+    for x in 0i32..4i32 {
+        assert g.place(i_pos(x, 0i32), Kind.Capillary)
+    }
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    assert g.slot_put(g.graph.find(i_pos(-1i32, 0i32)) ?? NONE, 0u64, id) == id
+    assert g.place(i_pos(0i32, 1i32), Kind.Interface)
+    g
+}
+
+priv fn i_node(g: Grid, pos: Pos) -> u64 {
+    g.graph.find(pos) ?? NONE
+}
+
+priv fn i_stock(g: Grid, item: u64) -> u64 {
+    g.states[g.state_at(i_pos(0i32, 0i32)) ?? NONE].ledger.count(item)
+}
+
+priv fn i_have(g: Grid, node: u64, item: u64) -> u64 {
+    count_in(g.shelf_stacks(node, g.stuff_of(item)), item)
+}
+
+priv fn i_run(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid, ticks: u64) {
+    for _ in 0u64..ticks {
+        g.begin_tick()
+        let _: bool = provide { marrow.SimHost(s) } {
+            g.run_annexes(small_game(false))
+            let any: bool = g.run_shelves(small_game(false))
+            g.rest_annexes()
+            any
+        }
+    }
+}
+
+test "an Interface keeps in stock what it is set to and gives back the rest" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = i_world()
+    let node: u64 = i_node(g, i_pos(0i32, 1i32))
+    let (coal, iron): (u64, u64) = (i_item("coal"), i_item("iron_ingot"))
+    assert g.receive(node, coal, 100u64) == 0u64
+    // A slot holds one stack, whatever it is asked for.
+    g.shelf_set(node, 2u64, coal, 80u64)
+    assert g.graph.nodes[node].shelf.much[2u64] == 64u64
+    i_run(s, mut g, 1u64)
+    assert i_have(g, node, coal) == 64u64 && i_stock(g, coal) == 36u64
+    // A hopper takes some, and it is filled up again a tick later.
+    assert g.shelf_pull(node, NONE, coal, 10u64, true) == 10u64 && i_have(g, node, coal) == 64u64
+    assert g.shelf_pull(node, NONE, coal, 10u64, false) == 10u64
+    i_run(s, mut g, 1u64)
+    assert i_have(g, node, coal) == 64u64 && i_stock(g, coal) == 26u64
+    // Set to less, and to something else.
+    g.shelf_set(node, 2u64, coal, 5u64)
+    i_run(s, mut g, 1u64)
+    assert i_have(g, node, coal) == 5u64 && i_stock(g, coal) == 85u64
+    assert g.receive(node, iron, 3u64) == 0u64
+    g.shelf_set(node, 2u64, iron, 64u64)
+    i_run(s, mut g, 1u64)
+    assert i_have(g, node, coal) == 0u64 && i_have(g, node, iron) == 3u64 && i_stock(g, coal) == 90u64
+    // More iron comes in from elsewhere.
+    assert g.receive(node, iron, 100u64) == 0u64
+    i_run(s, mut g, 64u64)
+    assert i_have(g, node, iron) == 64u64 && i_stock(g, iron) == 39u64
+}
+
+/// The ticks an Interface waits after each of its next `count` tries.
+priv fn i_tries(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid, node: u64, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    while out.len() < count {
+        i_run(s, mut g, most(minus(g.graph.nodes[node].bus.wake, g.tick), 1u64))
+        out.push(g.graph.nodes[node].bus.wake - g.tick)
+    }
+    out
+}
+
+test "an Interface tries again after 8 ticks, then after twice as long each time up to 64, and rests for 64" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = i_world()
+    let node: u64 = i_node(g, i_pos(0i32, 1i32))
+    let coal: u64 = i_item("coal")
+    // There is no coal.
+    g.shelf_set(node, 0u64, coal, 10u64)
+    assert i_tries(s, mut g, node, 6u64) == [8u64, 16u64, 32u64, 64u64, 64u64, 64u64]
+    // With some of it there it takes that, and is soon back for the rest.
+    assert g.receive(node, coal, 4u64) == 0u64
+    assert i_tries(s, mut g, node, 4u64) == [1u64, 8u64, 16u64, 32u64] && i_have(g, node, coal) == 4u64
+    assert g.receive(node, coal, 6u64) == 0u64
+    assert i_tries(s, mut g, node, 4u64) == [1u64, 64u64, 64u64, 64u64] && i_have(g, node, coal) == 10u64
+    // It rested, so the first try after that waits only 8 ticks for the next.
+    assert g.shelf_pull(node, NONE, coal, 3u64, false) == 3u64
+    assert i_tries(s, mut g, node, 3u64) == [8u64, 16u64, 32u64]
+}
+
+test "what is put into an Interface that is not set goes into the network" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = i_world()
+    let node: u64 = i_node(g, i_pos(0i32, 1i32))
+    let (coal, iron, water): (u64, u64, u64) = (i_item("coal"), i_item("iron_ingot"), i_item("water"))
+    g.fluids.insert(water, true)
+    assert g.shelf_put(node, coal, 1000u64, true) == 576u64 && i_have(g, node, coal) == 0u64
+    assert g.shelf_put(node, coal, 70u64, false) == 70u64 && g.shelf_put(node, water, 5000u64, false) == 5000u64
+    i_run(s, mut g, 1u64)
+    assert i_stock(g, coal) == 70u64 && i_have(g, node, coal) == 0u64
+    // There is no fluid cell, so the water waits.
+    assert i_have(g, node, water) == 5000u64
+    // A slot that is set takes nothing else.
+    for slot in 0u64..SHELF_SLOTS {
+        g.shelf_set(node, slot, iron, 1u64)
+    }
+    i_run(s, mut g, 1u64)
+    assert g.shelf_put(node, coal, 1u64, true) == 0u64
+    // The two slots with water in them wait for that to go.
+    assert g.shelf_put(node, iron, 1000u64, true) == 7u64 * 64u64
+}
+
+test "an Interface comes back from the save as it was, and drops what is in it when it is broken" {
+    let g: Grid = i_world()
+    let node: u64 = i_node(g, i_pos(0i32, 1i32))
+    let (coal, water): (u64, u64) = (i_item("coal"), i_item("water"))
+    g.fluids.insert(water, true)
+    g.shelf_set(node, 0u64, coal, 20u64)
+    g.shelf_set(node, 8u64, water, 9000u64)
+    g.graph.nodes[node].rank = 4i32
+    assert g.shelf_put(node, coal, 30u64, false) == 30u64 && g.shelf_put(node, water, 700u64, false) == 700u64
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    let b: u64 = i_node(back, i_pos(0i32, 1i32))
+    assert back.graph.nodes[b].bus.list[0u64] == coal && back.graph.nodes[b].bus.list[8u64] == water && back.graph.nodes[b].rank == 4i32
+    assert back.graph.nodes[b].shelf.much[0u64] == 20u64 && back.graph.nodes[b].shelf.much[8u64] == SHELF_FLUID
+    assert i_have(back, b, coal) == 30u64 && i_have(back, b, water) == 700u64 && back.fluids.contains(water)
+    assert back.remove(i_pos(0i32, 1i32)) == .Some(Kind.Interface)
+    assert back.crafts.spill.len() == 1u64 && back.crafts.spill[0u64].item == coal && back.crafts.spill[0u64].count == 30u64
+}
+
+test "the Interface with the higher priority gets its items first" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = i_world()
+    assert g.place(i_pos(2i32, 0i32).on(FACE_UP), Kind.FlatInterface)
+    let (a, b): (u64, u64) = (i_node(g, i_pos(0i32, 1i32)), i_node(g, i_pos(2i32, 0i32).on(FACE_UP)))
+    let coal: u64 = i_item("coal")
+    assert g.receive(a, coal, 70u64) == 0u64
+    for n in [a, b] {
+        g.shelf_set(n, 0u64, coal, 64u64)
+    }
+    g.set_rank(b, 1i32)
+    i_run(s, mut g, 1u64)
+    assert i_have(g, b, coal) == 64u64 && i_have(g, a, coal) == 6u64
+    // Only what is in front of the flat one reaches it.
+    assert g.graph.nook_at(i_pos(2i32, 0i32), FACE_UP) == .Some(b) && g.graph.nook_at(i_pos(2i32, 0i32), FACE_DOWN) is .None
+    assert g.graph.nook_at(i_pos(0i32, 1i32), FACE_DOWN) == .Some(a)
+}
+
+test "with a Fuzzy Card an Interface makes do with what is nearly the same" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = i_world()
+    let node: u64 = i_node(g, i_pos(0i32, 1i32))
+    let (red, blue): (u64, u64) = (i_item("red_wool"), i_item("blue_wool"))
+    assert g.receive(node, blue, 40u64) == 0u64
+    g.shelf_set(node, 0u64, red, 32u64)
+    i_run(s, mut g, 130u64)
+    assert i_have(g, node, blue) == 0u64 && g.graph.nodes[node].bus.note == BusNote.NoneInStock
+    g.graph.nodes[node].set_cards(Upgrade.Fuzzy, 1u64)
+    i_run(s, mut g, 1u64)
+    assert i_have(g, node, blue) == 32u64 && i_stock(g, blue) == 8u64
+    // Without the card it goes back.
+    g.graph.nodes[node].set_cards(Upgrade.Fuzzy, 0u64)
+    i_run(s, mut g, 1u64)
+    assert i_have(g, node, blue) == 0u64 && i_stock(g, blue) == 40u64
+}
+
+test "with a Crafting Card an Interface has made what the network lacks" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = i_world()
+    assert g.place(i_pos(1i32, 1i32), Kind.Provider) && g.place(i_pos(1i32, 2i32), Kind.Workcell) && g.place(i_pos(3i32, 1i32), Kind.Memory1k)
+    let node: u64 = i_node(g, i_pos(0i32, 1i32))
+    let (log, plank): (u64, u64) = (i_item("oak_log"), i_item("oak_planks"))
+    let p: u64 = g.crafts.supply_of.lookup(i_pos(1i32, 1i32)) ?? NONE
+    let from: Stack = Stack { item: log, count: 1u64 }
+    g.crafts.supplies[p].cards[0u64] = g.crafts.book.write(Pattern { id: 0u64, kind: PatternKind.Crafting, slots: [from], swaps: false, inputs: lines_of([from], []), outputs: [Stack { item: plank, count: 4u64 }] })
+    g.graph.nodes[node].set_cards(Upgrade.Crafting, 1u64)
+    assert g.receive(node, log, 10u64) == 0u64
+    g.shelf_set(node, 3u64, plank, 16u64)
+    for _ in 0u64..400u64 {
+        i_run(s, mut g, 1u64)
+        let docks: Vec<Dock> = Vec.new<Dock>()
+        provide { marrow.SimHost(s) } { g.work_crafts(mut docks) }
+    }
+    assert i_have(g, node, plank) == 16u64 && i_stock(g, log) == 6u64 && i_stock(g, plank) == 0u64
+    assert g.graph.nodes[node].bus.note == BusNote.Moving && g.crafts.wishes.is_empty()
+}

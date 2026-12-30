@@ -1,0 +1,269 @@
+namespace bloodnet
+
+// Clicks on the parts of a cable or a Hub: putting one on, using it, taking it off.
+
+/// Items to leave in the world in the next server tick.
+@derive(Copy)
+pub struct Drop {
+    pub pos: Pos
+    pub item: u64
+    /// For a facade, what it looks like: an index in `Facades.names`.
+    pub look: Option<u64>
+    /// For a cell that was in it, the cell's id. `item` says nothing then.
+    pub cell: u64 = 0u64
+}
+
+/// How far the eyes of a player who stands upright are above their feet.
+priv const EYE_HEIGHT: f32 = 1.62f32
+
+/// The face of a block a player just clicked with a part in hand. The game reports the click
+/// first, then lets the block act on it, and only then uses the item; that last report comes
+/// without the block, so it is kept here in between.
+@derive(Copy)
+pub struct Tap {
+    pub pos: Pos
+    pub face: u8
+    pub player: u32
+    pub tick: u64
+}
+
+/// What `player` points at inside the block at node `at`. For a break: the game does not say
+/// where it was hit, as it does for a click.
+priv fn Live.aim_at(live: Live, player: u32, at: u64) -> Aim needs { marrow.WorldRead } {
+    let .Some(pose) = marrow.WorldRead.player_pose(player) else { return Aim.Nothing }
+    let (feet, yaw, pitch): (marrow.Vec3d, f32, f32) = pose
+    let eyes: f32 = marrow.WorldRead.player_eye_height(player) ?? EYE_HEIGHT
+    live.grid.graph.aim(Ray.look(feet.x, feet.y + eyes.to_f64(), feet.z, yaw, pitch), at)
+}
+
+/// Takes one of the item with id hash `item` and the data number `meta`, which a player just used,
+/// off them. Returns false when they do not have it. In creative mode they keep it.
+///
+/// Marrow often gives slot 0 for the hand whatever is selected, so the hand is only tried first
+/// and the hotbar after it.
+pub fn take_from_hand(player: u32, item: u64, meta: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let hand: u16 = marrow.WorldRead.player_selected_slot(player.to_u64()).to_u16()
+    let slots: Vec<u16> = [hand]
+    for i in 0u16..9u16 {
+        slots.push(i)
+    }
+    for slot in slots {
+        let held: marrow.StackHandle = marrow.WorldRead.player_slot_get(player, slot)
+        if held.key.bits != item || held.amount <= 0i64 || (held.aux_val & 0xFFFF_FFFFu64) != meta.to_u64() {
+            continue
+        }
+        if marrow.WorldRead.player_vitals(player) is .Some(v) {
+            if v.game_mode == marrow.GAME_MODE_CREATIVE {
+                return true
+            }
+        }
+        let left: marrow.StackHandle = if held.amount == 1i64 { marrow.stack_handle_empty() } else { marrow.StackHandle { amount: held.amount - 1i64, ..held } }
+        return marrow.WorldWrite.set_player_slot(player, slot, left)
+    }
+    false
+}
+
+/// Why the cable at `pos` cannot carry `part` on any side, or `.None` when it can or when there
+/// is no cable there.
+pub fn Graph.refusal(g: Graph, pos: Pos, part: Kind) -> Option<str> {
+    let .Some(at) = g.index.lookup(pos) else { return .None }
+    let cable: Kind = g.nodes[at].kind
+    if !cable.holds_parts() || cable.takes(part) {
+        return .None
+    }
+    .Some("A ${cable.label()} takes Cable Anchors only. Put the ${part.label()} on a thinner cable.")
+}
+
+/// Where a part goes when a player clicks `face` of the block at `pos`: on that face of a cable
+/// or Hub, or else into the block in front. There it sits against the face that was clicked, as
+/// a bus on a chest does, or for a screen on the far side, so that it can be read. `air` tells
+/// whether that block in front is empty. The position is a part's, and the second value is true
+/// when a Hub has to be put there first.
+pub fn Graph.seat(g: Graph, pos: Pos, face: u8, part: Kind, air: bool) -> Option<(Pos, bool)> {
+    if g.refusal(pos, part) is .Some {
+        return .None
+    }
+    if g.index.lookup(pos) is .Some(at) {
+        if g.nodes[at].kind.holds_parts() && (g.nodes[at].parts & (1u8 << face)) == 0u8 {
+            return .Some((pos.on(face), false))
+        }
+    }
+    let front: Pos = pos.step(face)
+    let back: u8 = if part.is_screen() { face } else { face_opposite(face) }
+    if g.index.lookup(front) is .Some(at) {
+        if g.nodes[at].kind.takes(part) && (g.nodes[at].parts & (1u8 << back)) == 0u8 {
+            return .Some((front.on(back), false))
+        }
+        return .None
+    }
+    if air { .Some((front.on(back), true)) } else { .None }
+}
+
+/// Uses the part in a player's hand on the face they clicked: `tap` tells which.
+pub fn Live.place_part(mut live: Live, tap: Tap, item: u64, kind: Kind, meta: u32) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let front: Pos = tap.pos.step(tap.face)
+    let air: bool = marrow.WorldRead.get_block(front.dim, front.x, front.y, front.z) == 0u32
+    let .Some((seat, bare)) = live.grid.graph.seat(tap.pos, tap.face, kind, air) else {
+        let why: str = live.grid.graph.refusal(tap.pos, kind) ?? live.grid.graph.refusal(front, kind) ?? "There is no room for the ${kind.label()} there."
+        live.say(why)
+        return
+    }
+    if !take_from_hand(tap.player, item, meta) {
+        return
+    }
+    if bare {
+        let _: bool = live.grid.place(seat.block(), Kind.Hub)
+    }
+    let _: bool = live.grid.place(seat, kind)
+    live.dirty = true
+    live.touched.push(seat.block())
+    marrow.Core.cancel_event()
+}
+
+/// Whether a cable of `kind` can go into the block at `pos`: a Hub, which has none yet. Says
+/// why when the parts on it do not fit that cable.
+priv fn Live.takes_cable(mut live: Live, pos: Pos, kind: Kind) -> bool {
+    let .Some(at) = live.grid.graph.find(pos) else { return false }
+    if !kind.is_cable() || live.grid.graph.nodes[at].kind != Kind.Hub {
+        return false
+    }
+    for face in 0u8..6u8 {
+        let part: u64 = live.grid.graph.part_on(at, face)
+        if part != NONE && !kind.takes(live.grid.graph.nodes[part].kind) {
+            live.say("A ${kind.label()} takes Cable Anchors only, and there is a ${live.grid.graph.nodes[part].kind.label()} here.")
+            return false
+        }
+    }
+    true
+}
+
+/// Puts a cable into the Hub at `pos`. The parts on it stay and join its network.
+priv fn Live.thread(mut live: Live, pos: Pos, cable: Ware) {
+    let _: bool = live.grid.recast(pos, cable.kind, cable.tint)
+    live.dirty = true
+    live.touched.push(pos)
+}
+
+/// Puts the cable in a player's hand into the Hub at `pos`, for a click on the wall behind it,
+/// where the game has no room to place a block.
+pub fn Live.thread_hub(mut live: Live, player: u32, pos: Pos, item: u64, cable: Ware, meta: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !live.takes_cable(pos, cable.kind) || !take_from_hand(player, item, meta) {
+        return false
+    }
+    live.thread(pos, cable)
+    true
+}
+
+/// A cable that a player just placed at `pos` against a Hub goes into that Hub instead: Marrow
+/// cannot stop the game from placing it. Returns whether it did.
+pub fn Live.thread_placed(mut live: Live, player: u32, pos: Pos, cable: Ware) -> bool {
+    let .Some(tap) = live.tap else { return false }
+    if tap.tick != live.grid.tick || tap.player != player || tap.pos.step(tap.face) != pos || !live.takes_cable(tap.pos, cable.kind) {
+        return false
+    }
+    live.thread(tap.pos, cable)
+    live.hung.push(Reshape { pos, state: 0u32 })
+    true
+}
+
+/// The part the click that is being handled is meant for, of the cable or Hub at node `at`, or
+/// the block itself.
+pub fn Live.clicked_part(live: Live, player: u32, at: u64) -> Pos needs { marrow.Core, marrow.WorldRead } {
+    let pos: Pos = live.grid.graph.nodes[at].pos
+    if !live.grid.graph.nodes[at].is_dressed() {
+        return pos
+    }
+    let aim: Aim = match marrow.Core.event_hit() {
+        .Some(hit) => live.grid.graph.aim_point(at, hit.hit_x.to_f64(), hit.hit_y.to_f64(), hit.hit_z.to_f64()),
+        .None => live.aim_at(player, at),
+    }
+    if aim is .Part { face } { pos.on(face) } else { pos }
+}
+
+/// `EventContext.flags` of a break by a player in creative mode, who gets no items back.
+pub const BREAK_CREATIVE: u32 = 4u32
+/// `EventContext.flags` of a break that already happened: an explosion, a command, a machine.
+pub const BREAK_DONE: u32 = 8u32
+/// `EventContext.flags` of an event on a block whose `meta_id` is the data of the item in hand.
+/// Without it that item is plain, and `meta_id` is which of its states the block is in.
+priv const HELD_DATA: u32 = 16u32
+
+/// Marrow's number for the data of the item in hand in an event on a block, or 0 for a plain one.
+pub fn held_data(ev: marrow.EventContext) -> u32 {
+    if (ev.flags & HELD_DATA) != 0u32 { ev.meta_id } else { 0u32 }
+}
+
+/// Takes what is at `pos`, a part or a cable without any, off the network and, unless `free`,
+/// leaves its item in the world.
+pub fn Live.take_off(mut live: Live, pos: Pos, free: bool) {
+    let .Some(at) = live.grid.graph.find(pos) else { return }
+    let tint: u8 = live.grid.graph.nodes[at].tint
+    for cell in live.grid.strip_slots(at) {
+        live.drops.push(Drop { pos, item: 0u64, look: .None, cell })
+    }
+    let cards: Upgrades = live.grid.graph.nodes[at].upgrades
+    let .Some(kind) = live.grid.remove(pos) else { return }
+    live.drop_cards(pos, cards)
+    if !free && kind != Kind.Hub {
+        live.drops.push(Drop { pos, item: id_of(kind.path_in(tint)), look: .None })
+    }
+    if live.screen != Screen.Closed && live.screen_pos == pos {
+        live.want_close = true
+    }
+}
+
+/// A break of the block at node `at`, which carries parts or facades. A player takes off what they
+/// point at: one of those, or the cable, whose parts then stay on a Hub while its facades drop.
+pub fn Live.break_parts(mut live: Live, ev: marrow.EventContext, at: u64) needs { marrow.Core, marrow.WorldRead } {
+    let pos: Pos = live.grid.graph.nodes[at].pos
+    let kind: Kind = live.grid.graph.nodes[at].kind
+    let tint: u8 = live.grid.graph.nodes[at].tint
+    let free: bool = (ev.flags & BREAK_CREATIVE) != 0u32
+    live.dirty = true
+    live.touched.push(pos)
+    marrow.Core.cancel_event()
+    match live.aim_at(ev.player_id, at) {
+        .Part { face } => {
+            live.take_off(pos.on(face), free)
+            // A Hub goes with its last part.
+            let left: u64 = live.grid.graph.find(pos) ?? NONE
+            if kind == Kind.Hub && left != NONE && live.grid.graph.nodes[left].parts == 0u8 {
+                live.take_off(pos, true)
+                live.hung.push(Reshape { pos, state: 0u32 })
+            }
+        }
+        .Facade { face } => live.strip(pos.on(face), free),
+        .Cable => {
+            live.strip_all(pos, free)
+            if live.grid.graph.nodes[at].parts == 0u8 {
+                live.take_off(pos, free)
+                live.hung.push(Reshape { pos, state: 0u32 })
+                return
+            }
+            let _: bool = live.grid.recast(pos, Kind.Hub, TINT_PLAIN)
+            if !free {
+                live.drops.push(Drop { pos, item: id_of(kind.path_in(tint)), look: .None })
+            }
+        }
+        // The game saw a hit where the ray finds none: at the very edge of a box. Show the
+        // block again and leave it whole.
+        .Nothing => live.repaint.push(pos),
+    }
+}
+
+/// Puts what came off cables into the world.
+pub fn Live.run_drops(mut live: Live) needs { marrow.WorldWrite } {
+    for d in live.drops.clone() {
+        if d.cell != 0u64 {
+            live.cell_to_ground(d.pos, d.cell)
+            continue
+        }
+        let at: marrow.Vec3d = d.pos.drop_point()
+        if d.look is .Some(look) {
+            let _: bool = marrow.WorldWrite.drop_item_ex(d.pos.dim, at, marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }, facade_stack(live.grid.facades.names[look], 1i64), -1i32)
+        } else {
+            let _: ai.EntityId = marrow.WorldWrite.drop_item(d.pos.dim, at, resource.ResourceStack { key: resource.key_from_bits(d.item), amount: 1i64 })
+        }
+    }
+    live.drops.clear()
+}

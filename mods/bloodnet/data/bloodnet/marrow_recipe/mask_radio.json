@@ -1,0 +1,20 @@
+{
+  "type": "bloodnet:mask",
+  "design": "bloodnet:radio",
+  "blank": "bloodnet:blank_mask",
+  "lays": "minecraft:ender_pearl",
+  "costs": [
+    {
+      "id": "bloodnet:circuit_power",
+      "count": 8
+    },
+    {
+      "id": "bloodnet:circuit_sensor",
+      "count": 8
+    }
+  ],
+  "result": {
+    "id": "bloodnet:mask_radio",
+    "count": 1
+  }
+}

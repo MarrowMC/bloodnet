@@ -1,0 +1,14 @@
+{
+  "type": "bloodnet:lithography",
+  "wafer": "bloodnet:quartz_wafer",
+  "metal": "minecraft:gold_ingot",
+  "optics": "projection",
+  "layers": [
+    "bloodnet:radio",
+    "bloodnet:power"
+  ],
+  "result": {
+    "id": "bloodnet:die_radio",
+    "count": 2
+  }
+}

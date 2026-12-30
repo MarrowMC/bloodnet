@@ -1,0 +1,168 @@
+namespace bloodnet
+
+priv fn em_pos(x: i32) -> Pos {
+    Pos.at(0i32, x, 64i32, 0i32)
+}
+
+/// A Drive with a cell, and a cable with a Level Emitter on top and an Energy Level Emitter below.
+priv fn em_world() -> Grid {
+    let g: Grid = Grid.unmetered()
+    assert g.place(em_pos(0i32), Kind.Drive) && g.place(em_pos(1i32), Kind.Capillary)
+    assert g.place(em_pos(1i32).on(FACE_UP), Kind.LevelEmitter) && g.place(em_pos(1i32).on(FACE_DOWN), Kind.EnergyEmitter)
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    assert g.slot_put(g.graph.find(em_pos(0i32)) ?? NONE, 0u64, id) == id
+    g.rebuild()
+    g
+}
+
+priv fn em_at(g: Grid, face: u8) -> u64 {
+    g.graph.find(em_pos(1i32).on(face)) ?? NONE
+}
+
+priv fn em_on(mut g: Grid, face: u8) -> bool {
+    let _: bool = g.run_emitters(Catalog.empty())
+    g.graph.nodes[em_at(g, face)].level.on
+}
+
+test "a Level Emitter switches exactly at its amount" {
+    let g: Grid = em_world()
+    let e: u64 = em_at(g, FACE_UP)
+    g.count_for(e, 7u64)
+    g.graph.nodes[e].level.amount = 10u64
+    assert !em_on(mut g, FACE_UP)
+    assert g.receive(e, 7u64, 9u64) == 0u64 && g.receive(e, 8u64, 50u64) == 0u64 && !em_on(mut g, FACE_UP)
+    assert g.receive(e, 7u64, 1u64) == 0u64 && em_on(mut g, FACE_UP)
+    // The other way around it is off from that amount on.
+    g.graph.nodes[e].level.below = true
+    assert !em_on(mut g, FACE_UP)
+    assert g.withdraw(e, 7u64, 1u64) == 1u64 && em_on(mut g, FACE_UP)
+    // Without an item it counts everything.
+    g.count_for(e, 0u64)
+    g.graph.nodes[e].level.below = false
+    g.graph.nodes[e].level.amount = 60u64
+    assert !em_on(mut g, FACE_UP) && g.receive(e, 9u64, 1u64) == 0u64 && em_on(mut g, FACE_UP)
+}
+
+test "an Energy Level Emitter goes by the energy, and is off without a running network" {
+    let g: Grid = em_world()
+    g.free_power = false
+    assert g.place(em_pos(2i32), Kind.EnergyCell)
+    g.rebuild()
+    let e: u64 = em_at(g, FACE_DOWN)
+    let state: u64 = g.graph.nets[g.graph.nodes[e].net].state
+    g.graph.nodes[e].level.amount = 200u64
+    g.graph.nodes[e].level.below = true
+    g.settle_power()
+    assert !g.graph.online(e) && !em_on(mut g, FACE_DOWN)
+    assert g.charge(state, 199u64 * MILLI) == 199u64 * MILLI
+    g.settle_power()
+    assert g.graph.online(e) && em_on(mut g, FACE_DOWN)
+    assert g.charge(state, 50u64 * MILLI) == 50u64 * MILLI && !em_on(mut g, FACE_DOWN)
+    g.graph.nodes[e].level.below = false
+    assert em_on(mut g, FACE_DOWN)
+}
+
+test "with a Fuzzy Card a Level Emitter adds up all that its item stands for" {
+    let c: Catalog = Catalog.empty()
+    for n in ["white_wool", "red_wool", "stick"] {
+        c.add_thing("minecraft:${n}", n, false)
+    }
+    let white: u64 = marrow.channel_hash("minecraft:white_wool")
+    let red: u64 = marrow.channel_hash("minecraft:red_wool")
+    let wools: Vec<u64> = [white, red]
+    wools.sort_by { (a: u64, b: u64) -> std.Ordering => a.cmp(b) }
+    c.add_tag(marrow.channel_hash("minecraft:wool"), "minecraft:wool", move wools)
+    let g: Grid = em_world()
+    let e: u64 = em_at(g, FACE_UP)
+    g.count_for(e, white)
+    g.graph.nodes[e].level.amount = 10u64
+    assert g.receive(e, white, 4u64) == 0u64 && g.receive(e, red, 6u64) == 0u64
+    assert g.receive(e, marrow.channel_hash("minecraft:stick"), 90u64) == 0u64
+    let _: bool = g.run_emitters(c)
+    assert !g.graph.nodes[e].level.on && g.level_of(e) == 4u64
+    g.graph.nodes[e].set_cards(Upgrade.Fuzzy, 1u64)
+    // Before the game's lists are there it stays as it is.
+    let _: bool = g.run_emitters(Catalog.empty())
+    assert !g.graph.nodes[e].level.on
+    assert g.run_emitters(c) && g.graph.nodes[e].level.on && g.level_of(e) == 10u64
+    g.graph.nodes[e].set_cards(Upgrade.Fuzzy, 0u64)
+    assert g.run_emitters(c) && !g.graph.nodes[e].level.on
+}
+
+test "with a Crafting Card a Level Emitter is on while a CPU waits for its item" {
+    let g: Grid = em_world()
+    assert g.place(em_pos(2i32), Kind.Memory1k)
+    g.rebuild()
+    let e: u64 = em_at(g, FACE_UP)
+    g.count_for(e, 7u64)
+    assert em_on(mut g, FACE_UP)
+    // The amount, which would have it on, does not count any more.
+    g.graph.nodes[e].set_cards(Upgrade.Crafting, 1u64)
+    assert !em_on(mut g, FACE_UP)
+    g.crafts.cpus[0u64].busy = true
+    g.crafts.cpus[0u64].due.add(8u64, 2u64)
+    assert !em_on(mut g, FACE_UP)
+    g.count_for(e, 0u64)
+    assert em_on(mut g, FACE_UP)
+    g.count_for(e, 7u64)
+    g.crafts.cpus[0u64].due.add(7u64, 1u64)
+    assert em_on(mut g, FACE_UP)
+    assert g.crafts.cpus[0u64].due.sub(7u64, 1u64) == 1u64 && !em_on(mut g, FACE_UP)
+}
+
+test "emitters need no channel" {
+    assert Kind.LevelEmitter.need() == Need.None && Kind.EnergyEmitter.need() == Need.None
+}
+
+test "what an emitter is set to is in the save, and so is whether it is on" {
+    let g: Grid = em_world()
+    let e: u64 = em_at(g, FACE_UP)
+    g.fluids.insert(77u64, true)
+    g.count_for(e, 77u64)
+    g.graph.nodes[e].level.amount = 5000u64
+    g.graph.nodes[e].level.below = true
+    assert em_on(mut g, FACE_UP)
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    let l: Level = back.graph.nodes[em_at(back, FACE_UP)].level.clone()
+    assert l.item == 77u64 && l.amount == 5000u64 && l.below && l.on && back.fluids.contains(77u64)
+    assert back.graph.nodes[em_at(back, FACE_DOWN)].level.on
+}
+
+test "the game hears of redstone on the emitter's side only, and when it stops" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let live: Live = live_fresh()
+    live.grid = em_world()
+    let e: u64 = em_at(live.grid, FACE_UP)
+    let other: u64 = em_at(live.grid, FACE_DOWN)
+    live.grid.graph.nodes[e].level.amount = 1u64
+    live.grid.graph.nodes[other].level.below = true
+    assert live.grid.receive(e, 7u64, 1u64) == 0u64
+    provide { marrow.SimHost(s) } {
+        live.run_emitters()
+        live.run_emitters()
+    }
+    let (weak, strong): ([u8; 6], [u8; 6]) = marrow.sim_get_redstone_sided(s, 0i32, 1i32, 64i32, 0i32)
+    for face in 0u64..6u64 {
+        let want: u8 = if face == FACE_UP.to_u64() { 15u8 } else { 0u8 }
+        assert weak[face] == want && strong[face] == want
+    }
+    // Both on the same cable, each for its own side; then the first one is taken off.
+    live.grid.graph.nodes[other].level.below = false
+    provide { marrow.SimHost(s) } {
+        live.run_emitters()
+        live.run_emitters()
+    }
+    let (both, _): ([u8; 6], [u8; 6]) = marrow.sim_get_redstone_sided(s, 0i32, 1i32, 64i32, 0i32)
+    assert both[FACE_UP.to_u64()] == 15u8 && both[FACE_DOWN.to_u64()] == 15u8
+    assert live.grid.graph.remove(em_pos(1i32).on(FACE_UP)) == .Some(Kind.LevelEmitter)
+    live.grid.rebuild()
+    provide { marrow.SimHost(s) } { live.run_emitters() }
+    let (rest, _): ([u8; 6], [u8; 6]) = marrow.sim_get_redstone_sided(s, 0i32, 1i32, 64i32, 0i32)
+    assert rest[FACE_UP.to_u64()] == 0u8 && rest[FACE_DOWN.to_u64()] == 15u8
+}
+
+test "an amount is read from what was typed" {
+    assert read_number("1,500", LEVEL_MAX) == 1500u64 && read_number("", LEVEL_MAX) == 0u64
+    assert read_number("99999999999999999999", LEVEL_MAX) == LEVEL_MAX
+}

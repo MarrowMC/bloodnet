@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "QQQ",
+    "RLR",
+    "III"
+  ],
+  "key": {
+    "Q": "minecraft:quartz",
+    "R": "minecraft:redstone",
+    "L": "bloodnet:circuit_memory",
+    "I": "minecraft:iron_ingot"
+  },
+  "result": {
+    "id": "bloodnet:cell_component_1k",
+    "count": 1
+  }
+}

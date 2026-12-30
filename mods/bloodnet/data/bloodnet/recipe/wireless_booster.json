@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    " E ",
+    "FRF",
+    " I "
+  ],
+  "key": {
+    "E": "minecraft:ender_pearl",
+    "F": "bloodnet:filament",
+    "R": "minecraft:redstone_block",
+    "I": "minecraft:iron_ingot"
+  },
+  "result": {
+    "id": "bloodnet:wireless_booster",
+    "count": 2
+  }
+}

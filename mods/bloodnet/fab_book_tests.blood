@@ -1,0 +1,358 @@
+namespace bloodnet
+
+/// A block of five recipes as Marrow itself packed it for 26.4.1: a mask and a circuit of ours, a mask of another mod
+/// with an escaped letter in its design and an item without a namespace, one for the stonecutter and one of a type
+/// that nobody here knows.
+priv const FB_REAL: str = "4d52433202000000050000000200000002000000050000000000000005000000050000000100000002000000280200000200000031f903004000000044020000ce14b99cb581c41a432c19c812d6dd330000000000000000ffffffff000000000000000000000000000000000000000006010102000000000302a69c5e910f2d8714210a4fd6b4270100000001000000ffffffff00000000000000000000000000000000bf00000009000103000000005ac21dd613f584683ca90859a75a5cf70100000002000000ffffffff000000000000000000000000bf0000007f0000000900010300000000df1e9ffd500fdb723ca90859a75a5cf70100000003000000ffffffff0000000000000000000000003e010000920000000900010300000000b2a58d0c97267cf5ed8bde0f0daac48b0100000004000000ffffffff000000000000000000000000d001000058000000090101030000000000000000010000000100000001000000fe1db92c7a8e92230000000001000000fe1db92c7a8e922300000000010000001a59e025a7812ecb02000000ffff00000302a69c5e910f2d02000000ffff00000e459eee8fae3df501000000ffff0000df1e9ffd500fdb7201000000ffff0000b088266426d15ed401000000ffff00000302a69c5e910f2ddf1e9ffd500fdb721a59e025a7812ecbb088266426d15ed40e459eee8fae3df50000000001000000020000000300000004000000050000000100000003000000000000000400000002000000fe1db92c7a8e9223000000000200000000000000040000007b2274797065223a22626c6f6f646e65743a6c6974686f677261706879222c227761666572223a22626c6f6f646e65743a73696c69636f6e5f7761666572222c226d6574616c223a226d696e6563726166743a636f707065725f696e676f74222c226f7074696373223a22636f6e74616374222c226c6179657273223a5b22626c6f6f646e65743a6c6f676963225d2c22726573756c74223a7b226964223a22626c6f6f646e65743a6469655f6c6f676963222c22636f756e74223a327d7d7b2274797065223a22626c6f6f646e65743a6d61736b222c2264657369676e223a226164646f6e3a636c6f636b222c22626c616e6b223a22626c6f6f646e65743a626c616e6b5f6d61736b222c226c617973223a22636c6f636b222c22726573756c74223a7b226964223a226164646f6e3a6d61736b5f636c6f636b227d7d7b2274797065223a22626c6f6f646e65743a6d61736b222c2264657369676e223a22626c6f6f646e65743a6c6f676963222c22626c616e6b223a22626c6f6f646e65743a626c616e6b5f6d61736b222c226c617973223a226d696e6563726166743a72656473746f6e65222c22726573756c74223a7b226964223a22626c6f6f646e65743a6d61736b5f6c6f676963227d7d7b2274797065223a226d696c6c3a6372757368696e67222c22696e6772656469656e74223a226d696e6563726166743a73746f6e65222c22726573756c74223a7b226964223a226d696e6563726166743a73616e64227d7d"
+
+priv const FB_MASK: str = "{\"type\":\"bloodnet:mask\",\"design\":\"bloodnet:logic\",\"blank\":\"bloodnet:blank_mask\",\"lays\":\"minecraft:redstone\",\"result\":{\"id\":\"bloodnet:mask_logic\"}}"
+priv const FB_DIE: str = "{\"type\":\"bloodnet:lithography\",\"wafer\":\"bloodnet:silicon_wafer\",\"metal\":\"minecraft:copper_ingot\",\"optics\":\"contact\",\"layers\":[\"bloodnet:logic\"],\"result\":{\"id\":\"bloodnet:die_logic\",\"count\":2}}"
+
+priv const FB_OPTICS: str = "{\"type\":\"bloodnet:optics\",\"optics\":\"projection\",\"blank\":\"minecraft:gold_block\",\"costs\":[{\"id\":\"bloodnet:lattice\",\"count\":16},{\"id\":\"bloodnet:circuit_sensor\",\"count\":16}],\"result\":{\"id\":\"bloodnet:optics_projection\"}}"
+
+/// One recipe for `fb_block`: its name, Marrow's number for its kind, its type and its text.
+priv struct FbRecipe {
+    pub name: str
+    pub kind: u8
+    pub made: str
+    pub text: str
+}
+
+priv fn fb_ours(name: str, text: str) -> FbRecipe {
+    FbRecipe { name: name.clone(), kind: 9u8, made: if text.contains(CIRCUIT_TYPE) { CIRCUIT_TYPE } else if text.contains(OPTICS_TYPE) { OPTICS_TYPE } else { MASK_TYPE }, text: text.clone() }
+}
+
+/// Writes recipes the way Marrow does, without any slots and results: ours has no use for them.
+priv fn fb_block(list: Vec<FbRecipe>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let texts: Vec<u8> = Vec.new<u8>()
+    let begin: u64 = 64u64 + list.len() * 56u64
+    for r in list {
+        texts.append_cloned(std.bytes.of_str(r.text))
+    }
+    for n in [0x3243_524Du64, 2u64, list.len(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, texts.len(), 0u64, 260401u64, 64u64, begin] {
+        out.push_u32_le(n.to_u32())
+    }
+    let from: u64 = 0u64
+    for r in list {
+        out.push_u64_le(marrow.channel_hash(r.name))
+        out.push_u64_le(marrow.channel_hash(r.made))
+        for _ in 0u64..6u64 {
+            out.push_u32_le(0u32)
+        }
+        out.push_u32_le(from.to_u32())
+        out.push_u32_le(r.text.len().to_u32())
+        out.push_u64_le(r.kind.to_u64())
+        from = from + r.text.len()
+    }
+    out.append_cloned(texts)
+    out
+}
+
+priv fn fb_items() -> Set<u64> {
+    let out: Set<u64> = Set.new<u64>()
+    for name in ["minecraft:redstone", "minecraft:clock", "minecraft:copper_ingot", "minecraft:gold_ingot", "bloodnet:blank_mask", "bloodnet:silicon_wafer", "bloodnet:mask_logic", "bloodnet:die_logic", "addon:mask_clock", "addon:die_clock", "addon:die_other"
+        "minecraft:gold_block", "bloodnet:lattice", "bloodnet:circuit_sensor", "bloodnet:optics_projection"] {
+        let _: bool = out.insert(marrow.channel_hash(name))
+    }
+    out
+}
+
+/// The book out of a block of Marrow's and files of data packs.
+priv fn fb_book(raw: Vec<u8>, packs: Vec<FabFile>, mut skipped: Vec<str>) -> FabBook {
+    let .Some(found) = PackRecipes.read(raw.view_of()) else { assert false; return FabBook.new() }
+    FabBook.of(found.ours, packs, fb_items(), mut skipped)
+}
+
+priv fn fb_file(name: str, text: str) -> FabFile {
+    FabFile { id: marrow.channel_hash(name), name: name.clone(), text: std.bytes.of_str(text), over: false }
+}
+
+/// Why a data pack's file with this text is left out, next to a good mask with the design `bloodnet:logic`. Empty when it is not.
+priv fn fb_why(text: str) -> str {
+    let skipped: Vec<str> = Vec.new<str>()
+    let b: FabBook = fb_book(fb_block([fb_ours("bloodnet:mask_logic", FB_MASK)]), [fb_file("addon:it", text)], mut skipped)
+    assert b.ready && b.masks.len() + b.recipes.len() + skipped.len() == 2u64
+    if skipped.is_empty() { "" } else { skipped[0u64].replace("left out the recipe addon:it: ", "") }
+}
+
+test "masks and circuits are read out of a block that Marrow packed" {
+    let skipped: Vec<str> = Vec.new<str>()
+    let b: FabBook = fb_book(from_hex(FB_REAL), [], mut skipped)
+    assert skipped.is_empty()
+    assert b.ready && b.masks.len() == 2u64 && b.recipes.len() == 1u64
+    let .Some(clock) = b.mask_of(marrow.channel_hash("addon:clock")) else { assert false; return }
+    assert clock.mask == marrow.channel_hash("addon:mask_clock") && clock.lays == marrow.channel_hash("minecraft:clock") && clock.blank == id_of("blank_mask")
+    assert b.mask_of(id_of("logic")) is .Some(_)
+    let .Some(at) = b.recipe_of(id_of("die_logic")) else { assert false; return }
+    assert b.recipes[at].wafer == id_of("silicon_wafer") && b.recipes[at].metal == marrow.channel_hash("minecraft:copper_ingot")
+    assert b.recipes[at].optics == 0u8 && b.recipes[at].layers == [id_of("logic")] && b.recipes[at].gives.count == 2u64
+}
+
+test "a block that is cut off or of another make gives nothing" {
+    let raw: Vec<u8> = from_hex(FB_REAL)
+    assert PackRecipes.read(raw.view_of()[0u64..raw.len() - 1u64]) is .None
+    assert PackRecipes.read(raw.view_of()[0u64..40u64]) is .None
+    assert PackRecipes.read([]) is .None
+    // The longer header of the other kind of block Marrow has.
+    raw[56u64] = 0u8
+    assert PackRecipes.read(raw.view_of()) is .None
+    // A text that points outside is a broken file, not a crash.
+    let one: Vec<u8> = fb_block([fb_ours("addon:it", FB_MASK)])
+    one[64u64 + 44u64] = 255u8
+    one[64u64 + 45u64] = 255u8
+    let skipped: Vec<str> = Vec.new<str>()
+    assert fb_book(one, [], mut skipped).masks.is_empty()
+    assert skipped.len() == 1u64 && skipped[0u64].starts_with("left out the recipe whose name has the hash ") && skipped[0u64].ends_with(": it is not proper JSON")
+}
+
+test "one bad file among good ones is left out alone, and is named by what it gives" {
+    let bad: str = FB_MASK.replace("\"minecraft:redstone\"", "7").replace("bloodnet:logic", "addon:other").replace("mask_logic", "mask_nothing")
+    let clock: str = FB_MASK.replace("bloodnet:logic", "addon:clock").replace("bloodnet:mask_logic", "addon:mask_clock")
+    let two: str = FB_DIE.replace("[\"bloodnet:logic\"]", "[\"bloodnet:logic\", \"addon:clock\", \"bloodnet:logic\"]").replace("bloodnet:die_logic", "addon:die_clock").replace("contact", "deep_uv")
+    let skipped: Vec<str> = Vec.new<str>()
+    let list: Vec<FbRecipe> = [
+        fb_ours("addon:two", two), fb_ours("addon:bad", bad)
+        FbRecipe { name: "mill:crush", kind: 9u8, made: "mill:crushing", text: "{\"type\":\"mill:crushing\"}" }
+        FbRecipe { name: "minecraft:slab", kind: 6u8, made: "minecraft:stonecutting", text: "" }
+        fb_ours("bloodnet:die_logic", FB_DIE), fb_ours("addon:clock", clock), fb_ours("bloodnet:mask_logic", FB_MASK)
+    ]
+    let b: FabBook = fb_book(fb_block(list), [], mut skipped)
+    assert skipped == ["left out a recipe for bloodnet:mask_nothing: its \"lays\" is not a text"]
+    assert b.masks.len() == 2u64 && b.recipes.len() == 2u64
+    // By the names of what comes out, however the files lie.
+    assert b.masks[0u64].design == marrow.channel_hash("addon:clock") && b.recipes[0u64].gives.item == marrow.channel_hash("addon:die_clock")
+    assert b.recipes[0u64].optics == 2u8 && b.recipes[0u64].layers == [id_of("logic"), marrow.channel_hash("addon:clock"), id_of("logic")]
+    let turned: Vec<FbRecipe> = Vec.new<FbRecipe>()
+    for i in 0u64..list.len() {
+        turned.push(list[list.len() - 1u64 - i].clone())
+    }
+    let again: FabBook = fb_book(fb_block(turned), [], mut skipped)
+    for i in 0u64..2u64 {
+        assert again.masks[i].mask == b.masks[i].mask && again.recipes[i].gives == b.recipes[i].gives
+    }
+}
+
+test "every way a file can be wrong has its own words" {
+    let clock: str = FB_MASK.replace("bloodnet:logic", "addon:clock").replace("bloodnet:mask_logic", "addon:mask_clock")
+    let die: str = FB_DIE.replace("bloodnet:die_logic", "addon:die_other")
+    assert fb_why(clock) == "" && fb_why(die) == ""
+    assert fb_why("") == "it is not proper JSON" && fb_why("[]") == "it is not proper JSON"
+    assert fb_why(clock.replace("}}", "}")) == "it is not proper JSON" && fb_why("${clock} x") == "it is not proper JSON"
+    assert fb_why("{}") == "it has no \"type\"" && fb_why("{\"type\":{}}") == "its \"type\" is not a text"
+    assert fb_why(clock.replace("\"design\":\"addon:clock\",", "")) == "it has no \"design\""
+    assert fb_why(clock.replace("minecraft:redstone", "#c:dusts/redstone")) == "its \"lays\" is not a name: #c:dusts/redstone"
+    assert fb_why(clock.replace("minecraft:redstone", "a:b:c")) == "its \"lays\" is not a name: a:b:c" && fb_why(clock.replace("minecraft:redstone", "a:")) == "its \"lays\" is not a name: a:"
+    assert fb_why(clock.replace("minecraft:redstone", "minecraft:redston")) == "there is no item minecraft:redston"
+    assert fb_why(clock.replace("addon:mask_clock", "addon:nothing")) == "its \"result\" is wrong: there is no item addon:nothing"
+    assert fb_why(clock.replace("{\"id\":\"addon:mask_clock\"}", "\"addon:mask_clock\"")) == "its \"result\" is wrong: it is not an object with an \"id\""
+    assert fb_why(clock.replace("mask_clock\"", "mask_clock\",\"count\":2")) == "its \"result\" is wrong: its \"count\" can only be 1"
+    assert fb_why(clock.replace("mask_clock\"", "mask_clock\",\"components\":{}")) == "its \"result\" is wrong: it has a field that means nothing here: \"components\""
+    assert fb_why(clock.replace("\"lays\"", "\"etchant\":\"x\",\"lays\"")) == "it has a field that means nothing here: \"etchant\""
+    assert fb_why(clock.replace("\"lays\"", "\"_note\":\"x\",\"group\":\"m\",\"lays\"")) == ""
+    assert fb_why(clock.replace("addon:clock", "bloodnet:logic")) != ""
+    assert fb_why(die.replace("contact", "x_ray")) == "there are no optics called x_ray" && fb_why(die.replace("\"contact\"", "0")) == "its \"optics\" is not a text"
+    for bad in ["0", "9", "-1", "1.5", "\"2\"", "null", "99999999999999999999"] {
+        assert fb_why(die.replace("\"count\":2", "\"count\":${bad}")) == "its \"result\" is wrong: its \"count\" is not a number from 1 to 8"
+    }
+    assert fb_why(die.replace(",\"count\":2", "")) == ""
+    assert fb_why(die.replace("[\"bloodnet:logic\"]", "\"bloodnet:logic\"")) == "its \"layers\" is not a list"
+    assert fb_why(die.replace("[\"bloodnet:logic\"]", "[\"bloodnet:logic\", 4]")) == "one of its \"layers\" is not a text"
+    assert fb_why(die.replace("[\"bloodnet:logic\"]", "[]")) == "it has 0 layers, and 1 to 16 are possible"
+    assert fb_why(die.replace("[\"bloodnet:logic\"]", "[\"addon:clock\"]")) == "there is no mask with the design addon:clock"
+}
+
+/// The mask of `addon:clock` that costs what `costs` says.
+priv fn fb_priced(costs: str) -> str {
+    FB_MASK.replace("bloodnet:logic", "addon:clock").replace("bloodnet:mask_logic", "addon:mask_clock").replace("\"lays\"", "\"costs\":${costs},\"lays\"")
+}
+
+test "what a mask and optics cost is read as the file has it" {
+    let (lattice, sensor): (u64, u64) = (id_of("lattice"), id_of("circuit_sensor"))
+    let two: str = "[{\"id\":\"bloodnet:lattice\",\"count\":8},{\"count\":64,\"id\":\"bloodnet:circuit_sensor\"}]"
+    let none: Stack = Stack { item: 0u64, count: 0u64 }
+    for (costs, first, second) in [(two, Stack { item: lattice, count: 8u64 }, Stack { item: sensor, count: 64u64 })
+        ("[{\"id\":\"clock\"}]", Stack { item: marrow.channel_hash("minecraft:clock"), count: 1u64 }, none), ("[]", none, none)]
+    {
+        let skipped: Vec<str> = Vec.new<str>()
+        let b: FabBook = fb_book(fb_block([fb_ours("addon:mask_clock", fb_priced(costs))]), [], mut skipped)
+        let .Some(m) = b.mask_of(marrow.channel_hash("addon:clock")) else { assert false; return }
+        assert skipped.is_empty() && m.costs == [first, second] && m.fits == 0u8 && b.is_mask(m.mask)
+        assert m.cost_of(lattice) == (if first.item == lattice { 8u64 } else { 0u64 }) && m.cost_of(0u64) == 0u64
+    }
+    let skipped: Vec<str> = Vec.new<str>()
+    let b: FabBook = fb_book(fb_block([fb_ours("bloodnet:mask_logic", FB_MASK), fb_ours("bloodnet:optics_projection", FB_OPTICS), fb_ours("bloodnet:die_logic", FB_DIE.replace("contact", "projection"))]), [], mut skipped)
+    assert skipped.is_empty() && b.masks.len() == 2u64 && b.recipes.len() == 1u64 && b.recipes[0u64].optics == 1u8
+    let .Some(set) = b.mask_item(id_of("optics_projection")) else { assert false; return }
+    assert set.fits == 1u8 && set.design == 0u64 && set.lays == 0u64 && set.blank == marrow.channel_hash("minecraft:gold_block")
+    assert set.costs == [Stack { item: lattice, count: 16u64 }, Stack { item: sensor, count: 16u64 }] && !b.is_mask(set.mask)
+    // Without costs a mask takes nothing but its blank.
+    assert (b.mask_of(id_of("logic")) ?? set).costs == no_costs()
+}
+
+test "every way a price can be wrong has its own words" {
+    let one: str = "{\"id\":\"bloodnet:lattice\",\"count\":8}"
+    assert fb_why(fb_priced("[${one}]")) == ""
+    for bad in [one.clone(), "8", "null", "\"bloodnet:lattice\""] {
+        assert fb_why(fb_priced(bad)) == "its \"costs\" is not a list"
+    }
+    assert fb_why(fb_priced("[${one},{\"id\":\"bloodnet:circuit_sensor\"},{\"id\":\"minecraft:clock\"}]")) == "its \"costs\" has more than 2 items"
+    assert fb_why(fb_priced("[${one},${one}]")) == "its \"costs\" has bloodnet:lattice twice"
+    // The Mask Writer would keep every one as a price and never have a blank.
+    assert fb_why(fb_priced("[{\"id\":\"bloodnet:blank_mask\"}]")) == "its \"costs\" has the item of its \"blank\", bloodnet:blank_mask"
+    for (bad, why) in [("\"bloodnet:lattice\"", "it is not an object with an \"id\""), ("{}", "it has no \"id\""), ("{\"id\":3}", "its \"id\" is not a text")
+        ("{\"id\":\"#c:silicon\"}", "its \"id\" is not a name: #c:silicon"), ("{\"id\":\"bloodnet:latice\"}", "there is no item bloodnet:latice")
+        ("{\"id\":\"bloodnet:lattice\",\"amount\":2}", "it has a field that means nothing here: \"amount\"")]
+    {
+        assert fb_why(fb_priced("[${bad}]")) == "one of its \"costs\" is wrong: ${why}"
+        assert fb_why(FB_OPTICS.replace("{\"id\":\"bloodnet:lattice\",\"count\":16}", bad)) == "one of its \"costs\" is wrong: ${why}"
+    }
+    for bad in ["0", "65", "-1", "1.5", "\"2\"", "null"] {
+        assert fb_why(fb_priced("[{\"id\":\"bloodnet:lattice\",\"count\":${bad}}]")) == "one of its \"costs\" is wrong: its \"count\" is not a number from 1 to 64"
+    }
+    // Only what a Mask Writer makes has a price.
+    assert fb_why(FB_DIE.replace("\"metal\"", "\"costs\":[],\"metal\"")) == "it has a field that means nothing here: \"costs\""
+}
+
+test "every way a file of optics can be wrong has its own words" {
+    assert fb_why(FB_OPTICS) == ""
+    assert fb_why(FB_OPTICS.replace("\"optics\":\"projection\",", "")) == "it has no \"optics\"" && fb_why(FB_OPTICS.replace("\"projection\"", "1")) == "its \"optics\" is not a text"
+    assert fb_why(FB_OPTICS.replace("\"projection\"", "\"x_ray\"")) == "there are no optics called x_ray"
+    assert fb_why(FB_OPTICS.replace("\"projection\"", "\"contact\"")) == "every line has the optics contact from the start"
+    assert fb_why(FB_OPTICS.replace("\"projection\"", "\"deep_uv\"")) == "the optics deep_uv are not in the game yet"
+    assert fb_why(FB_OPTICS.replace("bloodnet:optics_projection", "addon:mask_clock")) == "addon:mask_clock is not the item of the optics projection"
+    assert fb_why(FB_OPTICS.replace("projection\"}", "projection\",\"count\":2}")) == "its \"result\" is wrong: its \"count\" can only be 1"
+    assert fb_why(FB_OPTICS.replace("\"blank\":\"minecraft:gold_block\",", "")) == "it has no \"blank\""
+    // Optics have no design, and lay nothing.
+    assert fb_why(FB_OPTICS.replace("\"blank\"", "\"lays\":\"minecraft:clock\",\"blank\"")) == "it has a field that means nothing here: \"lays\""
+    // One file for each set, and no mask can be the same item.
+    assert fb_why(FB_MASK.replace("bloodnet:mask_logic", "bloodnet:optics_projection")) == "bloodnet:optics_projection is not a mask but a set of optics, and those have the type bloodnet:optics"
+    let skipped: Vec<str> = Vec.new<str>()
+    let cheap: str = FB_OPTICS.replace("16", "1")
+    let b: FabBook = fb_book(fb_block([fb_ours("bloodnet:optics_projection", FB_OPTICS)]), [fb_file("addon:cheap", cheap)], mut skipped)
+    assert b.masks.len() == 1u64 && b.masks[0u64].costs[0u64].count == 16u64
+    assert skipped == ["left out the recipe addon:cheap: another recipe gives bloodnet:optics_projection already"]
+    // Under the name of the mod's own file it counts instead of that.
+    let less: FabBook = fb_book(fb_block([fb_ours("bloodnet:optics_projection", FB_OPTICS)]), [fb_file("bloodnet:optics_projection", cheap)], mut skipped)
+    assert less.masks.len() == 1u64 && less.masks[0u64].costs[0u64].count == 1u64 && skipped.len() == 1u64
+}
+
+test "a circuit has up to 16 layers, and up to 9 different masks" {
+    let one: str = "\"bloodnet:logic\""
+    for n in [15u64, 16u64, 17u64] {
+        let layers: str = one.clone()
+        for _ in 1u64..n {
+            layers.push(", ${one}")
+        }
+        let why: str = fb_why(FB_DIE.replace(one, layers))
+        assert why == (if n == 17u64 { "it has 17 layers, and 1 to 16 are possible" } else { "" })
+    }
+    // Ten masks, and a circuit with nine of them and one with all.
+    let packs: Vec<FabFile> = Vec.new<FabFile>()
+    let layers: str = ""
+    for i in 0u64..10u64 {
+        packs.push(fb_file("addon:m${i}", FB_MASK.replace("bloodnet:logic", "addon:d${i}").replace("bloodnet:mask_logic", "addon:m${i}")))
+        layers.push(if i == 0u64 { "\"addon:d0\"" } else { ", \"addon:d${i}\"" })
+        if i >= 8u64 {
+            packs.push(fb_file("addon:c${i}", FB_DIE.replace(one, layers).replace("bloodnet:die_logic", "addon:c${i}")))
+        }
+    }
+    let skipped: Vec<str> = Vec.new<str>()
+    // Without a list of all items every name will do.
+    let b: FabBook = FabBook.of([], packs, Set.new<u64>(), mut skipped)
+    assert b.masks.len() == 10u64 && b.recipes.len() == 1u64 && b.recipes[0u64].gives.item == marrow.channel_hash("addon:c8")
+    assert skipped == ["left out the recipe addon:c9: it takes 10 different masks, and a line holds 9"]
+}
+
+test "a file of a data pack stands in for one of a mod, and two for the same thing do not both count" {
+    let mods: Vec<FbRecipe> = [fb_ours("bloodnet:mask_logic", FB_MASK), fb_ours("bloodnet:die_logic", FB_DIE)]
+    let skipped: Vec<str> = Vec.new<str>()
+    let b: FabBook = fb_book(fb_block(mods), [fb_file("bloodnet:die_logic", FB_DIE.replace("copper", "gold"))], mut skipped)
+    assert skipped.is_empty() && b.recipes.len() == 1u64 && b.recipes[0u64].metal == marrow.channel_hash("minecraft:gold_ingot")
+    // One that says nothing, or is something else, takes it away.
+    let gone: FabBook = fb_book(fb_block(mods), [fb_file("bloodnet:die_logic", "{\"type\":\"mill:crushing\"}")], mut skipped)
+    assert skipped.is_empty() && gone.recipes.is_empty() && gone.masks.len() == 1u64
+    // Without its mask a circuit cannot be made either.
+    let bare: FabBook = fb_book(fb_block(mods), [fb_file("bloodnet:mask_logic", "{}")], mut skipped)
+    assert bare.masks.is_empty() && bare.recipes.is_empty()
+    assert skipped == ["left out the recipe bloodnet:mask_logic: it has no \"type\"", "left out a recipe for bloodnet:die_logic: there is no mask with the design bloodnet:logic"]
+    let twice: FabBook = fb_book(fb_block(mods), [fb_file("addon:it", FB_DIE), fb_file("addon:mask", FB_MASK.replace("bloodnet:logic", "addon:x"))], mut skipped)
+    assert twice.masks.len() == 1u64 && twice.recipes.len() == 1u64 && skipped.len() == 4u64
+    // The mod's own count, whatever the others are called.
+    assert twice.masks[0u64].design == id_of("logic")
+    assert skipped[2u64] == "left out the recipe addon:mask: bloodnet:mask_logic is the mask of another design already"
+    assert skipped[3u64] == "left out the recipe addon:it: another recipe gives bloodnet:die_logic already"
+}
+
+test "conditions count only where Marrow looked at them" {
+    let with: str = FB_MASK.replace("\"design\"", "\"neoforge:conditions\":[],\"design\"")
+    let skipped: Vec<str> = Vec.new<str>()
+    let raw: Vec<u8> = fb_block([fb_ours("bloodnet:mask_logic", with)])
+    assert fb_book(raw, [], mut skipped).masks.len() == 1u64 && skipped.is_empty()
+    // The mod's own file, found as a file too.
+    assert fb_book(raw, [fb_file("bloodnet:mask_logic", with)], mut skipped).masks.len() == 1u64 && skipped.is_empty()
+    assert fb_book(fb_block([]), [fb_file("bloodnet:mask_logic", with)], mut skipped).masks.is_empty()
+    assert skipped == ["left out the recipe bloodnet:mask_logic: nobody can say here whether its \"neoforge:conditions\" are met"]
+    // One laid over it has conditions of its own.
+    let over: FabFile = fb_file("bloodnet:mask_logic", with)
+    over.over = true
+    assert fb_book(raw, [over], mut skipped).masks.is_empty() && skipped.len() == 2u64
+    let fabric: str = with.replace("neoforge:conditions", "fabric:load_conditions")
+    assert fb_book(fb_block([fb_ours("bloodnet:mask_logic", fabric)]), [], mut skipped).masks.is_empty() && skipped.len() == 3u64
+}
+
+test "the name of a recipe is that of its file" {
+    assert recipe_name("addon:marrow_recipe/clock/mask.json") == .Some("addon:clock/mask")
+    assert recipe_name("addon:marrow_recipe/.json") is .None && recipe_name("addon") is .None
+}
+
+/// Puts a file with the text `text` into the simulated game's data packs, once for each of `packs`.
+priv fn fb_pack(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str, packs: Vec<str>) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.service_bus.resources.push(marrow.SimDataResource { domain: marrow.DATA_DOMAIN_SERVER, id: id.clone(), layers: [std.bytes.of_str(p) for p in packs] })
+    })
+}
+
+test "the book is read from Marrow and from the data packs once, and again after they were read again" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let gold: str = FB_DIE.replace("copper", "gold")
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.clot_sections.insert(11u8, from_hex(FB_REAL))
+        st.service_bus.data_revision = 1u64
+        // Without our own items in it this list says nothing, or `addon:mask_clock` would be no item.
+        st.registry_ids.insert(marrow.channel_hash("minecraft:item"), std.bytes.of_str("minecraft:redstone\nminecraft:clock\n"))
+    })
+    fb_pack(s, "bloodnet:marrow_recipe/die_logic.json", [FB_DIE, gold])
+    // Marrow knows that this one is not ours, so it is not opened.
+    fb_pack(s, "addon:marrow_recipe/crush.json", ["broken"])
+    fb_pack(s, "addon:recipe/no.json", ["not looked at"])
+    let live: Live = live_fresh()
+    live.grid.tick = 20u64
+    let bare: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move bare)
+    // Where nothing can be read at all the book is not an empty one.
+    provide { marrow.SimHost(bare) } { live.read_fabs() }
+    assert !live.grid.fabs.book.ready && live.grid.fabs.book.missing
+    provide { marrow.SimHost(s) } {
+        live.grid.tick = 1u64
+        live.read_fabs()
+        assert !live.grid.fabs.book.ready
+        live.grid.tick = 20u64
+        live.read_fabs()
+    }
+    assert live.grid.fabs.book.ready && live.grid.fabs.book.masks.len() == 2u64 && live.grid.fabs.book.recipes.len() == 1u64
+    // The last pack counts.
+    assert live.grid.fabs.book.recipes[0u64].metal == marrow.channel_hash("minecraft:gold_ingot")
+    fb_pack(s, "bloodnet:marrow_recipe/mask_logic.json", ["{}"])
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.registry_ids.insert(marrow.channel_hash("minecraft:item"), std.bytes.of_str("minecraft:clock\nbloodnet:etchant\nbloodnet:blank_mask\n"))
+    })
+    live.cookbook.ready = true
+    provide { marrow.SimHost(s) } { live.read_fabs() }
+    assert live.grid.fabs.book.masks.len() == 2u64 && live.cookbook.ready
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| { st.service_bus.data_revision = 2u64 })
+    provide { marrow.SimHost(s) } { live.read_fabs() }
+    // One mask is broken now, and of the other there is no such item.
+    assert live.grid.fabs.book.ready && live.grid.fabs.book.masks.is_empty() && live.grid.fabs.book.recipes.is_empty() && !live.cookbook.ready
+}

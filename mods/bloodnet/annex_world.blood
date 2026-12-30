@@ -1,0 +1,421 @@
+namespace bloodnet
+
+// How Storage Buses look into what they face, and how they put things in and take them out. A
+// container is counted again when Marrow says that it changed, and once in a while in any case.
+
+/// Ticks between two looks at a container that Marrow follows: a fifth of a second, which seems immediate in
+/// a list, for no more than comparing a number. One of another mod has to be asked what is in it. As long as
+/// that stays the same it is asked half as often every time, down to once in the second number of ticks.
+priv const LOOK_EVERY: u64 = 4u64
+priv const LOOK_MOST: u64 = 16u64
+/// Ticks after which a container is counted again even if nothing seems to have changed. That is only to be
+/// safe, so it is seldom: a big chest is a lot to count for nothing.
+priv const COUNT_EVERY: u64 = 100u64
+/// Ticks between two tries to put away what found no place.
+priv const RETRY_EVERY: u64 = 20u64
+
+/// The container behind `d`, for `Front`'s calls.
+pub fn Annex.front(a: Annex, d: Door) -> Front {
+    Front {
+        present: true, stuff: d.stuff, at: a.pos.block().step(a.pos.side), face: d.face, takes: d.takes, gives: d.gives,
+        stacks: Vec.new<Stack>(), slots: d.slots, sealed: false, marked: Vec.new<u64>(), own: a.own,
+    }
+}
+
+/// Makes Storage Bus `k` ready to take up to `amount` of `item`. Returns how many fit.
+priv fn Grid.ask_annex(mut g: Grid, k: u64, item: u64, amount: u64) -> u64 needs { marrow.WorldWrite } {
+    if g.annexes[k].shut.contains(item) || !g.annex_takes(k, item) {
+        return 0u64
+    }
+    let .Some(d) = g.annexes[k].door(g.stuff_of(item)) else { return 0u64 }
+    // What it still has in hand goes in first.
+    let first: u64 = count_in(g.graph.nodes[g.annexes[k].node].depot.hold, item)
+    let fits: u64 = minus(g.behind_fits(k, d, item, amount + first), first)
+    if fits == 0u64 && g.annexes[k].own == NONE {
+        g.annexes[k].shut.insert(item, true)
+    }
+    add_to(mut g.annexes[k].room, item, fits)
+    fits
+}
+
+/// Fetches up to `amount` of `item` out of what Storage Bus `k` faces. Returns how many came.
+priv fn Grid.fetch_annex(mut g: Grid, k: u64, item: u64, amount: u64) -> u64 needs { marrow.WorldWrite } {
+    let want: u64 = least(amount, g.annexes[k].seen.count(item))
+    if want == 0u64 || !g.annex_gives(k, item) {
+        return 0u64
+    }
+    let .Some(d) = g.annexes[k].door(g.stuff_of(item)) else { return 0u64 }
+    let got: u64 = g.behind_pull(k, d, item, want)
+    if got > 0u64 {
+        let _: u64 = g.annexes[k].seen.sub(item, got)
+        let node: u64 = g.annexes[k].node
+        add_to(mut g.graph.nodes[node].depot.hold, item, got)
+        // It can go back to where it was.
+        add_to(mut g.annexes[k].room, item, got)
+        g.annexes[k].shut = Map.new<u64, bool>()
+    }
+    if got < want {
+        // Someone else was faster.
+        g.annexes[k].mark = 0u64
+        g.annexes[k].wake = 0u64
+    }
+    got
+}
+
+/// Asks the Storage Buses of network `state` how much of `amount` of `item` fits, in the order they
+/// are filled in and until there is room for it all. To be called before `store`, `deposit` and
+/// `welcome`, which know of cells only otherwise.
+pub fn Grid.ready_in(mut g: Grid, state: u64, item: u64, amount: u64) needs { marrow.WorldWrite } {
+    if state == NONE || item == 0u64 || amount == 0u64 || g.still || g.annex_count(state) == 0u64 {
+        return
+    }
+    let stuff: Stuff = g.stuff_of(item)
+    let loaded: bool = g.is_loaded_cell(item)
+    let count: u64 = g.states[state].mounts.len()
+    for m in 0u64..count {
+        let k: u64 = g.states[state].mounts[m].annex
+        if k != NONE {
+            let _: u64 = take_from(mut g.annexes[k].room, item, NONE)
+        }
+    }
+    let left: u64 = amount
+    let from: u64 = 0u64
+    while from < count && left > 0u64 {
+        let rank: i32 = g.states[state].mounts[from].rank
+        let end: u64 = from
+        while end < count && g.states[state].mounts[end].rank == rank {
+            end = end + 1u64
+        }
+        for pass in 0u64..2u64 {
+            for i in from..end {
+                let m: Mount = g.states[state].mounts[i]
+                if left == 0u64 {
+                    break
+                }
+                if m.annex != NONE {
+                    if g.annex_prefers(m.annex, item) == (pass == 0u64) {
+                        left = minus(left, g.ask_annex(m.annex, item, left))
+                    }
+                } else if !loaded && g.cells[m.cell].stuff == stuff && g.cells[m.cell].prefers(item) == (pass == 0u64) {
+                    left = minus(left, g.cells[m.cell].room(item))
+                }
+            }
+        }
+        from = end
+    }
+}
+
+/// Fetches what network `state` needs from its Storage Buses to give out `amount` of `item`, in the
+/// order they are emptied in. To be called before `take`, `withdraw` and `pull`, which get what is
+/// in cells only otherwise. What is not taken after all goes back with `put_away`.
+pub fn Grid.ready_out(mut g: Grid, state: u64, item: u64, amount: u64) needs { marrow.WorldWrite } {
+    if state == NONE || item == 0u64 || amount == 0u64 || g.still || g.annex_count(state) == 0u64 {
+        return
+    }
+    let left: u64 = amount
+    let at: u64 = g.states[state].mounts.len()
+    while at > 0u64 && left > 0u64 {
+        at = at - 1u64
+        let m: Mount = g.states[state].mounts[at]
+        if m.annex == NONE {
+            left = minus(left, g.cells[m.cell].count(item))
+            continue
+        }
+        left = minus(left, count_in(g.graph.nodes[g.annexes[m.annex].node].depot.hold, item))
+        if left > 0u64 {
+            left = minus(left, g.fetch_annex(m.annex, item, left))
+        }
+    }
+}
+
+/// The records of the network that the device at `node` works for, or `NONE` while it does not work.
+pub fn Grid.state_of(g: Grid, node: u64) -> u64 {
+    if g.graph.online(node) { g.graph.nets[g.graph.nodes[node].net].state } else { NONE }
+}
+
+/// Makes network `state` ready for a click that may move up to a stack, or a bucket, of any of
+/// `items` in either direction.
+pub fn Grid.ready_both(mut g: Grid, state: u64, items: Vec<u64>) needs { marrow.WorldWrite } {
+    if state == NONE || g.annex_count(state) == 0u64 {
+        return
+    }
+    for item in items {
+        g.ready_in(state, item, g.handful(item))
+    }
+    for item in items {
+        g.ready_out(state, item, g.handful(item))
+    }
+}
+
+/// The most of `item` that one click moves.
+pub fn Grid.handful(g: Grid, item: u64) -> u64 {
+    if g.stuff_of(item) == Stuff.Fluids { BUCKET } else { STACK_CEILING }
+}
+
+/// Puts what Storage Bus `k` has in hand into what it faces. Returns true when nothing is left.
+priv fn Grid.put_down(mut g: Grid, k: u64) -> bool needs { marrow.WorldWrite } {
+    let node: u64 = g.annexes[k].node
+    g.annexes[k].room.clear()
+    let held: Vec<Stack> = g.graph.nodes[node].depot.hold.clone()
+    for st in held {
+        let .Some(d) = g.annexes[k].door(g.stuff_of(st.item)) else { continue }
+        let went: u64 = g.behind_put(k, d, st.item, st.count)
+        if went == 0u64 {
+            continue
+        }
+        let _: u64 = take_from(mut g.graph.nodes[node].depot.hold, st.item, went)
+        if g.annex_lists(k, st.item) {
+            g.annexes[k].seen.add(st.item, went)
+        } else if g.annexes[k].state != NONE {
+            let state: u64 = g.annexes[k].state
+            g.states[state].ledger.sub(st.item, went)
+        }
+    }
+    g.graph.nodes[node].depot.hold.is_empty()
+}
+
+/// Puts away what the Storage Buses of network `state` have in hand. What does not fit where it was
+/// meant to go is offered to the rest of the storage, and otherwise stays in the bus's hand, where
+/// the network can still use it.
+pub fn Grid.put_away(mut g: Grid, state: u64) needs { marrow.WorldWrite } {
+    if state == NONE || g.still || g.annex_count(state) == 0u64 {
+        return
+    }
+    for pass in 0u64..2u64 {
+        let left: bool = false
+        for i in 0u64..g.states[state].mounts.len() {
+            let k: u64 = g.states[state].mounts[i].annex
+            if k == NONE {
+                continue
+            }
+            let node: u64 = g.annexes[k].node
+            if g.graph.nodes[node].depot.hold.is_empty() {
+                if g.annexes[k].room.len() > 0u64 {
+                    g.annexes[k].room.clear()
+                }
+                continue
+            }
+            if g.tick < g.annexes[k].retry || g.put_down(k) {
+                continue
+            }
+            if pass == 1u64 {
+                g.annexes[k].retry = g.tick + RETRY_EVERY
+                continue
+            }
+            let rest: Vec<Stack> = std.mem.replace<Vec<Stack>>(mut g.graph.nodes[node].depot.hold, Vec.new<Stack>())
+            for st in rest {
+                g.ready_in(state, st.item, st.count)
+                g.states[state].ledger.sub(st.item, st.count)
+                let stay: u64 = st.count - g.fill(state, st.item, st.count)
+                g.states[state].ledger.add(st.item, stay)
+                add_to(mut g.graph.nodes[node].depot.hold, st.item, stay)
+            }
+            left = true
+        }
+        if !left {
+            break
+        }
+    }
+}
+
+/// One tick of every Storage Bus: looks at what it faces, when it is time to.
+pub fn Grid.run_annexes(mut g: Grid, c: Catalog) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.still {
+        return
+    }
+    // The counts that nothing calls for are spread out over all the ticks there are for them.
+    let spare: u64 = g.annexes.len() / COUNT_EVERY + 1u64
+    for k in 0u64..g.annexes.len() {
+        if g.annexes[k].state == NONE {
+            continue
+        }
+        let node: u64 = g.annexes[k].node
+        if g.graph.nodes[node].bus.vague && !g.graph.nodes[node].refine(c, g.specials) {
+            continue
+        }
+        if g.graph.nodes[node].bus.wake == 0u64 {
+            // It is new, or was set to something else.
+            g.graph.nodes[node].bus.wake = 1u64
+            g.annexes[k].counted = 0u64
+            g.annexes[k].wake = 0u64
+        }
+        if g.tick >= g.annexes[k].wake {
+            let first: bool = g.annexes[k].counted == 0u64
+            g.look_behind(k, mut spare)
+            if first {
+                // From now on they do not all look in the same tick.
+                g.annexes[k].wake = g.tick + 1u64 + k % LOOK_EVERY
+            }
+        }
+    }
+}
+
+/// Sets the filter of the Storage Bus at `node` to what is in front of it, as far as it has slots.
+pub fn Grid.copy_contents(mut g: Grid, node: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(k) = g.annex_of.lookup(g.graph.nodes[node].pos) else { return }
+    let flags: u8 = g.graph.nodes[node].depot.flags()
+    let slots: u64 = g.graph.nodes[node].bus.list.len()
+    // Without a filter, and with everything listed, the count is of all there is.
+    g.graph.nodes[node].bus.list = Vec.filled<u64>(slots, 0u64)
+    g.graph.nodes[node].depot.shows = true
+    g.annexes[k].counted = 0u64
+    let spare: u64 = 1u64
+    g.look_behind(k, mut spare)
+    let all: Vec<Stack> = g.annexes[k].seen.stacks.clone()
+    for i in 0u64..least(slots, all.len()) {
+        g.graph.nodes[node].bus.list[i] = all[i].item
+    }
+    g.graph.nodes[node].depot.set_flags(flags)
+    g.graph.nodes[node].bus.stir()
+}
+
+/// Puts away what is still in the hands of Storage Buses, at the end of a tick.
+pub fn Grid.rest_annexes(mut g: Grid) needs { marrow.WorldWrite } {
+    if g.annexes.is_empty() {
+        return
+    }
+    for state in 0u64..g.states.len() {
+        if g.states[state].live {
+            g.put_away(state)
+        }
+    }
+}
+
+/// Looks at what Storage Bus `k` faces and counts it if it may have changed, or if it was not counted
+/// for a while and there is a count to `spare` for that.
+priv fn Grid.look_behind(mut g: Grid, k: u64, mut spare: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pos: Pos = g.annexes[k].pos
+    let node: u64 = g.annexes[k].node
+    let there: Pos = pos.block().step(pos.side)
+    let face: u8 = face_opposite(pos.side)
+    let faced: u32 = marrow.WorldRead.get_block(there.dim, there.x, there.y, there.z)
+    let other: bool = faced != g.graph.nodes[node].bus.faced
+    if other {
+        g.graph.nodes[node].bus.faced = faced
+        g.graph.nodes[node].bus.faces = g.name_of(there, face, faced)
+    }
+    let due: bool = other || g.annexes[k].counted == 0u64 || (spare > 0u64 && g.tick >= g.annexes[k].counted + COUNT_EVERY)
+    if g.graph.find(there) is .None {
+        if marrow.WorldRead.port_info(there.dim, there.x, there.y, there.z, face) is .Some(info) {
+            // The game's own container: Marrow follows it and numbers its changes.
+            g.annexes[k].nap = LOOK_EVERY
+            g.annexes[k].wake = g.tick + LOOK_EVERY
+            if due || info.generation != g.annexes[k].mark {
+                g.annexes[k].mark = info.generation
+                spare = minus(spare, 1u64)
+                g.count_slots(k, there, face, info.sided)
+            }
+            return
+        }
+    }
+    match g.behind(k) {
+        .Slots => {}
+        .Network(other) => {
+            let mark: u64 = g.states[other].ledger.turn
+            g.annexes[k].wake = g.tick + LOOK_EVERY
+            if due || mark != g.annexes[k].mark {
+                g.annexes[k].mark = mark
+                spare = minus(spare, 1u64)
+                let all: Bag = g.link_stock(k, other)
+                g.settle_look(k, [Door { stuff: Stuff.Items, face, slots: false, takes: true, gives: true }, Door { stuff: Stuff.Fluids, face, slots: false, takes: true, gives: true }], all, BusNote.Moving)
+            }
+            return
+        }
+        .Nothing => {
+            g.annexes[k].mark = 0u64
+            g.settle_look(k, [], Bag.new(), BusNote.Alone)
+            return
+        }
+    }
+    g.annexes[k].mark = 0u64
+    let doors: Vec<Door> = Vec.new<Door>()
+    let fresh: Bag = Bag.new()
+    let note: BusNote = BusNote.Alone
+    if g.graph.find(there) is .None || g.annexes[k].own != NONE {
+        for stuff in [Stuff.Items, Stuff.Fluids] {
+            let f: Front = front_of(mut g, pos, pos.side, stuff)
+            if !f.present {
+                continue
+            }
+            if f.sealed {
+                note = BusNote.Sealed
+                continue
+            }
+            doors.push(Door { stuff, face: f.face, slots: f.slots, takes: f.takes, gives: f.gives })
+            for st in f.stacks {
+                if stuff == Stuff.Fluids && !g.fluids.contains(st.item) {
+                    g.fluids.insert(st.item, true)
+                }
+                fresh.add(st.item, g.countable(k, f, st))
+            }
+        }
+    }
+    g.settle_look(k, doors, fresh, note)
+}
+
+/// How many of `st`, seen in `f`, the network of Storage Bus `k` counts as its own.
+priv fn Grid.countable(mut g: Grid, k: u64, f: Front, st: Stack) -> u64 needs { marrow.WorldWrite } {
+    if !g.annex_lists(k, st.item) {
+        return 0u64
+    }
+    if g.graph.nodes[g.annexes[k].node].depot.shows { st.count } else { f.offers(mut g, st.item, st.count) }
+}
+
+/// Counts what is in the game's container at `there`, slot by slot.
+priv fn Grid.count_slots(mut g: Grid, k: u64, there: Pos, face: u8, sided: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let door: Door = Door { stuff: Stuff.Items, face, slots: true, takes: true, gives: true }
+    let all: Bag = Bag.new()
+    let name: Vec<u8> = [0u8]
+    let .Some(info) = marrow.WorldRead.container_info(there.dim, there.x, there.y, there.z, 0u32, mut name) else { return }
+    for slot in 0u32..info.slot_count {
+        let s: marrow.StackHandle = marrow.WorldRead.container_slot_get(there.dim, there.x, there.y, there.z, slot.to_u16())
+        if marrow.stack_handle_is_empty(s) {
+            continue
+        }
+        // What carries more data than bloodnet keeps stays out of it.
+        let item: u64 = g.number_of(s)
+        if item != 0u64 {
+            all.add(item, to_count(s.amount))
+        }
+    }
+    let f: Front = g.annexes[k].front(door)
+    let fresh: Bag = Bag.new()
+    for st in all.stacks {
+        // Only a container that has rules for its sides may refuse to give out what is in it.
+        let n: u64 = if sided { g.countable(k, f, st) } else if g.annex_lists(k, st.item) { st.count } else { 0u64 }
+        fresh.add(st.item, n)
+    }
+    g.settle_look(k, [door], fresh, BusNote.Alone)
+}
+
+/// Notes what a look at what Storage Bus `k` faces has shown.
+priv fn Grid.settle_look(mut g: Grid, k: u64, doors: Vec<Door>, fresh: Bag, note: BusNote) {
+    let node: u64 = g.annexes[k].node
+    g.graph.nodes[node].ports = doors.len().to_u32()
+    g.graph.nodes[node].probed = true
+    g.graph.nodes[node].bus.note = if doors.is_empty() { note } else { BusNote.Moving }
+    // Those of the game and bloodnet's own cost next to nothing to look at.
+    let slots: bool = g.annexes[k].own != NONE || (doors.len() == 1u64 && doors[0u64].slots)
+    g.annexes[k].doors = doors.clone()
+    g.annexes[k].shut = Map.new<u64, bool>()
+    g.annexes[k].counted = g.tick
+    let same: bool = g.same_stock(k, fresh)
+    if !same {
+        g.recount_annex(k, fresh)
+    }
+    g.annexes[k].nap = if slots || !same { LOOK_EVERY } else { least(most(g.annexes[k].nap * 2u64, LOOK_EVERY), LOOK_MOST) }
+    g.annexes[k].wake = g.tick + g.annexes[k].nap
+}
+
+/// True when `fresh` is what was counted before.
+priv fn Grid.same_stock(g: Grid, k: u64, fresh: Bag) -> bool {
+    if fresh.stacks.len() != g.annexes[k].seen.stacks.len() {
+        return false
+    }
+    for st in fresh.stacks {
+        if g.annexes[k].seen.count(st.item) != st.count {
+            return false
+        }
+    }
+    true
+}

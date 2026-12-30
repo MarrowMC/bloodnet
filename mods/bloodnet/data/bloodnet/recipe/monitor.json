@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "FGF",
+    "GLG",
+    "FGF"
+  ],
+  "key": {
+    "F": "bloodnet:filament",
+    "G": "minecraft:glass_pane",
+    "L": "bloodnet:circuit_interface"
+  },
+  "result": {
+    "id": "bloodnet:monitor",
+    "count": 1
+  }
+}

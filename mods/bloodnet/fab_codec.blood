@@ -1,0 +1,270 @@
+namespace bloodnet
+
+// Lines and Mask Writers in the save. Each section begins with its version, and each record in it with
+// its length: a version that adds something at the end of a record can still be read by an older one, and a
+// record that cannot be read is left out without the rest.
+
+/// Version of these sections. It goes up only when an older version of bloodnet would read them wrong. Version 1
+/// has a single byte for the ticks a wafer has been worked on, from when no stage took longer than that, and no circuits
+/// in a Mask Writer.
+pub const FAB_VERSION: u8 = 3u8
+/// `NONE` where a place in a line is saved.
+priv const PLACE_NONE: u8 = 255u8
+
+priv fn stage_number(s: FabStage) -> u8 {
+    match s {
+        .Expose => 0u8,
+        .Etch => 1u8,
+        .Deposit => 2u8,
+    }
+}
+
+priv fn stage_numbered(n: u8) -> Option<FabStage> {
+    match n {
+        0u8 => .Some(FabStage.Expose),
+        1u8 => .Some(FabStage.Etch),
+        2u8 => .Some(FabStage.Deposit),
+        _ => .None,
+    }
+}
+
+/// Adds one record.
+priv fn put_record(mut out: Vec<u8>, data: Vec<u8>) {
+    out.push_u32_le(data.len().to_u32())
+    for b in data {
+        out.push(b)
+    }
+}
+
+/// The version a section begins with, or 0 without one.
+pub fn fab_version(data: Vec<u8>) -> u8 {
+    if data.is_empty() { 0u8 } else { data[0u64] }
+}
+
+/// The records of a section, or none of a version that is newer than this one.
+priv fn records_of(data: Vec<u8>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let r: std.bytes.Reader = std.bytes.Reader.new(data.view_of())
+    let version: u8 = r.u8() ?? 0u8
+    if version == 0u8 || version > FAB_VERSION {
+        return out
+    }
+    while r.remaining() > 0u64 {
+        let .Some(len) = r.u32_le() else { return out }
+        let .Some(raw) = r.take(len.to_u64()) else { return out }
+        let one: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+        for b in raw {
+            one.push(b)
+        }
+        out.push(move one)
+    }
+    out
+}
+
+/// True when a new line would be just the same, so that it needs no record.
+priv fn FabLine.is_plain(l: FabLine) -> bool {
+    for mask in l.masks {
+        if mask != 0u64 {
+            return false
+        }
+    }
+    l.optics == 0u8 && l.parts == 0u64 && l.only == 0u64 && l.turn == 0u64 && l.stock.is_empty() && l.out.is_empty() && l.wafers.is_empty()
+}
+
+/// Writes a line. Of its blocks it is enough to know how many there are to the left and to the right.
+pub fn put_line(mut out: Vec<u8>, l: FabLine) {
+    put_pos(mut out, l.pos)
+    out.push(l.optics)
+    out.push_u64_le(l.only)
+    out.push_u64_le(l.turn)
+    out.push(l.masks.len().to_u8())
+    for mask in l.masks {
+        out.push_u64_le(mask)
+    }
+    put_stacks(mut out, l.stock)
+    put_stacks(mut out, l.out)
+    let home: u64 = l.place_of(l.pos)
+    out.push(l.front)
+    out.push(if home == NONE { 0u8 } else { home.to_u8() })
+    out.push(if home == NONE { 0u8 } else { l.blocks.len().to_u8() })
+    out.push(l.wafers.len().to_u8())
+    for w in l.wafers {
+        out.push_u64_le(w.die)
+        out.push_u64_le(w.wafer)
+        out.push(w.layer.to_u8())
+        out.push(stage_number(w.stage))
+        out.push(if w.from == NONE { PLACE_NONE } else { w.from.to_u8() })
+        out.push(if w.at == NONE { PLACE_NONE } else { w.at.to_u8() })
+        out.push_u32_le(w.work.to_u32())
+    }
+    out.push_u32_le(l.parts.to_u32())
+}
+
+/// Reads a line back that was saved by `version`. Which of its blocks are really there is found out with the networks.
+pub fn get_line(mut r: std.bytes.Reader, version: u8) -> Option<FabLine> {
+    let l: FabLine = FabLine.new(get_pos(mut r)?)
+    l.optics = r.u8()?
+    l.only = r.u64_le()?
+    l.turn = r.u64_le()?
+    let masks: u64 = r.u8()?.to_u64()
+    for i in 0u64..masks {
+        let mask: u64 = r.u64_le()?
+        if i < l.masks.len() {
+            l.masks[i] = mask
+        }
+    }
+    l.stock = get_stacks(mut r)?
+    l.out = get_stacks(mut r)?
+    l.front = r.u8()?
+    let home: u64 = r.u8()?.to_u64()
+    let count: u64 = r.u8()?.to_u64()
+    let pos: Pos = l.pos
+    for _ in 0u64..least(home, LINE_MAX) {
+        pos = pos.step(left_of(l.front))
+    }
+    for _ in 0u64..least(count, LINE_MAX) {
+        l.blocks.push(pos)
+        pos = pos.step(face_opposite(left_of(l.front)))
+    }
+    let wafers: u8 = r.u8()?
+    for _ in 0u8..wafers {
+        let die: u64 = r.u64_le()?
+        let wafer: u64 = r.u64_le()?
+        let layer: u64 = r.u8()?.to_u64()
+        let stage: FabStage = stage_numbered(r.u8()?)?
+        let from: u64 = r.u8()?.to_u64()
+        let at: u64 = r.u8()?.to_u64()
+        let done: u64 = if version < 2u8 { r.u8()?.to_u64() } else { r.u32_le()?.to_u64() }
+        let work: u64 = least(done, stage.ticks())
+        l.wafers.push(Wafer { die, wafer, layer, stage, from: if from < l.blocks.len() { from } else { NONE }, at: if at < l.blocks.len() { at } else { NONE }, work, ran: NONE })
+    }
+    if version >= 3u8 {
+        l.parts = r.u32_le()?.to_u64()
+    }
+    .Some(move l)
+}
+
+priv fn MaskDesk.is_plain(d: MaskDesk) -> bool {
+    d.blank.count == 0u64 && d.parts.is_empty() && d.want == 0u64 && d.out.is_empty()
+}
+
+pub fn put_desk(mut out: Vec<u8>, d: MaskDesk) {
+    put_pos(mut out, d.pos)
+    out.push_u64_le(d.blank.item)
+    out.push_u64_le(d.blank.count)
+    out.push_u64_le(d.want)
+    out.push_u32_le(d.work.to_u32())
+    put_stacks(mut out, d.out)
+    put_stacks(mut out, d.parts)
+}
+
+pub fn get_desk(mut r: std.bytes.Reader, version: u8) -> Option<MaskDesk> {
+    let d: MaskDesk = MaskDesk.new(get_pos(mut r)?)
+    let item: u64 = r.u64_le()?
+    d.blank = Stack { item, count: r.u64_le()? }
+    d.want = r.u64_le()?
+    d.work = least(r.u32_le()?.to_u64(), DESK_TICKS - 1u64)
+    d.out = get_stacks(mut r)?
+    if version >= 2u8 {
+        d.parts = get_stacks(mut r)?
+    }
+    .Some(move d)
+}
+
+/// Writes every line and Mask Writer into the save.
+pub fn Fabs.put_sections(f: Fabs, mut out: Vec<u8>) {
+    let desks: Vec<u8> = [FAB_VERSION]
+    for d in f.desks {
+        if !d.is_plain() {
+            let one: Vec<u8> = Vec.new<u8>()
+            put_desk(mut one, d)
+            put_record(mut desks, one)
+        }
+    }
+    if desks.len() > 1u64 {
+        put_section(mut out, SECTION_DESKS, desks)
+    }
+    let lines: Vec<u8> = [FAB_VERSION]
+    for l in f.lines {
+        if !l.is_plain() {
+            let one: Vec<u8> = Vec.new<u8>()
+            put_line(mut one, l)
+            put_record(mut lines, one)
+        }
+    }
+    if lines.len() > 1u64 {
+        put_section(mut out, SECTION_LINES, lines)
+    }
+}
+
+/// Reads one section back; one with another code is left alone. The records find their blocks when the
+/// networks are worked out. It never stops the rest of the save from being read.
+pub fn Fabs.get_section(mut f: Fabs, code: u8, data: Vec<u8>) -> Option<bool> {
+    if code == SECTION_DESKS {
+        for one in records_of(data) {
+            let r: std.bytes.Reader = std.bytes.Reader.new(one.view_of())
+            if get_desk(mut r, fab_version(data)) is .Some(d) {
+                f.desks.push(d.clone())
+            }
+        }
+    } else if code == SECTION_LINES {
+        for one in records_of(data) {
+            let r: std.bytes.Reader = std.bytes.Reader.new(one.view_of())
+            if get_line(mut r, fab_version(data)) is .Some(l) {
+                f.lines.push(l.clone())
+            }
+        }
+    }
+    .Some(true)
+}
+
+/// Writes the lines and Mask Writers in the pieces of the world that are in spatial cells, behind the version.
+pub fn Spatial.put_fabs(s: Spatial) -> Vec<u8> {
+    let out: Vec<u8> = [FAB_VERSION]
+    for p in s.pieces {
+        if p.crew.lines.is_empty() && p.crew.desks.is_empty() {
+            continue
+        }
+        let one: Vec<u8> = Vec.new<u8>()
+        one.push_u64_le(p.id)
+        one.push_u32_le(p.crew.lines.len().to_u32())
+        for l in p.crew.lines {
+            put_line(mut one, l)
+        }
+        one.push_u32_le(p.crew.desks.len().to_u32())
+        for d in p.crew.desks {
+            put_desk(mut one, d)
+        }
+        put_record(mut out, one)
+    }
+    out
+}
+
+/// Reads that back into the pieces, which have to be there already.
+pub fn Spatial.get_fabs(mut s: Spatial, data: Vec<u8>) -> Option<bool> {
+    for one in records_of(data) {
+        let r: std.bytes.Reader = std.bytes.Reader.new(one.view_of())
+        if get_piece_fabs(mut r, fab_version(data)) is .Some((id, lines, desks)) {
+            let at: u64 = s.piece_at(id)
+            if at != NONE {
+                s.pieces[at].crew.lines = lines.clone()
+                s.pieces[at].crew.desks = desks.clone()
+            }
+        }
+    }
+    .Some(true)
+}
+
+priv fn get_piece_fabs(mut r: std.bytes.Reader, version: u8) -> Option<(u64, Vec<FabLine>, Vec<MaskDesk>)> {
+    let id: u64 = r.u64_le()?
+    let (lines, desks): (Vec<FabLine>, Vec<MaskDesk>) = (Vec.new<FabLine>(), Vec.new<MaskDesk>())
+    let n: u32 = r.u32_le()?
+    for _ in 0u32..n {
+        lines.push(get_line(mut r, version)?)
+    }
+    let m: u32 = r.u32_le()?
+    for _ in 0u32..m {
+        desks.push(get_desk(mut r, version)?)
+    }
+    .Some((id, move lines, move desks))
+}

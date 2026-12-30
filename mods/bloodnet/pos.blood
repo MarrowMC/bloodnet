@@ -1,0 +1,121 @@
+namespace bloodnet
+
+/// Face index of the block below.
+pub const FACE_DOWN: u8 = 0u8
+/// Face index of the block above.
+pub const FACE_UP: u8 = 1u8
+/// Face index toward negative Z.
+pub const FACE_NORTH: u8 = 2u8
+/// Face index toward positive Z.
+pub const FACE_SOUTH: u8 = 3u8
+/// Face index toward negative X.
+pub const FACE_WEST: u8 = 4u8
+/// Face index toward positive X.
+pub const FACE_EAST: u8 = 5u8
+
+/// `Pos.side` of a block itself, as opposed to a part on one of its faces.
+pub const SIDE_WHOLE: u8 = 6u8
+
+/// Marks "no node", "no network" or "no slot" wherever an index is expected.
+pub const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Where something is: a block, or a part on one face of that block.
+@derive(Copy, Eq, Hash)
+pub struct Pos {
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    /// The face a part sits on, or `SIDE_WHOLE` for the block itself.
+    pub side: u8
+}
+
+/// The position of a block.
+pub fn Pos.at(dim: i32, x: i32, y: i32, z: i32) -> Pos {
+    Pos { dim, x, y, z, side: SIDE_WHOLE }
+}
+
+/// The part position on face `side` of the block at `p`.
+pub fn Pos.on(p: Pos, side: u8) -> Pos {
+    Pos { side, ..p }
+}
+
+/// The block a part sits on; a block's own position is unchanged.
+pub fn Pos.block(p: Pos) -> Pos {
+    Pos { side: SIDE_WHOLE, ..p }
+}
+
+/// True for the position of a part.
+pub fn Pos.is_part(p: Pos) -> bool {
+    p.side < SIDE_WHOLE
+}
+
+/// Orders positions, so that a choice between blocks never depends on when they were placed.
+pub fn Pos.before(a: Pos, b: Pos) -> bool {
+    if a.dim != b.dim { return a.dim < b.dim }
+    if a.y != b.y { return a.y < b.y }
+    if a.x != b.x { return a.x < b.x }
+    if a.z != b.z { return a.z < b.z }
+    a.side < b.side
+}
+
+priv fn pos_shift(v: i32, d: i64) -> i32 {
+    let n: i64 = v.to_i64() + d
+    if n > 2147483647i64 {
+        2147483647i32
+    } else if n < -2147483648i64 {
+        -2147483648i32
+    } else {
+        n.to_i32()
+    }
+}
+
+/// The neighbouring block across `face`. Coordinates stop at the edge of `i32`.
+pub fn Pos.step(whole: Pos, face: u8) -> Pos {
+    let p: Pos = whole.block()
+    if face == FACE_DOWN {
+        Pos { y: pos_shift(p.y, -1i64), ..p }
+    } else if face == FACE_UP {
+        Pos { y: pos_shift(p.y, 1i64), ..p }
+    } else if face == FACE_NORTH {
+        Pos { z: pos_shift(p.z, -1i64), ..p }
+    } else if face == FACE_SOUTH {
+        Pos { z: pos_shift(p.z, 1i64), ..p }
+    } else if face == FACE_WEST {
+        Pos { x: pos_shift(p.x, -1i64), ..p }
+    } else {
+        Pos { x: pos_shift(p.x, 1i64), ..p }
+    }
+}
+
+/// Where an item appears that comes from here: the middle of a block, but in front of its face for
+/// a part, so that it does not end up behind the wall the part was on.
+pub fn Pos.drop_point(p: Pos) -> marrow.Vec3d {
+    let mid: Pos = p.block()
+    let next: Pos = if p.is_part() { mid.step(p.side) } else { mid }
+    marrow.Vec3d {
+        x: mid.x.to_f64() + 0.5f64 + (next.x - mid.x).to_f64() * 0.35f64
+        y: mid.y.to_f64() + 0.5f64 + (next.y - mid.y).to_f64() * 0.35f64
+        z: mid.z.to_f64() + 0.5f64 + (next.z - mid.z).to_f64() * 0.35f64
+    }
+}
+
+/// The face that looks back at `face` from the other side.
+pub fn face_opposite(face: u8) -> u8 {
+    face ^ 1u8
+}
+
+/// The smaller of two counts.
+pub fn least(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// The larger of two counts.
+pub fn most(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// `a - b`, or 0 when `b` is the larger.
+pub fn minus(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}

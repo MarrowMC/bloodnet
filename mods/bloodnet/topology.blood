@@ -1,0 +1,622 @@
+namespace bloodnet
+
+/// Dye colours a cable can have; 0 to 15 in the game's own order.
+pub const TINT_COUNT: u8 = 16u8
+/// `Node.tint` of a cable that was never dyed. It joins cables of every colour.
+pub const TINT_PLAIN: u8 = 16u8
+/// Longest side of a Controller, in blocks.
+pub const HEART_SPAN_MAX: i32 = 7i32
+
+/// One placed bloodnet block, or one part on a cable.
+pub struct Node {
+    pub pos: Pos
+    pub kind: Kind
+    /// Colour of a cable: a dye number, or `TINT_PLAIN`.
+    pub tint: u8
+    /// The faces of a cable or Hub that carry a part, one bit per face.
+    pub parts: u8
+    /// The faces of a cable that carry a facade, one bit per face. `Grid.facades` has their looks.
+    pub covers: u8
+    /// For a Toggle Bus: true while it lets the connection through.
+    pub open: bool
+    /// Index in `Grid.states` of the network records this block last belonged to, or `NONE`.
+    pub home: u64
+    /// Index of the network this block belongs to.
+    pub net: u64
+    /// Index of the next block on the way to the network's root, or `NONE` for the root itself.
+    pub parent: u64
+    /// Number of hops to the root.
+    pub depth: u32
+    /// Its place in the list of its network's blocks, which has every block after the one its route goes on
+    /// through. Not saved.
+    pub place: u64
+    /// True when this block has the channel it needs, or needs none.
+    pub fed: bool
+    /// Channels that pass through this block, its own included. In an ad-hoc network, the
+    /// channels in use in the whole network.
+    pub channels: u64
+    /// Items that passed through this block in the current tick. Only measured, never limited.
+    pub passed: u64
+    /// Smoothed items a tick through this block, in thousandths.
+    pub rate: u64
+    /// Storage priority of what this block holds; higher is filled first and emptied last.
+    pub rank: i32
+    /// The upgrade cards in it.
+    pub upgrades: Upgrades
+    /// When it works, if it has a Redstone Card.
+    pub gate: Gate
+    /// How a Fuzzy Card in it goes by wear.
+    pub wear: Wear
+    /// The filter of a bus.
+    pub bus: Bus
+    /// The other settings of a Storage Bus.
+    pub depot: Depot
+    /// The slots of an Interface.
+    pub shelf: Shelf
+    /// The setting of a Level Emitter.
+    pub level: Level
+    /// The settings of a P2P Tunnel.
+    pub end: End
+    /// The tunnel ends between this block and `parent`, when a channel tunnel joins the two. Not saved.
+    pub leap: Option<Leap>
+    /// Storage cells in the slots of a Drive, a Workbench or an IO Port, as cell ids; 0 is an
+    /// empty slot.
+    pub slots: Vec<u64>
+    /// The face the open side of a Drive or IO Port looks out of, or `SIDE_WHOLE` while that is not known. No
+    /// cable connects there.
+    pub front: u8
+    /// What an IO Port does with its cells.
+    pub port: PortPlan
+    /// The item or fluid a Storage or Conversion Monitor shows, or 0.
+    pub watch: u64
+    /// Whether that choice is locked.
+    pub locked: bool
+    /// The face a bus tries first next tick. Not saved.
+    pub cursor: u32
+    /// Containers a bus touched when it last looked. Not saved.
+    pub ports: u32
+    /// True once a bus has looked for containers at least once.
+    pub probed: bool
+    /// The sides this block shows an arm or a hookup on in the world, or is joined on, one bit per side. Not saved.
+    pub shape: u8
+    /// True while this block is part of a finished crafting CPU. Not saved.
+    pub fused: bool
+    /// The game's number for the state this block was last given, or 0 if it was only placed. Not saved.
+    pub shown: u32
+    /// The tick this block was last exchanged for another block that stands for the same thing,
+    /// as when a cable gets its first part. Not saved.
+    pub swapped: u64
+    /// Energy this block holds while its network is being worked out or saved. In between, the
+    /// network's records hold the sum.
+    pub energy: u64
+    /// Fuel waiting in a Generator: which item, and how many.
+    pub fuel_item: u64
+    pub fuel_count: u64
+    /// Energy still to come out of the piece of fuel a Generator is burning.
+    pub burn: u64
+    /// Energy a power block put into its network in the last tick. Not saved.
+    pub out: u64
+    /// Settings of a Creative Energy Source: which type of power, and how much a tick.
+    pub power_type: u8
+    pub power_rate: u64
+    /// True once a Spatial IO Port has worked on the cell in it, so that a hopper may take it out.
+    pub spent: bool
+    /// Wireless Boosters in a Wireless Access Point.
+    pub boosters: u64
+}
+
+/// True when the block carries a part or a facade, so that the world shows another block for it.
+pub fn Node.is_dressed(n: Node) -> bool {
+    (n.parts | n.covers) != 0u8
+}
+
+/// Slots in a Drive.
+pub const DRIVE_SLOTS: u64 = 10u64
+/// Slots on each side of an IO Port.
+pub const PORT_SIDE: u64 = 6u64
+
+/// What is wrong with the way a network's Controller is built.
+@derive(Copy, Eq)
+pub enum HeartFault {
+    /// Nothing.
+    None,
+    /// The network has Controller blocks that do not touch each other.
+    Split,
+    /// The Controller is longer than 7 blocks on a side.
+    TooLarge,
+    /// A Controller block has neighbours on both sides along more than one axis.
+    Crossed,
+}
+
+/// One network: every block that is joined together.
+pub struct Net {
+    /// Node index the network's routes lead to: a Controller if it has one.
+    pub root: u64
+    /// Position of that block.
+    pub root_pos: Pos
+    /// Number of blocks and parts.
+    pub size: u64
+    /// Controller blocks in it. A network without one is ad-hoc.
+    pub hearts: u64
+    /// Why its Controller does not work. The network is offline while this is not `None`.
+    pub fault: HeartFault
+    /// Bytes of crafting storage in it, in CPUs that are finished or not.
+    pub memory: u64
+    /// Channels in use.
+    pub channels: u64
+    /// Channels its devices need. More than `channels` when some go without.
+    pub wanted: u64
+    /// Longest route to the root, in hops.
+    pub max_depth: u32
+    /// Index of the network's records in `Grid.states`.
+    pub state: u64
+    /// Energy its blocks can hold between them.
+    pub energy_cap: u64
+    /// Energy its blocks use each tick just by being there.
+    pub draw: u64
+    /// True when it has a Creative Energy Cell: its energy never runs out.
+    pub endless: bool
+    /// True while it has the energy to run.
+    pub powered: bool
+}
+
+/// Two networks that share energy through a Quartz Fiber and nothing else.
+@derive(Copy, Eq)
+pub struct Wire {
+    pub a: u64
+    pub b: u64
+}
+
+/// Every placed bloodnet block and the networks they form.
+pub struct Graph {
+    pub nodes: Vec<Node>
+    pub index: Map<Pos, u64>
+    pub nets: Vec<Net>
+    pub wires: Vec<Wire>
+    /// True while any channel tunnel is open.
+    pub tunnels: bool
+    /// True when blocks changed since the last `rebuild`.
+    pub dirty: bool
+    /// Goes up with every `rebuild`, so that a copy of the layout can tell it is out of date.
+    pub version: u64
+    /// The numbers of the settings file.
+    pub tuning: Tuning
+}
+
+/// An empty world.
+pub fn Graph.new() -> Graph {
+    Graph {
+        nodes: Vec.new<Node>()
+        index: Map.new<Pos, u64>()
+        nets: Vec.new<Net>()
+        wires: Vec.new<Wire>()
+        tunnels: false
+        dirty: false
+        version: 0u64
+        tuning: Tuning.usual()
+    }
+}
+
+/// Node index of the block or part at `pos`, if bloodnet has one there.
+pub fn Graph.find(g: Graph, pos: Pos) -> Option<u64> {
+    g.index.lookup(pos)
+}
+
+/// A block or part that was just placed.
+pub fn Node.new(pos: Pos, kind: Kind) -> Node {
+    Node {
+        pos
+        kind
+        tint: TINT_PLAIN
+        parts: 0u8
+        covers: 0u8
+        open: kind == Kind.ToggleInverted
+        home: NONE
+        net: NONE
+        parent: NONE
+        depth: 0u32
+        place: 0u64
+        fed: false
+        channels: 0u64
+        passed: 0u64
+        rate: 0u64
+        rank: 0i32
+        upgrades: Upgrades.none()
+        gate: Gate.new()
+        wear: Wear.Any
+        bus: Bus.new(kind)
+        depot: Depot.new()
+        shelf: Shelf.new(kind)
+        level: Level.new()
+        end: End.new()
+        leap: .None
+        slots: Vec.filled<u64>(kind.bays(), 0u64)
+        front: SIDE_WHOLE
+        port: PortPlan { fill: false, pass: PassWhen.Empty }
+        watch: 0u64
+        locked: false
+        cursor: 0u32
+        ports: 0u32
+        probed: false
+        shape: 0u8
+        fused: false
+        shown: 0u32
+        swapped: 0u64
+        energy: 0u64
+        fuel_item: 0u64
+        fuel_count: 0u64
+        burn: 0u64
+        out: 0u64
+        power_type: 0u8
+        power_rate: 0u64
+        spent: false
+        boosters: 0u64
+    }
+}
+
+/// Records a block or part at `pos`. Returns false when that place is taken, when a part has no
+/// cable or Hub to sit on or does not fit there, or when a block is given a part's place or a part a block's.
+pub fn Graph.add(mut g: Graph, pos: Pos, kind: Kind) -> bool {
+    if g.index.contains(pos) || pos.is_part() != kind.is_part() {
+        return false
+    }
+    if pos.is_part() {
+        let .Some(holder) = g.index.lookup(pos.block()) else { return false }
+        if !g.nodes[holder].kind.takes(kind) {
+            return false
+        }
+        g.nodes[holder].parts = g.nodes[holder].parts | (1u8 << pos.side)
+    }
+    let at: u64 = g.nodes.len()
+    g.nodes.push(Node.new(pos, kind))
+    g.index.insert(pos, at)
+    g.dirty = true
+    true
+}
+
+/// Turns the cable or Hub at `pos` into another cable or a Hub and keeps the parts on it.
+/// Returns false when there is no such block, or `kind` cannot hold them.
+pub fn Graph.recast(mut g: Graph, pos: Pos, kind: Kind, tint: u8) -> bool {
+    let .Some(at) = g.index.lookup(pos) else { return false }
+    if !g.nodes[at].kind.holds_parts() || !kind.holds_parts() {
+        return false
+    }
+    for face in 0u8..6u8 {
+        let part: u64 = g.part_on(at, face)
+        if part != NONE && !kind.takes(g.nodes[part].kind) {
+            return false
+        }
+    }
+    g.nodes[at].kind = kind
+    g.nodes[at].tint = if kind.is_cable() { tint } else { TINT_PLAIN }
+    g.dirty = true
+    true
+}
+
+/// Forgets the block or part at `pos` and returns its kind, or `.None` when there was none. A
+/// block that still carries parts or facades is not removed; take those off first.
+pub fn Graph.remove(mut g: Graph, pos: Pos) -> Option<Kind> {
+    let .Some(at) = g.index.lookup(pos) else { return .None }
+    if g.nodes[at].is_dressed() {
+        return .None
+    }
+    let kind: Kind = g.nodes[at].kind
+    if pos.is_part() {
+        if g.index.lookup(pos.block()) is .Some(holder) {
+            g.nodes[holder].parts = g.nodes[holder].parts & ((1u8 << pos.side) ^ 0xFFu8)
+        }
+    }
+    let last: u64 = g.nodes.len() - 1u64
+    if at != last {
+        let moved: Pos = g.nodes[last].pos
+        g.nodes.swap(at, last)
+        g.index.insert(moved, at)
+    }
+    g.nodes.truncate(last)
+    let _: Option<u64> = g.index.remove(pos)
+    g.dirty = true
+    .Some(kind)
+}
+
+/// Node index of the part on face `face` of the block at node `at`, or `NONE`.
+pub fn Graph.part_on(g: Graph, at: u64, face: u8) -> u64 {
+    if (g.nodes[at].parts & (1u8 << face)) == 0u8 {
+        return NONE
+    }
+    g.index.lookup(g.nodes[at].pos.on(face)) ?? NONE
+}
+
+/// True when nothing on face `face` of the block at node `at` stops a connection there. Any part
+/// takes up the face; only an open Toggle Bus lets the connection through. The front of a Drive
+/// or IO Port is taken up by its cells.
+priv fn face_open(g: Graph, at: u64, face: u8) -> bool {
+    if g.nodes[at].front == face {
+        return false
+    }
+    let part: u64 = g.part_on(at, face)
+    if part == NONE {
+        return true
+    }
+    g.nodes[part].kind is .Toggle | .ToggleInverted && g.nodes[part].open
+}
+
+/// True when the block at node `at` can be joined to something on its side `face`.
+pub fn Graph.reaches_out(g: Graph, at: u64, face: u8) -> bool {
+    let kind: Kind = g.nodes[at].kind
+    !kind.is_part() && !kind.stands_alone() && face_open(g, at, face)
+}
+
+/// The block joined to the one at node `at` across face `face`, or `NONE`. Two dyed cables join
+/// only when their colours match.
+pub fn Graph.across(g: Graph, at: u64, face: u8) -> u64 {
+    let kind: Kind = g.nodes[at].kind
+    if !g.reaches_out(at, face) {
+        return NONE
+    }
+    let .Some(next) = g.index.lookup(g.nodes[at].pos.step(face)) else { return NONE }
+    let other: Kind = g.nodes[next].kind
+    if !g.reaches_out(next, face_opposite(face)) {
+        return NONE
+    }
+    if kind.is_cable() && other.is_cable() {
+        let a: u8 = g.nodes[at].tint
+        let b: u8 = g.nodes[next].tint
+        if a != b && a != TINT_PLAIN && b != TINT_PLAIN {
+            return NONE
+        }
+    }
+    next
+}
+
+/// Adds the block at node `at` to `net`, reached from node `parent`.
+priv fn join(mut g: Graph, mut net: Net, index: u64, at: u64, parent: u64, depth: u32) {
+    let kind: Kind = g.nodes[at].kind
+    let s: KindSpec = kind.spec()
+    g.nodes[at].net = index
+    g.nodes[at].parent = parent
+    g.nodes[at].depth = depth
+    net.size = net.size + 1u64
+    net.memory = net.memory + kind.memory()
+    net.energy_cap = net.energy_cap + s.energy
+    net.draw = net.draw + s.draw + g.tuning.booster_draw(g.nodes[at].boosters)
+    net.endless = net.endless || kind == Kind.CreativeCell
+    if kind == Kind.Heart {
+        net.hearts = net.hearts + 1u64
+    }
+    if depth > net.max_depth {
+        net.max_depth = depth
+    }
+}
+
+/// What it costs a route to go on into a block of this kind. One machine is worse than any number of cables, and
+/// one normal cable worse than any number of dense ones. So a route takes the way with the fewest machines on
+/// it, of those the one with the least normal cable, and of those the shortest.
+priv fn toll_of(kind: Kind) -> u64 {
+    if kind.is_dense() { 1u64 } else if kind.is_cable() { 1u64 << 20u64 } else { 1u64 << 38u64 }
+}
+
+/// The same for a channel tunnel, which is worse than all of them: it is used where there is no other way.
+priv const TOLL_TUNNEL: u64 = 1u64 << 52u64
+
+/// A way to a block, found while a network is worked out.
+@derive(Copy)
+priv struct Trail {
+    pub at: u64
+    /// The block it comes from, or `NONE`, and the tunnel between the two.
+    pub from: u64
+    pub leap: Option<Leap>
+}
+
+/// The ways found so far. They come out cheapest first, and of two that cost the same the one that was found first.
+priv struct Trails {
+    pub all: Vec<Trail>
+    /// The cost of each way that was not taken yet, with its index in `all`.
+    pub open: std.BinaryHeap<std.Reverse<(u64, u64)>>
+}
+
+priv fn Trails.add(mut w: Trails, cost: u64, trail: Trail) {
+    w.open.push(std.Reverse.new<(u64, u64)>((cost, w.all.len())))
+    w.all.push(trail)
+}
+
+/// Claims every block joined to `root` for a new network, finds the route of each to the Controller, and gives out
+/// the channels.
+///
+/// A block belongs to the cheapest way that leads to it, as `toll_of` has it, and all ways start at the blocks of the
+/// Controller. What a block passes on is decided only after that, when all routes are known.
+priv fn flood(mut g: Graph, root: u64) {
+    let index: u64 = g.nets.len()
+    let net: Net = Net {
+        root
+        root_pos: g.nodes[root].pos
+        size: 0u64
+        hearts: 0u64
+        fault: HeartFault.None
+        memory: 0u64
+        channels: 0u64
+        wanted: 0u64
+        max_depth: 0u32
+        state: NONE
+        energy_cap: 0u64
+        draw: 0u64
+        endless: false
+        powered: true
+    }
+    let members: Vec<u64> = Vec.new<u64>()
+    let trails: Trails = Trails { all: Vec.new<Trail>(), open: std.BinaryHeap.new<std.Reverse<(u64, u64)>>() }
+    trails.add(0u64, Trail { at: root, from: NONE, leap: .None })
+    while trails.open.pop() is .Some(best) {
+        let (cost, i): (u64, u64) = best.value
+        let trail: Trail = trails.all[i]
+        let at: u64 = trail.at
+        if g.nodes[at].net != NONE {
+            // A cheaper way was here before.
+            continue
+        }
+        let heart: bool = g.nodes[at].kind == Kind.Heart
+        // The blocks of one Controller are all where routes end.
+        let inside: bool = trail.from == NONE || (heart && g.nodes[trail.from].kind == Kind.Heart)
+        join(mut g, mut net, index, at, trail.from, if inside { 0u32 } else { g.nodes[trail.from].depth + 1u32 })
+        g.nodes[at].leap = trail.leap
+        g.nodes[at].place = members.len()
+        members.push(at)
+        if g.nodes[at].kind.is_part() || !g.nodes[at].kind.conducts() {
+            continue
+        }
+        for face in 0u8..6u8 {
+            let part: u64 = g.part_on(at, face)
+            if part != NONE && g.nodes[part].net == NONE {
+                trails.add(cost + toll_of(g.nodes[part].kind), Trail { at: part, from: at, leap: .None })
+            }
+            let next: u64 = g.across(at, face)
+            if next != NONE && g.nodes[next].net == NONE {
+                let toll: u64 = if heart && g.nodes[next].kind == Kind.Heart { 0u64 } else { toll_of(g.nodes[next].kind) }
+                trails.add(cost + toll, Trail { at: next, from: at, leap: .None })
+            }
+            let mouth: u64 = if g.tunnels { g.mouth(at, face) } else { NONE }
+            if mouth != NONE {
+                for (far, leap) in g.beyond(mouth) {
+                    if g.nodes[far].net == NONE {
+                        trails.add(cost + TOLL_TUNNEL, Trail { at: far, from: at, leap: .Some(leap) })
+                    }
+                }
+            }
+        }
+    }
+    g.give_channels(mut net, members)
+    g.charge_channels(mut net, members)
+    if net.hearts > 1u64 {
+        net.fault = heart_check(g, root, net.hearts)
+    }
+    g.nets.push(net)
+}
+
+/// Checks the shape of a Controller of `count` blocks that starts at node `root`.
+priv fn heart_check(g: Graph, root: u64, count: u64) -> HeartFault {
+    let seen: Vec<u64> = [root]
+    let known: Map<Pos, u64> = Map.new<Pos, u64>()
+    known.insert(g.nodes[root].pos, root)
+    let lo: Pos = g.nodes[root].pos
+    let hi: Pos = lo
+    let head: u64 = 0u64
+    while head < seen.len() {
+        let here: Pos = g.nodes[seen[head]].pos
+        head = head + 1u64
+        lo = Pos { x: if here.x < lo.x { here.x } else { lo.x }, y: if here.y < lo.y { here.y } else { lo.y }, z: if here.z < lo.z { here.z } else { lo.z }, ..lo }
+        hi = Pos { x: if here.x > hi.x { here.x } else { hi.x }, y: if here.y > hi.y { here.y } else { hi.y }, z: if here.z > hi.z { here.z } else { hi.z }, ..hi }
+        let axes: u64 = 0u64
+        for axis in 0u8..3u8 {
+            let both: u64 = 0u64
+            for end in 0u8..2u8 {
+                let there: Pos = here.step(axis * 2u8 + end)
+                let .Some(next) = g.index.lookup(there) else { continue }
+                if g.nodes[next].kind != Kind.Heart {
+                    continue
+                }
+                both = both + 1u64
+                if !known.contains(there) {
+                    known.insert(there, next)
+                    seen.push(next)
+                }
+            }
+            if both == 2u64 {
+                axes = axes + 1u64
+            }
+        }
+        if axes > 1u64 {
+            return HeartFault.Crossed
+        }
+    }
+    if seen.len() < count {
+        return HeartFault.Split
+    }
+    if hi.x - lo.x >= HEART_SPAN_MAX || hi.y - lo.y >= HEART_SPAN_MAX || hi.z - lo.z >= HEART_SPAN_MAX {
+        return HeartFault.TooLarge
+    }
+    HeartFault.None
+}
+
+/// Works out the networks again: without the channel tunnels first, which shows the ones that
+/// work, and then with those.
+pub fn Graph.rebuild(mut g: Graph) {
+    g.close_tunnels()
+    g.tunnels = false
+    g.trace()
+    g.tunnels = g.open_tunnels(true)
+    if g.tunnels {
+        g.trace()
+        while g.open_tunnels(false) {
+            g.trace()
+        }
+    }
+    g.dirty = false
+}
+
+/// Works out the networks for the tunnels as they are. A network with a Controller is rooted at
+/// it; the rest are ad-hoc and rooted at whichever block comes first by position.
+priv fn Graph.trace(mut g: Graph) {
+    let count: u64 = g.nodes.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i in 0u64..count {
+        g.nodes[i].net = NONE
+        g.nodes[i].parent = NONE
+        g.nodes[i].depth = 0u32
+        g.nodes[i].channels = 0u64
+        g.nodes[i].leap = .None
+        g.nodes[i].end.through = 0u64
+        g.nodes[i].fed = g.nodes[i].kind.need() == Need.None
+        order.push(i)
+    }
+    g.nets.clear()
+    g.wires.clear()
+    let rank: Vec<(bool, Pos)> = Vec.with_capacity<(bool, Pos)>(count)
+    for i in 0u64..count {
+        rank.push((g.nodes[i].kind == Kind.Heart, g.nodes[i].pos))
+    }
+    order.sort_by { (a: u64, b: u64) -> std.Ordering =>
+        let (ha, pa): (bool, Pos) = rank[a]
+        let (hb, pb): (bool, Pos) = rank[b]
+        if a == b { std.Ordering.Equal } else if ha != hb { if ha { std.Ordering.Less } else { std.Ordering.Greater } } else if pa.before(pb) { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    for i in order {
+        // A part is reached through the block it sits on, never on its own.
+        if g.nodes[i].net == NONE && !g.nodes[i].kind.is_part() {
+            flood(mut g, i)
+        }
+    }
+    // Parts on a Hub have no cable behind them: each is a network of one.
+    for i in order {
+        if g.nodes[i].net == NONE {
+            flood(mut g, i)
+        }
+    }
+    for i in 0u64..count {
+        if g.nodes[i].kind != Kind.Fiber {
+            continue
+        }
+        let far: Pos = g.nodes[i].pos.step(g.nodes[i].pos.side)
+        let .Some(next) = g.index.lookup(far) else { continue }
+        // The fiber reaches what stands against it: a block, or another fiber facing it.
+        let meets: u64 = g.part_on(next, face_opposite(g.nodes[i].pos.side))
+        if meets != NONE && g.nodes[meets].kind != Kind.Fiber {
+            continue
+        }
+        let a: u64 = g.nodes[i].net
+        let b: u64 = g.nodes[next].net
+        if a != b && a != NONE && b != NONE {
+            g.wires.push(Wire { a, b })
+        }
+    }
+    g.version = g.version + 1u64
+}
+
+/// True when network `net` is up and running: a sound Controller or none, and the energy to run.
+pub fn Graph.running(g: Graph, net: u64) -> bool {
+    net < g.nets.len() && g.nets[net].fault == HeartFault.None && g.nets[net].powered
+}
+
+/// True when the block at node index `at` works: its network is running, and it has the channel
+/// it needs.
+pub fn Graph.online(g: Graph, at: u64) -> bool {
+    at < g.nodes.len() && g.nodes[at].fed && g.running(g.nodes[at].net)
+}

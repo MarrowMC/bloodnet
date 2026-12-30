@@ -1,0 +1,174 @@
+namespace bloodnet
+
+/// Height of the screen of a Level Emitter, and of an Energy Level Emitter, which needs no inventory.
+priv const EMITTER_H: f32 = 224.0f32
+priv const EMITTER_ENERGY_H: f32 = 133.0f32
+
+/// `n` of what the emitter at `node` counts, in words.
+priv fn Grid.level_words(g: Grid, node: u64, n: u64) -> str {
+    if g.graph.nodes[node].kind == Kind.EnergyEmitter {
+        return "${group(n)} BU"
+    }
+    let item: u64 = g.graph.nodes[node].level.item
+    amount_exact(if item == 0u64 { Stuff.Items } else { g.stuff_of(item) }, n)
+}
+
+/// When the emitter at `node` gives redstone, in a few words.
+pub fn Grid.level_rule(g: Grid, node: u64) -> str {
+    if g.graph.nodes[node].upgrades.has(Upgrade.Crafting) {
+        return if g.graph.nodes[node].level.item == 0u64 { "while anything is being crafted" } else if g.graph.nodes[node].calls() { "while crafting waits for this" } else { "while this is being crafted" }
+    }
+    let words: str = g.level_words(node, g.graph.nodes[node].level.amount)
+    if g.graph.nodes[node].level.below { "below ${words}" } else { "at ${words} or more" }
+}
+
+/// The number written in `s`, ignoring everything that is not a digit; at most `max`.
+pub fn read_number(s: str, max: u64) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 48u8 && c <= 57u8 {
+            n = least(n * 10u64 + (c - 48u8).to_u64(), max)
+        }
+    }
+    n
+}
+
+/// The amount of the emitter at `node`: typed, or stepped with the buttons above and below.
+priv fn draw_level(mut live: Live, th: kit_vanilla.VanillaTheme, node: u64, x: f32, y: f32) needs { marrow.Ui } {
+    let amount: u64 = live.grid.graph.nodes[node].level.amount
+    let field: marrow.Rect = marrow.rect(x, y + 14.0f32, LIST_W, 14.0f32)
+    marrow.Ui.surface(field, ui_fill(UI_WELL, UI_LINE))
+    let edit: marrow.InputResult = live.field("bloodnet.emitter.amount", live.level_text, "Amount", 13u32, marrow.rect(x + 3.0f32, y + 17.0f32, LIST_W - 6.0f32, 9.0f32))
+    let now: u64 = amount
+    if edit.changed {
+        live.level_text = edit.value.clone()
+        now = read_number(edit.value, LEVEL_MAX)
+    }
+    if marrow.Ui.hit_test(field) {
+        let item: u64 = live.grid.graph.nodes[node].level.item
+        ui_tip("bloodnet.emitter.amount.tip", if live.grid.graph.nodes[node].kind == Kind.EnergyEmitter { "In BU" } else if item != 0u64 && live.grid.stuff_of(item) == Stuff.Fluids { "In thousandths of a bucket" } else { "In items" })
+    }
+    let steps: [u64; 4] = [1u64, 10u64, 100u64, 1000u64]
+    let wides: [f32; 4] = [33.0f32, 38.0f32, 42.0f32, 46.0f32]
+    let scale: u64 = if live.shift { 1000u64 } else { 1u64 }
+    let bx: f32 = x
+    for i in 0u64..4u64 {
+        let bump: bool = kit_vanilla.mc_button_sdk(th, "bloodnet.emitter.more.${i}", "+${steps[i]}", amount < LEVEL_MAX, marrow.rect(bx, y, wides[i], 13.0f32))
+        let cut: bool = kit_vanilla.mc_button_sdk(th, "bloodnet.emitter.less.${i}", "-${steps[i]}", amount > 0u64, marrow.rect(bx, y + 29.0f32, wides[i], 13.0f32))
+        bx = bx + wides[i] + 1.0f32
+        if bump || cut {
+            now = if bump { least(amount + steps[i] * scale, LEVEL_MAX) } else { minus(amount, steps[i] * scale) }
+            live.level_text = "${now}"
+        }
+    }
+    if now != amount {
+        live.grid.graph.nodes[node].level.amount = now
+        live.dirty = true
+    }
+}
+
+/// The settings of the emitter at `node`, in the column on the left of its panel.
+priv fn draw_level_choices(mut live: Live, th: kit_vanilla.VanillaTheme, node: u64, ox: f32, oy: f32) needs { marrow.Ui } {
+    let count: u64 = 0u64
+    if !live.grid.graph.nodes[node].upgrades.has(Upgrade.Crafting) {
+        let below: bool = live.grid.graph.nodes[node].level.below
+        let tip: str = if below { "Redstone is on while there is less than the amount" } else { "Redstone is on while there is the amount or more" }
+        if side_choice(th, "bloodnet.emitter.below", if below { "Below" } else { "At least" }, tip, ox, oy, count) {
+            live.grid.graph.nodes[node].level.below = !below
+            live.dirty = true
+        }
+        count = count + 1u64
+    } else if live.grid.graph.nodes[node].level.item != 0u64 {
+        let calls: bool = live.grid.graph.nodes[node].level.calls
+        let tip: str = if calls { "Crafting calls for the item with the redstone, for example from a farm, when it is neither stored nor can be made" } else { "Redstone is on while the item is being crafted from a pattern" }
+        if side_choice(th, "bloodnet.emitter.calls", if calls { "To craft" } else { "In crafting" }, "Crafting Card\n${tip}", ox, oy, count) {
+            live.grid.graph.nodes[node].level.calls = !calls
+            live.dirty = true
+        }
+        count = count + 1u64
+    }
+    if live.grid.graph.nodes[node].upgrades.has(Upgrade.Fuzzy) {
+        let wear: Wear = live.grid.graph.nodes[node].wear
+        if side_choice(th, "bloodnet.emitter.wear", wear.word(), "Fuzzy Card\n${wear.text()}", ox, oy, count) {
+            live.grid.graph.nodes[node].wear = wear.next()
+            live.grid.graph.nodes[node].level.vague = true
+            live.dirty = true
+        }
+    }
+}
+
+/// The screen of the two Level Emitters: what is counted, the amount, and whether redstone is on. A
+/// Level Emitter gets its item from the player's inventory, and nothing leaves that but cards.
+pub fn draw_emitter(mut live: Live) needs { marrow.Ui } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else {
+        live.want_close = true
+        return
+    }
+    let kind: Kind = live.grid.graph.nodes[node].kind
+    if !kind.is_emitter() {
+        live.want_close = true
+        return
+    }
+    let energy: bool = kind == Kind.EnergyEmitter
+    let (ox, oy): (f32, f32) = ui_slim(th, "bloodnet.emitter", kind.label(), if energy { EMITTER_ENERGY_H } else { EMITTER_H })
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.close", "Done", true, marrow.rect(ox + GAME_W - 46.0f32, oy + 3.0f32, 38.0f32, 13.0f32)) {
+        live.want_close = true
+    }
+    let x: f32 = ox + GAME_SLOTS
+    let online: bool = live.grid.graph.online(node)
+    let crafting: bool = live.grid.graph.nodes[node].upgrades.has(Upgrade.Crafting)
+    let item: u64 = live.grid.graph.nodes[node].level.item
+    let stock: str = if online { "${live.grid.level_words(node, live.grid.level_of(node))} stored" } else { "" }
+    let top: f32 = oy + 20.0f32
+    let left: f32 = if energy { x } else { x + 23.0f32 }
+    let name: str = if energy { "Energy" } else if item == 0u64 { if crafting { "Anything" } else { "Everything in storage" } } else { live.names.label(item) }
+    ui_text("bloodnet.emitter.what", ui_fit(name, x + LIST_W - left), left, top, UI_TEXT)
+    ui_text("bloodnet.emitter.stock", ui_fit(stock, x + LIST_W - left), left, top + 10.0f32, UI_DIM)
+    if !energy {
+        let r: marrow.Rect = marrow.rect(x, top, 18.0f32, 18.0f32)
+        let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "bloodnet.emitter.item", live.grid.show(live.catalog.icon_of(item), 1u64), marrow.SLOT_FLAG_DARK, r)
+        if marrow.Ui.hit_test(r) {
+            ui_tip("bloodnet.emitter.item.tip", if item == 0u64 { "Click an item in your inventory to count it\nRight-click a full bucket there for its fluid" } else { "Click to count everything" })
+        }
+        if item != 0u64 && act is .PickupAll | .PickupHalf | .QuickMove {
+            live.grid.count_for(node, 0u64)
+            live.dirty = true
+        }
+        draw_side_cards(mut live, node, ox, oy)
+    }
+    draw_level_choices(mut live, th, node, ox, oy)
+    if !crafting {
+        draw_level(mut live, th, node, x, oy + 42.0f32)
+    }
+    let on: bool = live.grid.graph.nodes[node].level.on
+    let tall: f32 = 3.0f32 * UI_ROW + 6.0f32
+    let y: f32 = oy + 88.0f32
+    let color: u32 = if !online { UI_BAD } else if on { UI_OK } else { UI_DIM }
+    marrow.Ui.surface(marrow.rect(x, y, LIST_W, tall), ui_fill(UI_WELL, UI_LINE))
+    ui_rect(x, y, 2.0f32, tall, color)
+    let line: str = if online { "Redstone is ${if on { "on" } else { "off" }}. It is on ${live.grid.level_rule(node)}." } else { live.grid.offline_text(node) }
+    let _: f32 = ui_paragraph("bloodnet.emitter.doing", line, x + 6.0f32, y + 4.0f32, LIST_W - 10.0f32, 3u64, if on { UI_TEXT } else { color })
+    if energy {
+        return
+    }
+    let (slot, act): (i32, marrow.SlotAction) = live.draw_bag(th, x, oy + 129.0f32)
+    if slot < 0i32 || !(act is .PickupAll | .PickupHalf | .QuickMove) {
+        return
+    }
+    let at: u64 = slot.to_u64()
+    if at >= live.inv.len() || live.inv[at].item == 0u64 {
+        return
+    }
+    if live.offer_cards(node, at, act is .PickupHalf) {
+        return
+    }
+    let held: u64 = live.inv[at].item
+    let fluid: u64 = if act is .PickupHalf { live.catalog.fluid_of_bucket(held) } else { 0u64 }
+    if fluid != 0u64 {
+        live.grid.fluids.insert(fluid, true)
+    }
+    live.grid.count_for(node, if fluid != 0u64 { fluid } else { held })
+    live.dirty = true
+}

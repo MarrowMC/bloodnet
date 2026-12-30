@@ -1,0 +1,30 @@
+namespace bloodnet
+
+test "the same thing happening to several blocks in a row is one moment" {
+    let log: EventLog = EventLog.new()
+    let at: Pos = Pos.at(0i32, 1i32, 64i32, 1i32)
+    let bus: u64 = Kind.Intake.code().to_u64()
+    for (tick, kind, a, net) in [
+        (100u64, EventKind.Removed, bus, 0u64), (110u64, EventKind.Removed, bus, 0u64),
+        (111u64, EventKind.Removed, bus, 1u64), (120u64, EventKind.Removed, bus, 0u64),
+        (400u64, EventKind.Removed, bus, 0u64), (401u64, EventKind.PowerLost, 0u64, 0u64),
+    ] {
+        log.push(Event { tick, kind, net, pos: at, a, b: 0u64 })
+    }
+    let all: Vec<Moment> = log.moments(0u64)
+    assert all.len() == 3u64
+    assert all[0u64].event.kind == EventKind.PowerLost
+    assert all[1u64].count == 1u64 && all[1u64].event.tick == 400u64
+    assert all[2u64].count == 3u64 && all[2u64].event.tick == 120u64
+    assert log.moments(1u64).len() == 1u64
+}
+
+test "of several things at once the worst gives the sign" {
+    let e: Event = Event { tick: 1u64, kind: EventKind.Placed, net: 0u64, pos: Pos.at(0i32, 1i32, 64i32, 1i32), a: 0u64, b: 0u64 }
+    let before: u64 = e.weight()
+    for kind in [EventKind.Removed, EventKind.DriveFull, EventKind.PowerLost] {
+        e.kind = kind
+        assert e.weight() > before
+        before = e.weight()
+    }
+}

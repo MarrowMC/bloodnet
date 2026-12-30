@@ -1,0 +1,201 @@
+namespace bloodnet
+
+// What the autocrafting screens share: what they remember while they are open, slots that only
+// show an item, and the ways from one screen to the next.
+
+/// Side of a slot.
+pub const CELL: f32 = 18.0f32
+
+/// What the autocrafting screens remember between frames. None of it is saved.
+pub struct CraftUi {
+    /// Text in the search box of the request screen.
+    pub query: str
+
+    /// The request screen: what to make, how many, and the text in the amount box.
+    pub want: u64
+    pub amount: u64
+    pub amount_text: str
+    /// The plan being worked out, and the last finished one. At most one entry each.
+    pub planner: Vec<Planner>
+    pub plan: Vec<Plan>
+    /// The CPU to use, by its lowest corner; nothing for the best one that is free.
+    pub cpu: Option<Pos>
+    /// Why the last start did not work.
+    pub note: str
+
+    /// The CPU the CPU screen shows, by its lowest corner.
+    pub shown: Pos
+
+    /// The pattern being written.
+    pub mode: PatternKind
+    pub grid: Vec<u64>
+    pub swaps: bool
+    /// Take the fluid in place of a full bucket.
+    pub fluids: bool
+    pub cut_from: u64
+    pub cut_to: u64
+    /// The three squares of a smithing pattern.
+    pub smith: Vec<u64>
+    pub inputs: Vec<Stack>
+    pub outputs: Vec<Stack>
+    /// The square of a processing pattern whose amount is typed in, and what is typed so far.
+    pub typing: Option<Square>
+    pub typing_text: str
+    /// The pattern the squares make, if any, and whether it is still to be worked out.
+    pub draft: Option<Pattern>
+    /// The Providers that had an empty slot since the Pattern Access Terminal opened. They stay in
+    /// sight when they fill up, so that the last pattern does not make its Provider vanish.
+    pub roomy: Vec<Pos>
+    /// With a draft that takes fluids, the same one with buckets.
+    pub twin: Option<Pattern>
+    pub stale: bool
+
+    /// The crafting grid, and what it makes.
+    pub table: Vec<u64>
+    pub table_gives: Option<Pattern>
+    pub table_stale: bool
+
+    /// The screen that opened this one, to go back to.
+    pub back: Vec<Screen>
+}
+
+/// A square of a processing pattern: among the results or else the ingredients, and which one.
+@derive(Copy, Eq)
+pub struct Square {
+    pub result: bool
+    pub slot: u64
+}
+
+/// Nothing picked, nothing written.
+pub fn CraftUi.new() -> CraftUi {
+    let none: Stack = Stack { item: 0u64, count: 0u64 }
+    CraftUi {
+        query: ""
+        want: 0u64
+        amount: 1u64
+        amount_text: "1"
+        planner: Vec.new<Planner>()
+        plan: Vec.new<Plan>()
+        cpu: .None
+        note: ""
+        shown: Pos.at(0i32, 0i32, 0i32, 0i32)
+        mode: PatternKind.Crafting
+        grid: Vec.filled<u64>(GRID_SLOTS, 0u64)
+        swaps: false
+        fluids: true
+        cut_from: 0u64
+        cut_to: 0u64
+        smith: Vec.filled<u64>(SMITH_SLOTS, 0u64)
+        inputs: Vec.filled<Stack>(PROCESS_INPUTS, none)
+        outputs: Vec.filled<Stack>(PROCESS_OUTPUTS, none)
+        draft: .None
+        roomy: Vec.new<Pos>()
+        twin: .None
+        typing: .None
+        typing_text: ""
+        stale: false
+        table: Vec.filled<u64>(GRID_SLOTS, 0u64)
+        table_gives: .None
+        table_stale: false
+        back: Vec.new<Screen>()
+    }
+}
+
+/// Goes from the open screen to `to`, which gets a button back.
+pub fn Live.go_to(mut live: Live, to: Screen) {
+    live.craft.back.push(live.screen)
+    live.screen = to
+    live.craft.query = ""
+}
+
+/// Goes back to the screen this one was opened from.
+pub fn Live.go_back(mut live: Live) {
+    let n: u64 = live.craft.back.len()
+    if n == 0u64 {
+        live.want_close = true
+        return
+    }
+    live.screen = live.craft.back[n - 1u64]
+    live.craft.back.truncate(n - 1u64)
+    live.craft.query = ""
+}
+
+/// Opens the request screen for `item`, or without one when `item` is 0. A Terminal calls this
+/// when a player asks for something it does not have.
+pub fn Live.ask_for(mut live: Live, item: u64) {
+    live.go_to(Screen.Request)
+    live.craft.want_one(item)
+}
+
+/// Sets the request screen to one `item`, without a plan yet.
+pub fn CraftUi.want_one(mut u: CraftUi, item: u64) {
+    u.want = item
+    u.amount = 1u64
+    u.amount_text = "1"
+    u.drop_plan()
+}
+
+/// Forgets the plan on the request screen.
+pub fn CraftUi.drop_plan(mut u: CraftUi) {
+    u.planner.clear()
+    u.plan.clear()
+    u.note = ""
+}
+
+/// A slot that only shows an item. `lit` draws its edge in red.
+pub fn ui_ghost(id: str, label: str, item: u64, count: u64, lit: bool, r: marrow.Rect) -> marrow.Interaction needs { marrow.Ui } {
+    ui_ghost_of(id, label, ui_item(item, count), lit, r)
+}
+
+/// The same for an icon that was made already.
+pub fn ui_ghost_of(id: str, label: str, shown: marrow.ItemView, lit: bool, r: marrow.Rect) -> marrow.Interaction needs { marrow.Ui } {
+    marrow.Ui.surface(r, ui_fill(UI_WELL, if lit { UI_ACCENT } else { UI_LINE }))
+    if shown.key != 0u64 {
+        marrow.Ui.item("${id}.item", shown, marrow.rect(r.x + 1.0f32, r.y + 1.0f32, (r.w - 2.0f32).min(16.0f32), (r.h - 2.0f32).min(16.0f32)))
+    }
+    let it: marrow.Interaction = marrow.Ui.sense(id, marrow.UiRole.Button, label, r)
+    if it.hovered {
+        marrow.Ui.capture_mouse()
+        ui_rect(r.x + 1.0f32, r.y + 1.0f32, r.w - 2.0f32, r.h - 2.0f32, 0xFFFFFF28u32)
+    }
+    it
+}
+
+/// Says what is under the pointer, next to it.
+pub fn ui_tip(id: str, text: str) needs { marrow.Ui } {
+    marrow.Ui.push_layer(marrow.UiLayer.Tooltip)
+    marrow.Ui.tooltip(id, text)
+    marrow.Ui.pop_layer()
+}
+
+/// The button in the corner that leads back, or closes the first screen.
+pub fn draw_back(mut live: Live, th: kit_vanilla.VanillaTheme, right: f32, y: f32) needs { marrow.Ui } {
+    let label: str = if live.craft.back.is_empty() { "Done" } else { "Back" }
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.close", label, true, marrow.rect(right - 38.0f32, y, 38.0f32, 13.0f32)) {
+        live.go_back()
+    }
+}
+
+/// The network the open screen belongs to, as an index in `Grid.states`; `NONE` when it does
+/// not run.
+pub fn Live.screen_state(live: Live) -> u64 {
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else { return NONE }
+    if !live.grid.graph.online(node) {
+        return NONE
+    }
+    live.grid.graph.nets[live.grid.graph.nodes[node].net].state
+}
+
+/// Why the open screen's block does not work.
+pub fn Live.screen_fault(live: Live) -> str {
+    if live.grid.graph.find(live.screen_pos) is .Some(node) { live.grid.offline_text(node) } else { "This block is gone." }
+}
+
+/// A span of time in words: "12 s", "3 min 20 s", "2 h 5 min", "1 min".
+pub fn span_text(secs: u64) -> str {
+    if secs < 60u64 {
+        return "${secs} s"
+    }
+    let (large, small, one, other): (u64, u64, str, str) = if secs < 3600u64 { (secs / 60u64, secs % 60u64, "min", "s") } else { (secs / 3600u64, secs / 60u64 % 60u64, "h", "min") }
+    if small == 0u64 { "${large} ${one}" } else { "${large} ${one} ${small} ${other}" }
+}

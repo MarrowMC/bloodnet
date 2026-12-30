@@ -1,0 +1,304 @@
+namespace bloodnet
+
+// What devices with a Crafting Card order on their own. A device can have one order out for each of
+// its slots. The order is worked out like a player's, but for as much as can be made; it goes to a
+// crafting CPU that works for machines, and what is made waits here for the device without going
+// into storage. It starts the tick after it was worked out, so that `ready_orders` can fetch what
+// lies behind Storage Buses before.
+
+/// Planning steps in one tick, for all devices together.
+priv const WISH_STEPS: u64 = 2000u64
+/// Ticks until a device may ask again for what could not be made.
+priv const WISH_REST: u64 = 40u64
+
+/// How far an order is.
+@derive(Copy, Eq)
+pub enum WishStage {
+    /// Waits for its turn to be worked out.
+    Asked,
+    Planning,
+    /// A crafting CPU has it.
+    Making,
+    /// It cannot be made. It rests a while, and then the device may ask again.
+    Refused,
+}
+
+/// Why an order cannot be made.
+@derive(Copy, Eq)
+pub enum WishSnag {
+    None,
+    /// No Pattern Provider has a pattern for it.
+    NoPattern,
+    /// An ingredient is missing.
+    NoParts,
+    /// Every crafting CPU for machines is busy or too small.
+    NoCpu,
+}
+
+/// Something a device ordered.
+@derive(Copy)
+pub struct Wish {
+    /// The device, and which of its slots it is for.
+    pub pos: Pos
+    pub slot: u64
+    pub item: u64
+    pub amount: u64
+    pub stage: WishStage
+    /// The job that makes it, or 0.
+    pub job: u64
+    /// How many are made and wait for the device.
+    pub ready: u64
+    /// What was in the way the last time it was tried, and the ingredient that is missing, or 0.
+    pub snag: WishSnag
+    pub lacks: u64
+    /// When a refused order may be tried again.
+    pub until: u64
+}
+
+/// How the device that ordered it says it.
+pub fn Wish.note(w: Wish) -> BusNote {
+    match w.snag {
+        .None => BusNote.Crafting,
+        .NoPattern => BusNote.NoPattern,
+        .NoParts => BusNote.NoParts,
+        .NoCpu => BusNote.NoCpu,
+    }
+}
+
+/// True when a Pattern Provider of network `state` has a pattern for `item`, or a Level Emitter can
+/// call for it.
+pub fn Grid.can_make(g: Grid, state: u64, item: u64) -> bool {
+    for s in g.crafts.supplies {
+        for id in s.cards {
+            if id == 0u64 {
+                continue
+            }
+            if g.crafts.book.find(id) is .Some(at) {
+                for o in g.crafts.book.all[at].outputs {
+                    if o.item == item && g.state_at(s.pos) == .Some(state) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    g.on_call(state).contains(item)
+}
+
+/// The order that the device at `pos` has out for its slot `slot`.
+pub fn Crafts.wish_for(c: Crafts, pos: Pos, slot: u64) -> Option<Wish> {
+    for e in c.wishes {
+        if e.pos == pos && e.slot == slot {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+/// True when job `id` is for a device and not for a player.
+pub fn Crafts.is_wish(c: Crafts, id: u64) -> bool {
+    for e in c.wishes {
+        if e.job == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Orders `amount` of `item` for slot `slot` of the device at `pos`, unless it waits for something
+/// there already. Returns true when it did.
+pub fn Grid.order(mut g: Grid, pos: Pos, slot: u64, item: u64, amount: u64) -> bool {
+    let w: Wish = Wish { pos, slot, item, amount, stage: WishStage.Asked, job: 0u64, ready: 0u64, snag: WishSnag.None, lacks: 0u64, until: 0u64 }
+    let at: u64 = g.crafts.wishes.len()
+    for i in 0u64..g.crafts.wishes.len() {
+        if g.crafts.wishes[i].pos == pos && g.crafts.wishes[i].slot == slot {
+            if g.crafts.wishes[i].stage != WishStage.Refused || (g.crafts.wishes[i].item == item && g.tick < g.crafts.wishes[i].until) {
+                return false
+            }
+            if g.crafts.wishes[i].item == item {
+                // Until it is worked out again, what was in the way before still counts.
+                w.snag = g.crafts.wishes[i].snag
+                w.lacks = g.crafts.wishes[i].lacks
+            }
+            at = i
+        }
+    }
+    let known: bool = if g.state_at(pos) is .Some(state) { g.can_make(state, item) } else { false }
+    if !known {
+        w.refuse(WishSnag.NoPattern, 0u64, g.tick)
+    }
+    if at == g.crafts.wishes.len() {
+        g.crafts.wishes.push(w)
+    } else {
+        g.crafts.wishes[at] = w
+    }
+    known
+}
+
+/// Notes at `tick` that the order cannot be made.
+priv fn Wish.refuse(mut w: Wish, snag: WishSnag, lacks: u64, tick: u64) {
+    w.stage = WishStage.Refused
+    w.snag = snag
+    w.lacks = lacks
+    w.until = tick + WISH_REST
+}
+
+/// Takes what was made for the device at `pos` so far.
+pub fn Crafts.collect(mut c: Crafts, pos: Pos) -> Vec<Stack> {
+    let out: Vec<Stack> = Vec.new<Stack>()
+    for i in 0u64..c.wishes.len() {
+        if c.wishes[i].ready > 0u64 && c.wishes[i].pos == pos {
+            out.push(Stack { item: c.wishes[i].item, count: c.wishes[i].ready })
+            c.wishes[i].ready = 0u64
+        }
+    }
+    out
+}
+
+/// The order that CPU `c` works on, as an index in `Crafts.wishes`, if its device can be reached
+/// now. `NONE` for a player's job, whose result goes into storage.
+pub fn Grid.wish_of_cpu(g: Grid, c: u64) -> u64 {
+    if !g.crafts.cpus[c].busy {
+        return NONE
+    }
+    for i in 0u64..g.crafts.wishes.len() {
+        if g.crafts.wishes[i].job == g.crafts.cpus[c].job.id {
+            return if g.state_at(g.crafts.wishes[i].pos) == .Some(g.crafts.cpus[c].home) { i } else { NONE }
+        }
+    }
+    NONE
+}
+
+/// One tick of the orders: forgets the ones that nobody waits for any more, and works out the next one.
+pub fn Grid.run_wishes(mut g: Grid) {
+    if g.crafts.wishes.is_empty() {
+        return
+    }
+    if !g.crafts.agreed.is_empty() {
+        let plan: Plan = g.crafts.agreed[0u64].clone()
+        g.crafts.agreed.clear()
+        for i in 0u64..g.crafts.wishes.len() {
+            if g.crafts.wishes[i].stage == WishStage.Planning {
+                g.begin_wish(i, plan)
+            }
+        }
+    }
+    let kept: Vec<Wish> = Vec.new<Wish>()
+    let planning: bool = false
+    for e in g.crafts.wishes.clone() {
+        let cpu: u64 = NONE
+        for c in 0u64..g.crafts.cpus.len() {
+            if e.stage == WishStage.Making && g.crafts.cpus[c].busy && g.crafts.cpus[c].job.id == e.job {
+                cpu = c
+            }
+        }
+        if g.graph.find(e.pos) is .None {
+            // The device is gone, and nobody waits for it any more.
+            if e.ready > 0u64 {
+                g.crafts.spill.push(Spill { pos: e.pos, item: e.item, count: e.ready })
+            }
+            if cpu != NONE {
+                g.cancel_job(cpu)
+            }
+            continue
+        }
+        let over: bool = match e.stage {
+            .Asked | .Planning => false,
+            .Making => cpu == NONE && e.ready == 0u64,
+            // The device did not ask again.
+            .Refused => g.tick >= e.until + WISH_REST,
+        }
+        if !over {
+            planning = planning || e.stage == WishStage.Planning
+            kept.push(e)
+        }
+    }
+    g.crafts.wishes = move kept
+    if !planning {
+        g.crafts.sums.clear()
+        for i in 0u64..g.crafts.wishes.len() {
+            let e: Wish = g.crafts.wishes[i]
+            let .Some(state) = g.state_at(e.pos) else { continue }
+            if e.stage == WishStage.Asked {
+                g.crafts.sums.push(Bargain.new(g.plan_for(state, e.item, e.amount)))
+                g.crafts.wishes[i].stage = WishStage.Planning
+                break
+            }
+        }
+    }
+    if g.crafts.sums.is_empty() {
+        return
+    }
+    let .Some(plan) = g.crafts.sums[0u64].run(WISH_STEPS, g.fluids) else { return }
+    g.crafts.sums.clear()
+    g.crafts.agreed.push(plan)
+}
+
+/// The network whose order starts this tick, what it takes out of storage and how much of each.
+/// Nothing when no crafting CPU is free for it.
+pub fn Grid.order_needs(g: Grid) -> Option<(u64, Vec<Stack>)> {
+    if g.crafts.agreed.is_empty() || !g.crafts.agreed[0u64].ready() {
+        return .None
+    }
+    for e in g.crafts.wishes {
+        if e.stage == WishStage.Planning {
+            let state: u64 = g.state_at(e.pos)?
+            let _: u64 = g.pick_cpu(state, g.crafts.agreed[0u64].bytes, true)?
+            return .Some((state, g.crafts.agreed[0u64].used.clone()))
+        }
+    }
+    .None
+}
+
+/// Gives the order at `i` to a crafting CPU, or notes why there is none for it.
+priv fn Grid.begin_wish(mut g: Grid, i: u64, plan: Plan) {
+    if !plan.ready() {
+        g.crafts.wishes[i].refuse(WishSnag.NoParts, if plan.missing.is_empty() { 0u64 } else { plan.missing[0u64].item }, g.tick)
+        return
+    }
+    let state: u64 = g.state_at(g.crafts.wishes[i].pos) ?? NONE
+    let .Some(cpu) = g.pick_cpu(state, plan.bytes, true) else {
+        g.crafts.wishes[i].refuse(WishSnag.NoCpu, 0u64, g.tick)
+        return
+    }
+    let job: u64 = g.crafts.next_job
+    // There may be ingredients for a part of it only.
+    g.crafts.wishes[i].amount = plan.amount
+    g.crafts.wishes[i].job = job
+    g.crafts.wishes[i].stage = WishStage.Making
+    g.crafts.wishes[i].snag = WishSnag.None
+    if g.start_job(cpu, plan) is .Some(_) {
+        // Storage changed while it was worked out, or a Storage Bus lists something that does not come
+        // out. The device asks again after a while.
+        g.crafts.wishes[i].job = 0u64
+        g.crafts.wishes[i].refuse(WishSnag.NoParts, 0u64, g.tick)
+    }
+}
+
+/// The orders as they go into the save. One that is not being made yet is asked for again.
+pub fn put_wishes(mut out: Vec<u8>, list: Vec<Wish>) {
+    let kept: Vec<Wish> = [e for e in list if e.job != 0u64]
+    out.push_u32_le(kept.len().to_u32())
+    for e in kept {
+        put_pos(mut out, e.pos)
+        for n in [e.slot, e.item, e.amount, e.job, e.ready] {
+            out.push_u64_le(n)
+        }
+    }
+}
+
+/// Reads back what `put_wishes` wrote.
+pub fn get_wishes(mut r: std.bytes.Reader) -> Option<Vec<Wish>> {
+    let out: Vec<Wish> = Vec.new<Wish>()
+    let n: u32 = r.u32_le()?
+    for _ in 0u32..n {
+        let pos: Pos = get_pos(mut r)?
+        let slot: u64 = r.u64_le()?
+        let item: u64 = r.u64_le()?
+        let amount: u64 = r.u64_le()?
+        let job: u64 = r.u64_le()?
+        let ready: u64 = r.u64_le()?
+        out.push(Wish { pos, slot, item, amount, stage: WishStage.Making, job, ready, snag: WishSnag.None, lacks: 0u64, until: 0u64 })
+    }
+    .Some(move out)
+}

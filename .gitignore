@@ -1,0 +1,6 @@
+build/
+/game
+/run*
+*.clot
+*.log
+__pycache__/

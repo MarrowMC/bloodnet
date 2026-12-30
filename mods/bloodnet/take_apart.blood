@@ -1,0 +1,67 @@
+namespace bloodnet
+
+// Using an empty storage cell while sneaking takes it apart again.
+
+/// What to say about a cell with something in it.
+pub const CELL_NOT_EMPTY: str = "Only an empty cell can be taken apart."
+
+/// What a storage cell gives back. The copper is what makes a housing one for fluids.
+pub fn cell_pieces(tier: u8, stuff: Stuff) -> Vec<u64> {
+    let out: Vec<u64> = [id_of(component_path(tier)), id_of("cell_housing")]
+    if stuff == Stuff.Fluids {
+        out.push(marrow.channel_hash("minecraft:copper_ingot"))
+    }
+    out
+}
+
+/// Takes the storage cell in `player`'s hand apart, one off a stack. What it was made of and the cards
+/// in it go into the inventory, and to the player's feet when that is full.
+pub fn Live.take_cell_apart(mut live: Live, player: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let ui: u64 = INV_MAIN + marrow.WorldRead.player_selected_slot(player.to_u64()).to_u64()
+    let before: Vec<Held> = live.grid.read_slots(player)
+    let h: Held = before[ui]
+    let known: Option<u64> = live.grid.known_cell(h)
+    // A cell with a name, or from another world, may have more to it than can be seen here.
+    let .Some((tier, stuff)) = cell_kind_of(h.item) else {
+        live.say(CELL_UNKNOWN)
+        return
+    }
+    if known is .None && live.grid.number_in(h) != h.item {
+        live.say(CELL_UNKNOWN)
+        return
+    }
+    let pieces: Vec<u64> = cell_pieces(tier, stuff)
+    if known is .Some(id) {
+        let at: u64 = live.grid.cell_of.lookup(id) ?? NONE
+        if live.grid.cells[at].total > 0u64 {
+            live.say(CELL_NOT_EMPTY)
+            return
+        }
+        for card in all_cards() {
+            if live.grid.cells[at].has(card) {
+                pieces.push(id_of(card.path()))
+            }
+        }
+    }
+    let d: Desk = Desk.new(before, Hand.empty())
+    d.inv[ui] = Held { item: if h.count == 1u64 { 0u64 } else { h.item }, count: h.count - 1u64, aux: if h.count == 1u64 { 0u64 } else { h.aux } }
+    let rest: Vec<u64> = Vec.new<u64>()
+    for item in pieces {
+        if d.slot_for(live.grid, item) is .Some(to) {
+            d.inv[to] = Held { item, count: d.inv[to].count + 1u64, aux: 0u64 }
+        } else {
+            rest.push(item)
+        }
+    }
+    let feet: marrow.Vec3d = marrow.WorldRead.player_pos(player)
+    let pos: Pos = Pos.at(marrow.WorldRead.player_dim(player), feet.x.floor().to_i32(), feet.y.floor().to_i32(), feet.z.floor().to_i32())
+    if !live.commit_desk(mut d, before, NONE, player, pos) {
+        return
+    }
+    if known is .Some(id) {
+        live.grid.drop_cell(id)
+    }
+    for item in rest {
+        live.grid.drop_stack(pos, item, 1u64)
+    }
+}

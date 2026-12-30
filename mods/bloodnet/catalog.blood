@@ -1,0 +1,292 @@
+namespace bloodnet
+
+// What there is in the game: every item and fluid with its name, and which items each tag covers,
+// mods included. Marrow lists both for its item browser, as text in its settings.
+
+priv const CFG_THINGS: str = "ui.vanilla_catalog_vcat_hex"
+priv const CFG_TAGS: str = "ui.vanilla_tags_mtag_hex"
+/// First four bytes of the two lists: "VCAT" and "MTAG".
+priv const VCAT_MAGIC: u32 = 0x54414356u32
+priv const MTAG_MAGIC: u32 = 0x4741544Du32
+/// Bytes before the first tag, and of each tag.
+priv const MTAG_HEAD: u64 = 48u64
+priv const MTAG_ROW: u64 = 16u64
+/// Set in the flags of the tag list when it ends with the names of the tags.
+priv const MTAG_NAMED: u32 = 8u32
+
+/// One item or fluid.
+pub struct Thing {
+    pub id: u64
+    /// As in `minecraft:iron_ingot`.
+    pub path: str
+    pub name: str
+    pub fluid: bool
+    /// The mod it is from, as the hash of the part before the colon.
+    pub home: u64
+}
+
+/// One item tag and what it covers.
+pub struct Tag {
+    pub id: u64
+    /// As in `minecraft:planks`. Empty when the game's list does not say.
+    pub name: str
+    pub members: Vec<u64>
+}
+
+/// Everything there is.
+pub struct Catalog {
+    pub things: Vec<Thing>
+    pub thing_at: Map<u64, u64>
+    pub tags: Vec<Tag>
+    pub tag_at: Map<u64, u64>
+    /// Every mod that has an item or fluid, by its short name.
+    pub mods: Vec<str>
+    /// The items that wear out with use.
+    pub wears: Map<u64, bool>
+    /// Lengths of the two lists it was read from, to notice when they change.
+    pub size: (u64, u64)
+}
+
+/// A catalogue of nothing.
+pub fn Catalog.empty() -> Catalog {
+    Catalog { things: Vec.new<Thing>(), thing_at: Map.new<u64, u64>(), tags: Vec.new<Tag>(), tag_at: Map.new<u64, u64>(), mods: Vec.new<str>(), wears: Map.new<u64, bool>(), size: (0u64, 0u64) }
+}
+
+/// True once it was read.
+pub fn Catalog.ready(c: Catalog) -> bool {
+    c.things.len() > 0u64
+}
+
+/// Adds an item or fluid.
+pub fn Catalog.add_thing(mut c: Catalog, path: str, name: str, fluid: bool) {
+    let id: u64 = marrow.channel_hash(path)
+    let home: str = mod_of(path)
+    if !c.mods.contains(home) {
+        c.mods.push(home.clone())
+    }
+    c.thing_at.insert(id, c.things.len())
+    c.things.push(Thing { id, path: path.clone(), name: name.clone(), fluid, home: marrow.channel_hash(home) })
+}
+
+/// Adds a tag.
+pub fn Catalog.add_tag(mut c: Catalog, id: u64, name: str, move members: Vec<u64>) {
+    c.tag_at.insert(id, c.tags.len())
+    c.tags.push(Tag { id, name: name.clone(), members: move members })
+}
+
+/// The mod an id belongs to: the part before the colon.
+pub fn mod_of(path: str) -> str {
+    for i in 0u64..path.len() {
+        if path.byte(i) == 58u8 {
+            return path[0u64..i].clone()
+        }
+    }
+    "minecraft"
+}
+
+/// True when `list`, sorted from low to high, has `v` in it.
+priv fn sorted_has(list: [u64], v: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = list.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if list[mid] == v {
+            return true
+        }
+        if list[mid] < v {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+/// True when `item` is known and is a fluid.
+pub fn Catalog.is_fluid(c: Catalog, item: u64) -> bool {
+    if c.thing_at.lookup(item) is .Some(at) { c.things[at].fluid } else { false }
+}
+
+/// The tags that cover `item`, as positions in `tags`.
+pub fn Catalog.tags_of(c: Catalog, item: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for t in 0u64..c.tags.len() {
+        if sorted_has(c.tags[t].members.view_of(), item) {
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// The items that carry every tag `item` carries, as the other wools do for a wool. An item without
+/// tags is only like itself.
+pub fn Catalog.alike(c: Catalog, item: u64) -> Vec<u64> {
+    let marks: Vec<u64> = c.tags_of(item)
+    if marks.is_empty() {
+        return [item]
+    }
+    let small: u64 = marks[0u64]
+    for t in marks {
+        if c.tags[t].members.len() < c.tags[small].members.len() {
+            small = t
+        }
+    }
+    let out: Vec<u64> = Vec.new<u64>()
+    for other in c.tags[small].members {
+        let all: bool = true
+        for t in marks {
+            all = all && sorted_has(c.tags[t].members.view_of(), other)
+        }
+        if all {
+            out.push(other)
+        }
+    }
+    out
+}
+
+/// The items the tag `id` covers. Empty when there is no such tag.
+pub fn Catalog.members(c: Catalog, id: u64) -> Vec<u64> {
+    if c.tag_at.lookup(id) is .Some(at) { c.tags[at].members.clone() } else { Vec.new<u64>() }
+}
+
+priv fn nibble(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 97u8 && c <= 102u8 { c - 87u8 } else if c >= 65u8 && c <= 70u8 { c - 55u8 } else { 255u8 }
+}
+
+/// The bytes written as `hex`. Empty when it is not hex.
+pub fn from_hex(hex: str) -> Vec<u8> {
+    let n: u64 = hex.len() / 2u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        let hi: u8 = nibble(hex.byte(i * 2u64))
+        let lo: u8 = nibble(hex.byte(i * 2u64 + 1u64))
+        if hi == 255u8 || lo == 255u8 {
+            return Vec.new<u8>()
+        }
+        out.push(hi * 16u8 + lo)
+    }
+    out
+}
+
+priv fn read_str(mut r: std.bytes.Reader, len: u16) -> Option<str> {
+    let raw: [u8] = r.take(len.to_u64())?
+    .Some(std.text.from_utf8_lossy(raw))
+}
+
+/// Reads the list of items and fluids.
+pub fn Catalog.read_things(mut c: Catalog, bytes: [u8]) -> Option<bool> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    if r.u32_le()? != VCAT_MAGIC || r.u16_le()? != 1u16 {
+        return .None
+    }
+    let _: u16 = r.u16_le()?
+    let count: u32 = r.u32_le()?
+    let _: u32 = r.u32_le()?
+    for _ in 0u32..count {
+        let fluid: bool = r.u8()? == 1u8
+        let _: u8 = r.u8()?
+        let path_len: u16 = r.u16_le()?
+        let name_len: u16 = r.u16_le()?
+        let tab_len: u16 = r.u16_le()?
+        let _: u32 = r.u32_le()?
+        let _: u64 = r.u64_le()?
+        let path: str = read_str(mut r, path_len)?
+        let name: str = read_str(mut r, name_len)?
+        let _: str = read_str(mut r, tab_len)?
+        c.add_thing(path, name, fluid)
+    }
+    .Some(true)
+}
+
+/// Reads the list of tags. Only item tags are kept.
+pub fn Catalog.read_tags(mut c: Catalog, bytes: [u8]) -> Option<bool> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    if r.u32_le()? != MTAG_MAGIC || r.u32_le()? != 1u32 {
+        return .None
+    }
+    let tags: u64 = r.u32_le()?.to_u64()
+    let members: u64 = r.u32_le()?.to_u64()
+    // Where the tags of each registry start; items are the second.
+    let _: u32 = r.u32_le()?
+    let first: u64 = r.u32_le()?.to_u64()
+    let last: u64 = r.u32_le()?.to_u64()
+    for _ in 0u32..3u32 {
+        let _: u32 = r.u32_le()?
+    }
+    let named: bool = (r.u32_le()? & MTAG_NAMED) != 0u32
+    let base: u64 = MTAG_HEAD + tags * MTAG_ROW
+    // After the members: where each tag's name starts and how long it is, then the names.
+    let spans: u64 = base + members * 8u64
+    let pool: u64 = spans + tags * 8u64
+    if first > last || last > tags || (if named { bytes.len() < pool } else { bytes.len() != spans }) {
+        return .None
+    }
+    for t in first..last {
+        let row: std.bytes.Reader = std.bytes.Reader.new(bytes[(MTAG_HEAD + t * MTAG_ROW)..bytes.len()])
+        let id: u64 = row.u64_le()?
+        let from: u64 = row.u32_le()?.to_u64()
+        let count: u64 = row.u32_le()?.to_u64()
+        if from + count > members {
+            return .None
+        }
+        let list: std.bytes.Reader = std.bytes.Reader.new(bytes[(base + from * 8u64)..bytes.len()])
+        let items: Vec<u64> = Vec.with_capacity<u64>(count)
+        for _ in 0u64..count {
+            items.push(list.u64_le()?)
+        }
+        let name: str = ""
+        if named {
+            let span: std.bytes.Reader = std.bytes.Reader.new(bytes[(spans + t * 8u64)..bytes.len()])
+            let at: u64 = pool + span.u32_le()?.to_u64()
+            let len: u64 = span.u32_le()?.to_u64()
+            if at + len > bytes.len() {
+                return .None
+            }
+            name = std.text.from_utf8_lossy(bytes[at..(at + len)])
+        }
+        c.add_tag(id, name, move items)
+    }
+    .Some(true)
+}
+
+/// Ticks between looks at whether the lists are there, and once they are, at whether they changed.
+priv const CATALOG_EVERY: u64 = 40u64
+priv const CATALOG_LATER: u64 = 200u64
+
+/// Reads the catalogue once Marrow has it, and again when it changes: after a data pack was
+/// reloaded, or a world was opened with other mods. Every program, and
+/// what every Fuzzy Card covers, is then worked out anew.
+pub fn Live.run_catalog(mut live: Live) needs { marrow.Core, marrow.WorldRead } {
+    if live.grid.tick % (if live.catalog.ready() { CATALOG_LATER } else { CATALOG_EVERY }) != 1u64 {
+        return
+    }
+    let things: str = marrow.Core.cfg_get_str(CFG_THINGS, "")
+    let tags: str = marrow.Core.cfg_get_str(CFG_TAGS, "")
+    let size: (u64, u64) = (things.len(), tags.len())
+    if things.len() == 0u64 || tags.len() == 0u64 || size == live.catalog.size {
+        return
+    }
+    let c: Catalog = Catalog.empty()
+    c.size = size
+    let good: bool = c.read_things(from_hex(things).view_of()) is .Some(_) && c.read_tags(from_hex(tags).view_of()) is .Some(_)
+    for t in c.things {
+        if !t.fluid && (marrow.WorldRead.item_details_for(t.id, 0u32) ?? marrow.item_details_empty()).max_damage > 0u32 {
+            c.wears.insert(t.id, true)
+        }
+    }
+    if good {
+        marrow.Core.log(marrow.LogLevel.Info, "bloodnet: ${c.things.len()} items and fluids, ${c.wears.len()} of them wear out, ${c.tags.len()} item tags")
+    } else {
+        marrow.Core.log(marrow.LogLevel.Warn, "bloodnet: cannot read the game's list of items and tags; programs with tags or mods take nothing")
+    }
+    live.catalog = move c
+    live.bench.forget()
+    if live.names_ready {
+        live.names.learn(live.catalog)
+    }
+    live.grid.resolve_programs(live.catalog)
+    for node in 0u64..live.grid.graph.nodes.len() {
+        live.grid.graph.nodes[node].bus.stir()
+        live.grid.graph.nodes[node].level.vague = true
+    }
+}

@@ -1,0 +1,304 @@
+namespace bloodnet
+
+// Everything bloodnet does to a container it does through the few functions here: look at what
+// stands against a bus, ask what fits, put something in and take something out. Machines of other
+// mods are reached through Marrow's PortBus, the game's own containers slot by slot. Both answer
+// at once and say exactly how much moved. bloodnet's own blocks are used directly: what a hopper
+// reaches in them, a bus reaches too.
+
+/// PortBus units in a thousandth of a bucket.
+pub const FLUID_UNITS: u64 = 81u64
+
+/// What stands against one side of a bus or a tunnel, as far as items or fluids go.
+pub struct Front {
+    /// True when there is something that holds this stuff.
+    pub present: bool
+    pub stuff: Stuff
+    /// The container's place, and the side of it that is touched.
+    pub at: Pos
+    pub face: u8
+    /// True when it lets others put things in, and take things out.
+    pub takes: bool
+    pub gives: bool
+    /// What can be seen in it, by the numbers items go by in storage.
+    pub stacks: Vec<Stack>
+    /// True for a container of the game itself.
+    pub slots: bool
+    /// True for a chest whose loot has not been rolled yet, since nobody has opened it.
+    pub sealed: bool
+    /// The items that carry more data than bloodnet can keep. They are left alone.
+    pub marked: Vec<u64>
+    /// The index in `Graph.nodes` of the block or part it is, if it is one of bloodnet's own, or
+    /// `NONE`.
+    pub own: u64
+}
+
+pub fn port_domain(stuff: Stuff) -> u64 {
+    match stuff {
+        .Items => marrow.PORT_DOMAIN_ITEM,
+        .Fluids => marrow.PORT_DOMAIN_FLUID,
+    }
+}
+
+/// `amount` as the PortBus counts it.
+pub fn to_units(stuff: Stuff, amount: u64) -> i64 {
+    match stuff {
+        .Items => to_delta(amount),
+        .Fluids => to_delta(least(amount, 1u64 << 50u64) * FLUID_UNITS),
+    }
+}
+
+/// PortBus units as bloodnet counts, rounded down.
+pub fn from_units(stuff: Stuff, units: i64) -> u64 {
+    match stuff {
+        .Items => to_count(units),
+        .Fluids => to_count(units) / FLUID_UNITS,
+    }
+}
+
+pub fn to_count(n: i64) -> u64 {
+    if n > 0i64 { n.to_u64() } else { 0u64 }
+}
+
+pub fn to_delta(n: u64) -> i64 {
+    if n > 9000000000000000000u64 { 9000000000000000000i64 } else { n.to_i64() }
+}
+
+/// Looks at what stands against face `face` of the block at `here`.
+pub fn front_of(mut g: Grid, here: Pos, face: u8, stuff: Stuff) -> Front needs { marrow.WorldRead, marrow.WorldWrite } {
+    let f: Front = Front {
+        present: false, stuff, at: here.block().step(face), face: face_opposite(face), takes: false, gives: false,
+        stacks: Vec.new<Stack>(), slots: false, sealed: false, marked: Vec.new<u64>(), own: NONE,
+    }
+    if g.graph.nook_at(f.at, f.face) is .Some(node) {
+        if stuff == Stuff.Items || g.graph.nodes[node].kind.has_tanks() {
+            f.present = true
+            f.takes = true
+            f.gives = true
+            f.own = node
+            f.stacks = g.nook_stacks(node, f.face, stuff)
+        }
+        return f
+    }
+    let v: marrow.PortView = marrow.WorldRead.port_query_neighbor(here.dim, here.x, here.y, here.z, face, port_domain(stuff))
+    if !v.present {
+        if stuff == Stuff.Items {
+            look_inside(mut g, mut f)
+        }
+        return f
+    }
+    f.present = true
+    f.face = v.face
+    f.takes = (v.access & marrow.PORT_ACCESS_INSERT) != 0u8
+    f.gives = (v.access & marrow.PORT_ACCESS_EXTRACT) != 0u8
+    let count: u64 = from_units(stuff, v.amount)
+    if v.resource_hash != 0u64 && count > 0u64 {
+        // No screen could tell two kinds of the same fluid apart.
+        let item: u64 = if stuff == Stuff.Fluids && v.meta_id != 0u32 { 0u64 } else { g.number(v.resource_hash, v.meta_id) }
+        if item != 0u64 {
+            f.stacks.push(Stack { item, count })
+        } else {
+            f.marked.push(v.resource_hash)
+        }
+    }
+    f
+}
+
+/// What the block at `there`, whose number is `state`, is called for a part that faces its side `face`.
+pub fn Grid.name_of(g: Grid, there: Pos, face: u8, state: u32) -> str needs { marrow.WorldRead } {
+    let node: u64 = g.graph.nook_at(there, face) ?? g.graph.find(there) ?? NONE
+    if node != NONE { g.graph.nodes[node].kind.label() } else { block_name(state) }
+}
+
+/// What the block with the game's number `state` is called, going by its id: Red Shulker Box.
+/// Empty for air.
+pub fn block_name(state: u32) -> str needs { marrow.WorldRead } {
+    if state == 0u32 {
+        return ""
+    }
+    let said: [u8; 256] = [0u8; 256]
+    let len: u64 = least(to_count(marrow.WorldRead.block_state_name(state, mut said)), 256u64)
+    let path: std.text.Builder = std.text.Builder.with_capacity(32u64)
+    let inside: bool = false
+    for i in 0u64..len {
+        if said[i] == '[' {
+            break
+        }
+        if inside {
+            path.push_byte(said[i])
+        }
+        inside = inside || said[i] == ':'
+    }
+    title_case(path.finish())
+}
+
+/// Fills in `f` for a container of the game, if that is what stands there. All its slots are
+/// listed; which of them this side reaches shows when something is to move.
+priv fn look_inside(mut g: Grid, mut f: Front) needs { marrow.WorldRead } {
+    let name: Vec<u8> = [0u8]
+    let .Some(info) = marrow.WorldRead.container_info(f.at.dim, f.at.x, f.at.y, f.at.z, 0u32, mut name) else { return }
+    f.present = true
+    f.slots = true
+    f.sealed = (info.flags & marrow.CONTAINER_FLAG_HAS_LOOT_TABLE) != 0u32
+    f.takes = !f.sealed
+    f.gives = !f.sealed
+    if f.sealed {
+        return
+    }
+    for slot in 0u32..info.slot_count {
+        let s: marrow.StackHandle = marrow.WorldRead.container_slot_get(f.at.dim, f.at.x, f.at.y, f.at.z, slot.to_u16())
+        if marrow.stack_handle_is_empty(s) {
+            continue
+        }
+        let item: u64 = g.number_of(s)
+        if item == 0u64 {
+            f.marked.push(s.key.bits)
+        } else {
+            f.list(item, to_count(s.amount))
+        }
+    }
+}
+
+/// Adds `count` of `item` to what can be seen in the container.
+priv fn Front.list(mut f: Front, item: u64, count: u64) {
+    for i in 0u64..f.stacks.len() {
+        if f.stacks[i].item == item {
+            f.stacks[i].count = f.stacks[i].count + count
+            return
+        }
+    }
+    f.stacks.push(Stack { item, count })
+}
+
+/// Moves `delta` of an item into a container of the game through side `face`, or out of it when
+/// `delta` is negative. Returns how much moved.
+priv fn slots_move(at: Pos, face: u8, item: u64, meta: u32, delta: i64, simulate: bool) -> u64 needs { marrow.WorldWrite } {
+    let r: marrow.TransferResult = marrow.WorldWrite.storage_transfer_ex(at.dim, at.x, at.y, at.z, face, marrow.STORAGE_SLOT_ANY, item, meta, delta, 0u16, simulate)
+    to_count(if delta < 0i64 { 0i64 - r.moved } else { r.moved })
+}
+
+/// How much of `amount` of `item` would go in right now.
+pub fn Front.fits(f: Front, mut g: Grid, item: u64, amount: u64) -> u64 needs { marrow.WorldWrite } {
+    if !f.takes || amount == 0u64 {
+        return 0u64
+    }
+    least(from_units(f.stuff, port_put(f, mut g, item, amount, true)), amount)
+}
+
+/// How much of `amount` of `item` would come out right now.
+pub fn Front.offers(f: Front, mut g: Grid, item: u64, amount: u64) -> u64 needs { marrow.WorldWrite } {
+    if !f.gives || amount == 0u64 {
+        return 0u64
+    }
+    least(from_units(f.stuff, port_pull(f, mut g, item, amount, true)), amount)
+}
+
+/// Puts up to `amount` of `item` in. Returns how much went in.
+pub fn Front.put(f: Front, mut g: Grid, item: u64, amount: u64) -> u64 needs { marrow.WorldWrite } {
+    if amount == 0u64 {
+        return 0u64
+    }
+    least(from_units(f.stuff, port_put(f, mut g, item, amount, false)), amount)
+}
+
+/// Pulls up to `amount` of `item` out. Returns how much came out.
+pub fn Front.pull(f: Front, mut g: Grid, item: u64, amount: u64) -> u64 needs { marrow.WorldWrite } {
+    if amount == 0u64 {
+        return 0u64
+    }
+    least(from_units(f.stuff, port_pull(f, mut g, item, amount, false)), amount)
+}
+
+priv fn port_put(f: Front, mut g: Grid, item: u64, amount: u64, simulate: bool) -> i64 needs { marrow.WorldWrite } {
+    let .Some(r) = g.real(item) else { return 0i64 }
+    if f.own != NONE {
+        return to_units(f.stuff, g.nook_add(f.own, f.face, f.stuff, r, item, amount, simulate))
+    }
+    if f.slots {
+        return to_delta(slots_move(f.at, f.face, r.item, r.meta, to_delta(amount), simulate))
+    }
+    marrow.WorldWrite.port_insert(f.at.dim, f.at.x, f.at.y, f.at.z, f.face, port_domain(f.stuff), r.item, r.meta, to_units(f.stuff, amount), simulate)
+}
+
+priv fn port_pull(f: Front, mut g: Grid, item: u64, amount: u64, simulate: bool) -> i64 needs { marrow.WorldWrite } {
+    let .Some(r) = g.real(item) else { return 0i64 }
+    if f.own != NONE {
+        return to_units(f.stuff, g.nook_pull(f.own, f.face, f.stuff, NONE, r, item, amount, simulate))
+    }
+    if f.slots {
+        return to_delta(slots_move(f.at, f.face, r.item, r.meta, 0i64 - to_delta(amount), simulate))
+    }
+    marrow.WorldWrite.port_extract(f.at.dim, f.at.x, f.at.y, f.at.z, f.face, port_domain(f.stuff), r.item, r.meta, to_units(f.stuff, amount), simulate)
+}
+
+/// The kind of port that a tunnel of this mode has, or `.None` for channels.
+priv fn mode_domain(m: TunnelMode) -> Option<u64> {
+    match m {
+        .Channels => .None,
+        .Items => .Some(marrow.PORT_DOMAIN_ITEM),
+        .Fluids => .Some(marrow.PORT_DOMAIN_FLUID),
+        .Energy => .Some(marrow.PORT_DOMAIN_ENERGY),
+    }
+}
+
+/// Opens the port of the tunnel input at `pos` for `room`. What was in it has to be out already.
+/// Returns whether there is a port now.
+pub fn port_offer(pos: Pos, mode: TunnelMode, room: u64) -> bool needs { marrow.WorldWrite } {
+    let .Some(domain) = mode_domain(mode) else { return false }
+    marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, pos.side, domain, marrow.PORT_ACCESS_INSERT, to_delta(room))
+}
+
+/// Takes the port of the tunnel input at `pos` away.
+pub fn port_close(pos: Pos, mode: TunnelMode) needs { marrow.WorldWrite } {
+    if mode_domain(mode) is .Some(domain) {
+        let _: bool = marrow.WorldWrite.port_unregister(pos.dim, pos.x, pos.y, pos.z, pos.side, domain)
+    }
+}
+
+/// Takes out what others have put into the port of the tunnel input at `pos`. A port is found by
+/// looking at it from next door.
+pub fn port_empty(mut g: Grid, pos: Pos, mode: TunnelMode) -> Load needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(domain) = mode_domain(mode) else { return Load.none() }
+    let from: Pos = pos.block().step(pos.side)
+    let v: marrow.PortView = marrow.WorldRead.port_query_neighbor(from.dim, from.x, from.y, from.z, face_opposite(pos.side), domain)
+    let count: u64 = if v.present && v.face == pos.side { to_count(v.amount) } else { 0u64 }
+    let item: u64 = if count == 0u64 { 0u64 } else { g.number_always(v.resource_hash, v.meta_id) }
+    if item == 0u64 || !marrow.WorldWrite.port_sync_state(pos.dim, pos.x, pos.y, pos.z, pos.side, domain, v.resource_hash, v.meta_id, 0i64) {
+        return Load.none()
+    }
+    Load { item, count, pin: 0u32 }
+}
+
+/// Puts `load` into what the tunnel output at `pos` faces. Returns how much of it went in.
+pub fn port_pass(mut g: Grid, pos: Pos, mode: TunnelMode, load: Load) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(domain) = mode_domain(mode) else { return 0u64 }
+    if load.count == 0u64 {
+        return 0u64
+    }
+    let .Some(r) = g.real(load.item) else { return 0u64 }
+    let there: Pos = pos.block().step(pos.side)
+    // Power goes in through the block's own port, below.
+    let own: u64 = if mode == TunnelMode.Energy { NONE } else { g.graph.nook_at(there, face_opposite(pos.side)) ?? NONE }
+    if own != NONE {
+        let stuff: Stuff = if mode == TunnelMode.Fluids { Stuff.Fluids } else { Stuff.Items }
+        return to_count(to_units(stuff, g.nook_add(own, face_opposite(pos.side), stuff, r, load.item, from_units(stuff, to_delta(load.count)), false)))
+    }
+    let v: marrow.PortView = marrow.WorldRead.port_query_neighbor(pos.dim, pos.x, pos.y, pos.z, pos.side, domain)
+    if !v.present && mode == TunnelMode.Items {
+        return slots_move(there, face_opposite(pos.side), r.item, r.meta, to_delta(load.count), false)
+    }
+    if !v.present || (v.access & marrow.PORT_ACCESS_INSERT) == 0u8 {
+        return 0u64
+    }
+    least(to_count(marrow.WorldWrite.port_insert(there.dim, there.x, there.y, there.z, v.face, domain, r.item, r.meta, to_delta(load.count), false)), load.count)
+}
+
+/// How much power the block that the tunnel output at `pos` faces would take right now, in FE.
+pub fn power_room(pos: Pos) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let v: marrow.PortView = marrow.WorldRead.port_query_neighbor(pos.dim, pos.x, pos.y, pos.z, pos.side, marrow.PORT_DOMAIN_ENERGY)
+    if !v.present || (v.access & marrow.PORT_ACCESS_INSERT) == 0u8 {
+        return 0u64
+    }
+    let there: Pos = pos.block().step(pos.side)
+    to_count(marrow.WorldWrite.port_insert(there.dim, there.x, there.y, there.z, v.face, marrow.PORT_DOMAIN_ENERGY, fe_key(), 0u32, to_delta(POWER_RATE_MAX), true))
+}

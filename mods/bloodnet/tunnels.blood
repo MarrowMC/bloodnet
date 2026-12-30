@@ -1,0 +1,284 @@
+namespace bloodnet
+
+// A P2P Tunnel joins the block in front of one end, the input, to the blocks in front of any
+// number of other ends, the outputs, as if they touched. The network its ends sit on only
+// carries it: that network and what passes through the tunnel stay apart.
+
+/// What a tunnel carries.
+@derive(Copy, Eq)
+pub enum TunnelMode {
+    /// Channels: it joins two pieces of one network.
+    Channels,
+    Items,
+    Fluids,
+    /// Power, in FE.
+    Energy,
+}
+
+/// Stable number of a mode, used in save data.
+pub fn TunnelMode.code(m: TunnelMode) -> u8 {
+    match m {
+        .Channels => 0u8,
+        .Items => 1u8,
+        .Fluids => 2u8,
+        .Energy => 3u8,
+    }
+}
+
+/// The mode saved as `code`.
+pub fn TunnelMode.from_code(code: u8) -> TunnelMode {
+    match code {
+        1u8 => TunnelMode.Items,
+        2u8 => TunnelMode.Fluids,
+        3u8 => TunnelMode.Energy,
+        _ => TunnelMode.Channels,
+    }
+}
+
+/// What it carries, in a word.
+pub fn TunnelMode.label(m: TunnelMode) -> str {
+    match m {
+        .Channels => "Channels",
+        .Items => "Items",
+        .Fluids => "Fluids",
+        .Energy => "Energy",
+    }
+}
+
+/// The same, for use inside a sentence.
+pub fn TunnelMode.word(m: TunnelMode) -> str {
+    match m {
+        .Channels => "channels",
+        .Items => "items",
+        .Fluids => "fluids",
+        .Energy => "energy",
+    }
+}
+
+/// One end of a tunnel: what a P2P Tunnel part is set to. Other blocks have one that is not used.
+@derive(Copy)
+pub struct End {
+    pub mode: TunnelMode
+    /// The number the ends of one tunnel share, or 0 before it is linked.
+    pub link: u32
+    /// True for an output.
+    pub output: bool
+    /// True while the network it sits on has the energy to run. Only looked after for channel
+    /// tunnels, which are part of how networks are worked out.
+    pub live: bool
+    /// True while channels can pass. Not saved, like all below.
+    pub open: bool
+    /// The network it sits on when no tunnels are counted. Ends of one tunnel have the same.
+    pub carrier: u64
+    /// Channels that pass through it.
+    pub through: u64
+    /// What waits in an input. Saved.
+    pub load: Load
+    /// True while an input has a port that others can put things into.
+    pub wired: bool
+    /// What an input passed on in the last tick, counted the way ports count.
+    pub sent: u64
+    /// Times an input has passed something on. The outputs take turns by it at being first.
+    pub turn: u64
+}
+
+/// The end of a tunnel that was just placed. As in AE2 it carries channels until it is changed.
+pub fn End.new() -> End {
+    End {
+        mode: TunnelMode.Channels, link: 0u32, output: false, live: false, open: false, carrier: NONE, through: 0u64
+        load: Load.none(), wired: false, sent: 0u64, turn: 0u64
+    }
+}
+
+/// Registry path of the item that links tunnels.
+pub const MEMORY_CARD: str = "memory_card"
+
+/// Sixteen colours, red in the lowest byte, the way meshes take them: the dyes of the game, but
+/// sand and mint for magenta and purple. Purple is for what only creative mode has.
+priv const LAMP_COLORS: [u32; 16] = [
+    0xFFFEFFF9u32, 0xFF1D80F9u32, 0xFF90C0E0u32, 0xFFDAB33Au32, 0xFF3DD8FEu32, 0xFF1FC780u32, 0xFFAA8BF3u32, 0xFF524F47u32,
+    0xFF979D9Du32, 0xFF9C9C16u32, 0xFFC8F0A8u32, 0xFFAA443Cu32, 0xFF325483u32, 0xFF167C5Eu32, 0xFF262EB0u32, 0xFF211D1Du32,
+]
+
+/// The colour of lamp `n` of the four that show the number `link`.
+pub fn link_color(link: u32, n: u64) -> u32 {
+    LAMP_COLORS[((link >> (12u32 - (n & 3u64).to_u32() * 4u32)) & 15u32).to_u64()]
+}
+
+/// A link number as players see it: four characters.
+pub fn link_text(link: u32) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(4u64)
+    for n in 0u32..4u32 {
+        let digit: u8 = ((link >> (12u32 - n * 4u32)) & 15u32).to_u8()
+        b.push_byte(if digit < 10u8 { 48u8 + digit } else { 55u8 + digit })
+    }
+    b.to_str()
+}
+
+/// The two ends a route passes between a block and the next one on its way to the root.
+@derive(Copy)
+pub struct Leap {
+    /// The end in front of the block on the root's side.
+    pub near: u64
+    /// The end in front of this block.
+    pub far: u64
+}
+
+/// True when the block at node `at` is an end of a channel tunnel.
+pub fn Graph.carries_channels(g: Graph, at: u64) -> bool {
+    g.nodes[at].kind == Kind.Tunnel && g.nodes[at].end.mode == TunnelMode.Channels
+}
+
+/// True when the ends at nodes `a` and `b` are the two sides of one tunnel.
+pub fn Graph.paired(g: Graph, a: u64, b: u64) -> bool {
+    g.nodes[b].kind == Kind.Tunnel
+        && g.nodes[a].end.link != 0u32
+        && g.nodes[a].end.link == g.nodes[b].end.link
+        && g.nodes[a].end.mode == g.nodes[b].end.mode
+        && g.nodes[a].end.output != g.nodes[b].end.output
+}
+
+/// Decides which channel tunnels are open, after the networks were worked out. The first time
+/// all of them were closed: those open whose two sides have a channel and energy on the same
+/// network. After that, with the tunnels open, those close that have lost their channel, as
+/// when it would have to pass through a tunnel itself. Returns true when anything changed and the
+/// networks have to be worked out again.
+pub fn Graph.open_tunnels(mut g: Graph, first: bool) -> bool {
+    let changed: bool = false
+    let ready: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..g.nodes.len() {
+        if !g.carries_channels(i) {
+            continue
+        }
+        if first {
+            g.nodes[i].end.carrier = g.nodes[i].net
+            if g.nodes[i].fed && g.nodes[i].end.live && g.nets[g.nodes[i].net].fault == HeartFault.None {
+                ready.push(i)
+            }
+        } else if g.nodes[i].end.open && !g.nodes[i].fed {
+            g.nodes[i].end.open = false
+            changed = true
+        }
+    }
+    for a in ready {
+        for b in ready {
+            if g.paired(a, b) && g.nodes[a].end.carrier == g.nodes[b].end.carrier {
+                g.nodes[a].end.open = true
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+/// Closes every channel tunnel.
+pub fn Graph.close_tunnels(mut g: Graph) {
+    for i in 0u64..g.nodes.len() {
+        g.nodes[i].end.open = false
+    }
+}
+
+/// The open end of a channel tunnel in front of face `face` of the block at node `at`, or `NONE`.
+pub fn Graph.mouth(g: Graph, at: u64, face: u8) -> u64 {
+    if !g.reaches_out(at, face) {
+        return NONE
+    }
+    let .Some(end) = g.index.lookup(g.nodes[at].pos.step(face).on(face_opposite(face))) else { return NONE }
+    if g.carries_channels(end) && g.nodes[end].end.open { end } else { NONE }
+}
+
+/// The blocks on the other side of the tunnel that has an end at node `near`, each with the
+/// end in front of it.
+pub fn Graph.beyond(g: Graph, near: u64) -> Vec<(u64, Leap)> {
+    let out: Vec<(u64, Leap)> = Vec.new<(u64, Leap)>()
+    for far in 0u64..g.nodes.len() {
+        if !g.nodes[far].end.open || !g.paired(near, far) || g.nodes[near].end.carrier != g.nodes[far].end.carrier {
+            continue
+        }
+        let side: u8 = g.nodes[far].pos.side
+        let .Some(at) = g.index.lookup(g.nodes[far].pos.block().step(side)) else { continue }
+        if g.reaches_out(at, face_opposite(side)) {
+            out.push((at, Leap { near, far }))
+        }
+    }
+    out
+}
+
+/// True when a channel tunnel has no channel left to pass on between the ends in `l`.
+pub fn Graph.leap_full(g: Graph, l: Leap) -> bool {
+    at_limit(most(g.nodes[l.near].end.through, g.nodes[l.far].end.through), g.tuning.tunnel_channels())
+}
+
+/// True when a channel tunnel on the route from the block at node `at` to the root is full.
+pub fn Graph.tunnel_full(g: Graph, at: u64) -> bool {
+    let cur: u64 = at
+    while cur != NONE {
+        if g.nodes[cur].leap is .Some(l) {
+            if g.leap_full(l) {
+                return true
+            }
+        }
+        cur = g.nodes[cur].parent
+    }
+    false
+}
+
+/// True when the end of a channel tunnel looks at side `face` of the block at node `at`, open
+/// or not. Cables grow an arm towards it.
+pub fn Graph.faces_tunnel(g: Graph, at: u64, face: u8) -> bool {
+    let .Some(end) = g.index.lookup(g.nodes[at].pos.step(face).on(face_opposite(face))) else { return false }
+    g.reaches_out(at, face) && g.carries_channels(end)
+}
+
+/// True when the route from the block at node `at` to the root passes through a channel tunnel.
+pub fn Graph.leaps(g: Graph, at: u64) -> bool {
+    let cur: u64 = at
+    while cur != NONE {
+        if g.nodes[cur].leap is .Some {
+            return true
+        }
+        cur = g.nodes[cur].parent
+    }
+    false
+}
+
+/// Tells the ends of channel tunnels whether their network has the energy to run. When that
+/// has changed, the networks are worked out again.
+pub fn Grid.tend_tunnels(mut g: Grid) {
+    let changed: bool = false
+    for i in 0u64..g.graph.nodes.len() {
+        if !g.graph.carries_channels(i) {
+            continue
+        }
+        let runs: bool = g.graph.running(g.graph.nodes[i].net)
+        if g.graph.nodes[i].end.live != runs {
+            g.graph.nodes[i].end.live = runs
+            changed = true
+        }
+    }
+    if changed {
+        g.rebuild()
+    }
+}
+
+/// The settings of an end as they go into the save.
+pub fn End.encode(e: End) -> Vec<u8> {
+    let out: Vec<u8> = [e.mode.code(), (if e.output { 1u8 } else { 0u8 }) | (if e.live { 2u8 } else { 0u8 })]
+    out.push_u32_le(e.link)
+    if e.load.count > 0u64 {
+        out.push_u64_le(e.load.item)
+        out.push_u32_le(e.load.pin)
+        out.push_u64_le(e.load.count)
+    }
+    out
+}
+
+/// Reads back what `End.encode` wrote.
+pub fn End.decode(data: [u8]) -> Option<End> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    let mode: TunnelMode = TunnelMode.from_code(r.u8()?)
+    let flags: u8 = r.u8()?
+    let link: u32 = r.u32_le()?
+    let load: Load = if r.remaining() > 0u64 { Load { item: r.u64_le()?, pin: r.u32_le()?, count: r.u64_le()? } } else { Load.none() }
+    .Some(End { mode, link, output: (flags & 1u8) != 0u8, live: (flags & 2u8) != 0u8, load, ..End.new() })
+}

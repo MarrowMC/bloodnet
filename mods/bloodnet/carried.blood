@@ -1,0 +1,158 @@
+namespace bloodnet
+
+// Some items stand for a record in the save: a storage cell and what is in it, a pattern. The
+// stack carries the record's number and nothing else, so a record can be as large as it likes
+// and cannot be lost by the ways a stack gets about.
+//
+// The record's number travels as the stack's repair cost, the plainest kind of data there is: a
+// single number. The game keeps that through chests, drops and saves, never shows it, and only
+// an anvil reads it: to an anvil the item is too expensive to work on, which also keeps it from
+// being changed there.
+//
+// A mod does not see the data on a stack but a number for it, and that number is only ours if we
+// handed the data over since the world was loaded. So all of it is handed over on each load.
+
+/// What kind of record an item stands for: 1 to 7. Saved in the items; never reuse a number.
+/// View Cells are kept with the storage cells and go by the same number.
+pub const CARRY_CELL: u8 = 1u8
+pub const CARRY_PATTERN: u8 = 2u8
+/// A Wireless Terminal: what it is linked to and its battery.
+pub const CARRY_HANDSET: u8 = 4u8
+/// A spatial cell with a piece of the world in it.
+pub const CARRY_JAR: u8 = 5u8
+
+/// Highest record number an item can carry.
+pub const CARRY_ID_MAX: u64 = 0x7FF_FFFFu64
+/// Set in every number of ours, and far above any repair cost an anvil works with.
+priv const CARRY_MARK: u32 = 0x4000_0000u32
+/// Set in every data number a mod hands out.
+priv const META_MARK: u32 = 0x8000_0000u32
+priv const KEY_REPAIR_COST: str = "minecraft:repair_cost"
+
+/// Which record an item stands for.
+@derive(Copy, Eq, Hash)
+pub struct Carried {
+    /// One of the `CARRY_` numbers.
+    pub what: u8
+    pub id: u64
+}
+
+/// The repair cost that stands for the record.
+priv fn Carried.cost(c: Carried) -> u32 {
+    CARRY_MARK | (c.what & 7u8).to_u32() << 27u32 | (c.id & CARRY_ID_MAX).to_u32()
+}
+
+/// The number for the data on a stack that stands for this record.
+pub fn Carried.meta(c: Carried) -> u32 {
+    META_MARK | c.cost()
+}
+
+/// The record behind the data number `aux` of a stack, if it can be one of ours. The caller still
+/// checks that the item is of the right kind and that the record exists.
+pub fn carried_by(aux: u64) -> Option<Carried> {
+    if aux > 0xFFFF_FFFFu64 {
+        return .None
+    }
+    let n: u32 = aux.to_u32()
+    let what: u8 = (n >> 27u32 & 7u32).to_u8()
+    if (n & (META_MARK | CARRY_MARK)) != (META_MARK | CARRY_MARK) || what == 0u8 {
+        return .None
+    }
+    .Some(Carried { what, id: n.to_u64() & CARRY_ID_MAX })
+}
+
+/// The data itself, in the form Marrow passes it to the game.
+pub fn Carried.wire(c: Carried) -> Vec<u8> {
+    let key: [u8] = KEY_REPAIR_COST
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push_u32_le(0x3150_434Du32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u64_le(std.hash.xxh64(key, 0u64))
+    out.push_u16_le(key.len().to_u16())
+    out.push_u16_le(0u16)
+    out.push_u32_le(5u32)
+    for b in key {
+        out.push(b)
+    }
+    // The game's own format for a whole number.
+    out.push(3u8)
+    out.push_u32_be(c.cost())
+    out
+}
+
+/// The record that this data stands for, if it is nothing but that.
+pub fn carried_in(data: [u8]) -> Option<Carried> {
+    let n: u64 = data.len()
+    if n < 4u64 {
+        return .None
+    }
+    let cost: u32 = data[n - 4u64].to_u32() << 24u32 | data[n - 3u64].to_u32() << 16u32 | data[n - 2u64].to_u32() << 8u32 | data[n - 1u64].to_u32()
+    let c: Carried = carried_by((META_MARK | cost).to_u64())?
+    let wire: Vec<u8> = c.wire()
+    if wire.len() != n {
+        return .None
+    }
+    for i in 0u64..n {
+        if wire[i] != data[i] {
+            return .None
+        }
+    }
+    .Some(c)
+}
+
+/// Hands the data for this record over to the game, so that a stack can be given it and is
+/// recognised by it. Needed once per record each time the world is loaded.
+pub fn Carried.teach(c: Carried) -> bool needs { marrow.WorldWrite } {
+    marrow.WorldWrite.component_intern(c.meta(), c.wire())
+}
+
+/// Every record that some item may stand for.
+pub fn Grid.all_carried(g: Grid) -> Vec<Carried> {
+    let out: Vec<Carried> = Vec.new<Carried>()
+    for c in g.cells {
+        out.push(Carried { what: CARRY_CELL, id: c.id })
+    }
+    for h in g.reach.handsets {
+        out.push(Carried { what: CARRY_HANDSET, id: h.id })
+    }
+    for p in g.reach.spatial.pieces {
+        out.push(Carried { what: CARRY_JAR, id: p.id })
+    }
+    for p in g.crafts.book.all {
+        out.push(Carried { what: CARRY_PATTERN, id: p.id })
+    }
+    out
+}
+
+/// Hands every record over again. This must happen before the game reads the first stack that
+/// carries one, so it is done as the world loads.
+pub fn Grid.teach_all(g: Grid) needs { marrow.Core, marrow.WorldWrite } {
+    let failed: u64 = 0u64
+    for c in g.all_carried() {
+        if !c.teach() {
+            failed = failed + 1u64
+        }
+    }
+    if failed > 0u64 {
+        marrow.Core.log(marrow.LogLevel.Warn, "bloodnet: ${failed} items will not be recognised until the world is loaded again")
+    }
+}
+
+/// The record a stack stands for, if it is one of ours.
+pub fn Held.carried(h: Held) -> Option<Carried> {
+    if h.count == 0u64 { .None } else { carried_by(h.aux) }
+}
+
+/// Puts one `item` standing for the record `c` into a player's slot. The record must have been
+/// handed over with `teach`.
+pub fn put_carried(player: u32, slot: u16, item: u64, c: Carried) -> bool needs { marrow.WorldWrite } {
+    marrow.WorldWrite.set_player_slot(player, slot, marrow.StackHandle { key: resource.key_from_bits(item), amount: 1i64, aux_val: c.meta().to_u64() })
+}
+
+/// Leaves one `item` standing for the record `c` in the world, in the middle of the block at `pos`.
+pub fn drop_carried(pos: Pos, item: u64, c: Carried) needs { marrow.WorldWrite } {
+    let at: marrow.Vec3d = pos.drop_point()
+    let key: resource.ResourceKey = resource.key_new(.Item, content.canonical_fold_id28(item), c.meta())
+    let _: ai.EntityId = marrow.WorldWrite.drop_item(pos.dim, at, resource.stack_new(key, 1i64))
+}

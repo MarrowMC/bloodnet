@@ -1,0 +1,13 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "misc",
+  "ingredients": [
+    "bloodnet:cell_housing",
+    "bloodnet:cell_component_256k",
+    "minecraft:copper_ingot"
+  ],
+  "result": {
+    "id": "bloodnet:fluid_cell_256k",
+    "count": 1
+  }
+}

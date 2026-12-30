@@ -1,0 +1,7 @@
+{
+  "parent": "bloodnet:block/artery",
+  "textures": {
+    "skin": "bloodnet:block/light_gray_dyed_artery",
+    "particle": "bloodnet:block/light_gray_dyed_artery"
+  }
+}

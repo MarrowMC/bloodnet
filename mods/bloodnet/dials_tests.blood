@@ -1,0 +1,472 @@
+namespace bloodnet
+
+priv const DL_STONE: u64 = 6001u64
+priv const DL_COAL: u64 = 6002u64
+
+priv fn dl(x: i32) -> Pos {
+    Pos.at(0i32, x, 64i32, 0i32)
+}
+
+/// A Drive with an item cell and a fluid cell of the smallest size, and a cable with a Conversion
+/// Monitor on top and a Storage Monitor on its north side.
+priv fn dial_world() -> Grid {
+    let g: Grid = Grid.unmetered()
+    assert g.place(dl(0i32), Kind.Drive)
+    assert g.place(dl(1i32), Kind.Capillary)
+    assert g.place(dl(1i32).on(FACE_UP), Kind.Till)
+    assert g.place(dl(1i32).on(FACE_NORTH), Kind.Dial)
+    let drive: u64 = g.graph.find(dl(0i32)) ?? NONE
+    let items: u64 = g.new_cell(0u8, Stuff.Items)
+    let tank: u64 = g.new_cell(0u8, Stuff.Fluids)
+    assert g.slot_put(drive, 0u64, items) == items && g.slot_put(drive, 1u64, tank) == tank
+    for st in [(DL_STONE, 64u64), (DL_COAL, 64u64), (empty_bucket(), 16u64), (dl_bucket(), 1u64)] {
+        g.note_stack(st.0, st.1)
+    }
+    g
+}
+
+priv fn dl_water() -> u64 {
+    marrow.channel_hash("minecraft:water")
+}
+
+priv fn dl_bucket() -> u64 {
+    marrow.channel_hash("minecraft:water_bucket")
+}
+
+priv fn dl_things() -> Catalog {
+    let c: Catalog = Catalog.empty()
+    c.add_thing("minecraft:water", "Water", true)
+    c.add_thing("minecraft:bucket", "Bucket", false)
+    c.add_thing("minecraft:water_bucket", "Water Bucket", false)
+    c
+}
+
+priv fn till_of(g: Grid) -> u64 {
+    g.graph.find(dl(1i32).on(FACE_UP)) ?? NONE
+}
+
+priv fn dial_of(g: Grid) -> u64 {
+    g.graph.find(dl(1i32).on(FACE_NORTH)) ?? NONE
+}
+
+priv fn dl_state(g: Grid) -> u64 {
+    g.state_at(dl(0i32)) ?? NONE
+}
+
+priv fn dl_inv() -> Vec<Held> {
+    Vec.filled<Held>(INV_SLOTS, Held { item: 0u64, count: 0u64, aux: 0u64 })
+}
+
+/// How much of `item` the slots of `d` hold.
+priv fn carried(d: Desk, item: u64) -> u64 {
+    let n: u64 = 0u64
+    for h in d.inv {
+        if h.item == item {
+            n = n + h.count
+        }
+    }
+    n
+}
+
+test "a click chooses what a Storage Monitor shows, and an empty hand clears it" {
+    let g: Grid = dial_world()
+    let n: u64 = dial_of(g)
+    assert g.graph.nodes[n].press(DL_STONE, 0u64, false) == Press.Watch { item: DL_STONE }
+    // A full bucket stands for what is in it.
+    assert g.graph.nodes[n].press(dl_bucket(), dl_water(), false) == Press.Watch { item: dl_water() }
+    g.watch(n, DL_STONE, false)
+    // It never takes anything in, also not more of what it shows.
+    assert g.graph.nodes[n].press(DL_STONE, 0u64, false) == Press.Watch { item: DL_STONE }
+    assert g.graph.nodes[n].press(DL_COAL, 0u64, false) == Press.Watch { item: DL_COAL }
+    assert g.graph.nodes[n].press(0u64, 0u64, false) == Press.Watch { item: 0u64 }
+}
+
+test "sneaking with an empty hand locks a monitor, and then its choice stays" {
+    let g: Grid = dial_world()
+    for n in [dial_of(g), till_of(g)] {
+        g.watch(n, DL_STONE, false)
+        assert g.graph.nodes[n].press(0u64, 0u64, true) == Press.Lock
+        // With something in hand a sneaking click places it, as anywhere.
+        assert g.graph.nodes[n].press(DL_COAL, 0u64, true) == Press.Pass
+        g.graph.nodes[n].locked = true
+        assert g.graph.nodes[n].press(0u64, 0u64, true) == Press.Lock
+    }
+    let n: u64 = dial_of(g)
+    for held in [0u64, DL_STONE, DL_COAL] {
+        assert g.graph.nodes[n].press(held, 0u64, false) == Press.Stuck
+    }
+}
+
+test "a Conversion Monitor takes in what it shows, and anything once it is locked" {
+    let g: Grid = dial_world()
+    let n: u64 = till_of(g)
+    // One that shows nothing has nothing to trade.
+    assert g.graph.nodes[n].press(DL_STONE, 0u64, false) == Press.Watch { item: DL_STONE }
+    g.watch(n, DL_STONE, false)
+    assert g.graph.nodes[n].press(DL_STONE, 0u64, false) == Press.Store
+    assert g.graph.nodes[n].press(DL_COAL, 0u64, false) == Press.Watch { item: DL_COAL }
+    assert g.graph.nodes[n].press(0u64, 0u64, false) == Press.Watch { item: 0u64 }
+    g.graph.nodes[n].locked = true
+    assert g.graph.nodes[n].press(DL_COAL, 0u64, false) == Press.Store
+    assert g.graph.nodes[n].press(0u64, 0u64, false) == Press.StoreEvery
+    g.graph.nodes[n].locked = false
+    g.watch(n, dl_water(), true)
+    assert g.graph.nodes[n].press(dl_bucket(), dl_water(), false) == Press.Store
+}
+
+test "a Conversion Monitor needs a channel and a Storage Monitor does not" {
+    assert Kind.Till.need() == Need.Own && Kind.Dial.need() == Need.None
+    assert Kind.Till.is_screen() && Kind.Dial.is_screen() && !Kind.Console.is_dial()
+}
+
+test "a Conversion Monitor puts in one stack or all there is, and takes out a stack or one" {
+    let g: Grid = dial_world()
+    let c: Catalog = dl_things()
+    let n: u64 = till_of(g)
+    let inv: Vec<Held> = dl_inv()
+    inv[27u64] = Held { item: DL_STONE, count: 40u64, aux: 0u64 }
+    inv[3u64] = Held { item: DL_STONE, count: 64u64, aux: 0u64 }
+    inv[4u64] = Held { item: DL_COAL, count: 9u64, aux: 0u64 }
+    // A named one stays.
+    inv[5u64] = Held { item: DL_STONE, count: 1u64, aux: 77u64 }
+    let d: Desk = Desk.new(inv, Hand.empty())
+    d.store_slot(mut g, c, n, 27u64, DL_STONE)
+    assert g.states[dl_state(g)].ledger.count(DL_STONE) == 40u64 && d.inv[27u64].count == 0u64
+    assert d.hand.is_empty() && d.note == ""
+    d.store_every(mut g, c, n, DL_STONE)
+    assert g.states[dl_state(g)].ledger.count(DL_STONE) == 104u64
+    assert carried(d, DL_STONE) == 1u64 && carried(d, DL_COAL) == 9u64 && d.note == ""
+    d.fetch(mut g, c, n, DL_STONE, true)
+    assert carried(d, DL_STONE) == 2u64 && g.states[dl_state(g)].ledger.count(DL_STONE) == 103u64
+    d.fetch(mut g, c, n, DL_STONE, false)
+    d.fetch(mut g, c, n, DL_STONE, false)
+    // The second stack is what is left.
+    assert carried(d, DL_STONE) == 105u64 && g.states[dl_state(g)].ledger.count(DL_STONE) == 0u64
+    assert d.hand.is_empty()
+    d.fetch(mut g, c, n, DL_STONE, false)
+    assert d.note == "There is none of it in storage."
+}
+
+test "a Conversion Monitor loses nothing when the network or the player is full" {
+    let g: Grid = dial_world()
+    let c: Catalog = dl_things()
+    let n: u64 = till_of(g)
+    // One kind fills the cell but for ten.
+    let room: u64 = g.intake_want(n, DL_STONE, 1000000u64)
+    assert g.store(dl_state(g), DL_STONE, room - 10u64).stored == room - 10u64
+    let inv: Vec<Held> = dl_inv()
+    for i in 0u64..INV_SLOTS {
+        inv[i] = Held { item: DL_STONE, count: 64u64, aux: 0u64 }
+    }
+    let d: Desk = Desk.new(inv, Hand.empty())
+    let all: u64 = carried(d, DL_STONE) + room - 10u64
+    d.fetch(mut g, c, n, DL_STONE, false)
+    assert d.note == NO_ROOM && carried(d, DL_STONE) + g.states[dl_state(g)].ledger.count(DL_STONE) == all
+    d.note = ""
+    d.store_every(mut g, c, n, DL_STONE)
+    assert d.note.len() > 0u64 && g.states[dl_state(g)].ledger.count(DL_STONE) == room
+    assert carried(d, DL_STONE) + room == all
+    d.note = ""
+    // Ten places are free now, all in one stack.
+    d.fetch(mut g, c, n, DL_STONE, false)
+    assert carried(d, DL_STONE) + g.states[dl_state(g)].ledger.count(DL_STONE) == all && carried(d, DL_STONE) == INV_SLOTS * 64u64
+}
+
+test "a Conversion Monitor that shows a fluid works with buckets" {
+    let g: Grid = dial_world()
+    let c: Catalog = dl_things()
+    let n: u64 = till_of(g)
+    g.watch(n, dl_water(), true)
+    let inv: Vec<Held> = dl_inv()
+    inv[27u64] = Held { item: dl_bucket(), count: 1u64, aux: 0u64 }
+    inv[8u64] = Held { item: dl_bucket(), count: 1u64, aux: 0u64 }
+    let d: Desk = Desk.new(inv, Hand.empty())
+    d.store_slot(mut g, c, n, 27u64, dl_water())
+    assert g.states[dl_state(g)].ledger.count(dl_water()) == BUCKET
+    assert d.inv[27u64] == Held { item: empty_bucket(), count: 1u64, aux: 0u64 } && d.hand.is_empty()
+    d.store_every(mut g, c, n, dl_water())
+    assert g.states[dl_state(g)].ledger.count(dl_water()) == 2u64 * BUCKET && carried(d, dl_bucket()) == 0u64
+    d.fetch(mut g, c, n, dl_water(), false)
+    assert g.states[dl_state(g)].ledger.count(dl_water()) == BUCKET
+    assert carried(d, dl_bucket()) == 1u64 && carried(d, empty_bucket()) == 1u64 && d.hand.is_empty()
+}
+
+test "what a monitor shows and its lock are kept in the save" {
+    let g: Grid = dial_world()
+    g.watch(till_of(g), dl_water(), true)
+    g.graph.nodes[till_of(g)].locked = true
+    g.watch(dial_of(g), DL_STONE, false)
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    assert back.graph.nodes[till_of(back)].watch == dl_water() && back.graph.nodes[till_of(back)].locked
+    // Also that it is a fluid, with none of it in storage.
+    assert back.fluids.contains(dl_water()) && !back.fluids.contains(DL_STONE)
+    assert back.graph.nodes[dial_of(back)].watch == DL_STONE && !back.graph.nodes[dial_of(back)].locked
+}
+
+test "the item and the amount are just in front of the glass on every face" {
+    for face in 0u8..6u8 {
+        let pos: Pos = Pos.at(0i32, 10i32, 64i32, -7i32).on(face)
+        let f: Face = Face.new(pos, DL_STONE, 0u32, "12.3k", 26.0f32)
+        let out: Pos = Pos.at(0i32, 0i32, 0i32, 0i32).step(face)
+        let n: [f64; 3] = [out.x.to_f64(), out.y.to_f64(), out.z.to_f64()]
+        let mid: [f64; 3] = [10.5f64, 64.5f64, -6.5f64]
+        for at in [f.icon_at, f.text_at] {
+            let depth: f64 = (at[0] - mid[0]) * n[0] + (at[1] - mid[1]) * n[1] + (at[2] - mid[2]) * n[2]
+            assert depth > 0.5f64 && depth < 0.51f64
+        }
+        // It looks away from the block, and on a wall the amount is below the item.
+        let look: [f32; 3] = turned(f.turn, 0.0f32, 0.0f32, 1.0f32)
+        assert look[0].to_f64() * n[0] + look[1].to_f64() * n[1] + look[2].to_f64() * n[2] > 0.999f64
+        let up: [f32; 3] = turned(f.turn, 0.0f32, 1.0f32, 0.0f32)
+        let rise: f64 = up[0].to_f64() * (f.icon_at[0] - f.text_at[0]) + up[1].to_f64() * (f.icon_at[1] - f.text_at[1]) + up[2].to_f64() * (f.icon_at[2] - f.text_at[2])
+        assert rise > 0.28f64 && rise < 0.29f64
+        if n[1] == 0.0f64 {
+            assert up[1] > 0.999f32
+        }
+    }
+}
+
+test "a long amount is written smaller so that it stays on the glass" {
+    let pos: Pos = Pos.at(0i32, 0i32, 64i32, 0i32).on(FACE_NORTH)
+    let short: Face = Face.new(pos, DL_STONE, 0u32, "64", 12.0f32)
+    let long: Face = Face.new(pos, DL_STONE, 0u32, "123.4k B", 47.0f32)
+    assert short.pixel > long.pixel && long.pixel * 47.0f32 < 0.58f32
+}
+
+test "a Conversion Monitor finds the very item that was in the hand" {
+    let g: Grid = dial_world()
+    let old: u64 = learn_worn(mut g, DL_STONE, 1u8, 9u32, 10u32)
+    let inv: Vec<Held> = Vec.filled<Held>(INV_SLOTS, Held { item: 0u64, count: 0u64, aux: 0u64 })
+    inv[2u64] = Held { item: old, count: 1u64, aux: 0u64 }
+    inv[INV_MAIN + 1u64] = Held { item: DL_STONE, count: 5u64, aux: 0u64 }
+    inv[INV_MAIN + 4u64] = Held { item: old, count: 1u64, aux: 0u64 }
+    inv[INV_MAIN + 6u64] = Held { item: old, count: 1u64, aux: 0u64 }
+    assert g.hotbar_with(inv, 6u64, old) == .Some(INV_MAIN + 6u64)
+    assert g.hotbar_with(inv, 0u64, old) == .Some(INV_MAIN + 4u64)
+    assert g.hotbar_with(inv, 6u64, DL_STONE) == .Some(INV_MAIN + 1u64)
+    assert g.hotbar_with(inv, 0u64, DL_COAL) == .None
+}
+
+priv const DL_PLAYER: u32 = 7u32
+
+/// `dial_world` with a player in it, whose hotbar slot 2 is in hand.
+priv fn dl_live(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Live {
+    let _ = marrow.sim_add_player(s, DL_PLAYER, 0i32, marrow.Vec3d { x: 1.5f64, y: 66.0f64, z: 0.5f64 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        for i in 0u64..st.players.len() {
+            st.players[i].selected_slot = 2u32
+        }
+    })
+    let live: Live = live_fresh()
+    live.grid = dial_world()
+    live.catalog = dl_things()
+    live
+}
+
+/// What the player holds.
+priv fn dl_hand(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> marrow.StackHandle {
+    provide { marrow.SimHost(s) } { marrow.WorldRead.player_slot_get(DL_PLAYER, 2u16) }
+}
+
+priv fn dl_give(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, slot: u16, item: u64, n: i64, meta: u32) {
+    let st: marrow.StackHandle = if n == 0i64 { marrow.stack_handle_empty() } else { marrow.StackHandle { key: resource.key_from_bits(item), amount: n, aux_val: meta.to_u64() } }
+    assert provide { marrow.SimHost(s) } { marrow.WorldWrite.set_player_slot(DL_PLAYER, slot, st) }
+}
+
+/// How much of `item` the player carries.
+priv fn dl_carries(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item: u64) -> u64 {
+    let n: u64 = 0u64
+    provide { marrow.SimHost(s) } {
+        for slot in 0u16..36u16 {
+            let st: marrow.StackHandle = marrow.WorldRead.player_slot_get(DL_PLAYER, slot)
+            if st.key.bits == item && st.amount > 0i64 {
+                n = n + st.amount.to_u64()
+            }
+        }
+    }
+    n
+}
+
+/// The event for a click on the monitor on `face` of the cable. Marrow gives no item for an empty
+/// hand, and for an item without data it puts `looks`, which state the block is in, where the data
+/// would be.
+priv fn dl_event(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, face: u8, looks: u32, sneaking: bool) -> marrow.EventContext {
+    let at: Pos = Pos.at(0i32, 0i32, 0i32, 0i32).step(face)
+    let hit: (f32, f32, f32) = (0.5f32 + at.x.to_f32() * 0.5f32, 0.5f32 + at.y.to_f32() * 0.5f32, 0.5f32 + at.z.to_f32() * 0.5f32)
+    marrow.sim_set_event_hit(s, .Some(marrow.event_hit_new(hit.0, hit.1, hit.2, false)))
+    let st: marrow.StackHandle = dl_hand(s)
+    let data: u32 = (st.aux_val & 0xFFFF_FFFFu64).to_u32()
+    marrow.EventContext {
+        player_id: DL_PLAYER
+        x: 1i32
+        y: 64i32
+        z: 0i32
+        face
+        item_hash: if st.amount > 0i64 { st.key.bits } else { 0u64 }
+        meta_id: if data != 0u32 { data } else { looks }
+        flags: (if sneaking { 1u32 } else { 0u32 }) | (if data != 0u32 { 16u32 } else { 0u32 })
+        ..marrow.event_context_empty()
+    }
+}
+
+/// A right-click on the monitor on `face`. Returns whether the monitor took it.
+priv fn dl_use(mut live: Live, s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, face: u8, looks: u32, sneaking: bool) -> bool {
+    let ev: marrow.EventContext = dl_event(s, face, looks, sneaking)
+    provide { marrow.SimHost(s) } { live.dial_click(ev, dl(1i32)) }
+}
+
+/// The right button held down on the Conversion Monitor for a second: the game clicks every 4 ticks.
+priv fn dl_hold(mut live: Live, s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, looks: u32, sneaking: bool) {
+    for _ in 0u64..6u64 {
+        assert dl_use(mut live, s, FACE_UP, looks, sneaking)
+        live.grid.tick = live.grid.tick + 4u64
+    }
+}
+
+/// A left-click on the Conversion Monitor. Returns whether it kept the click from the game.
+priv fn dl_take(mut live: Live, s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, looks: u32, one: bool) -> bool {
+    let ev: marrow.EventContext = dl_event(s, FACE_UP, looks, one)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| { st.event_cancelled = false })
+    provide { marrow.SimHost(s) } { live.till_attack(ev, dl(1i32)) }
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool { st.event_cancelled })
+}
+
+/// Marrow's number for the data of something the player has nothing to do with.
+priv fn dl_other_data(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u32 {
+    let data: Vec<u8> = Carried { what: 3u8, id: 5u64 }.wire()
+    provide { marrow.SimHost(s) } { marrow.WorldWrite.component_merge(0u32, data) }
+}
+
+/// How much of `item` the network of `dial_world` has.
+priv fn dl_stored(live: Live, item: u64) -> u64 {
+    live.grid.states[dl_state(live.grid)].ledger.count(item)
+}
+
+test "a plain item is not taken for one with data, whatever state the cable is in" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let live: Live = dl_live(s)
+    // The state the cable is in can be the number of some other item's data.
+    let data: u32 = dl_other_data(s)
+    assert data != 0u32
+    for looks in [0u32, 8u32, data] {
+        for (face, n) in [(FACE_UP, till_of(live.grid)), (FACE_NORTH, dial_of(live.grid))] {
+            dl_give(s, 2u16, DL_COAL, 5i64, 0u32)
+            assert dl_use(mut live, s, face, looks, false) && live.grid.graph.nodes[n].watch == DL_COAL
+            dl_give(s, 2u16, DL_STONE, 5i64, 0u32)
+            assert dl_use(mut live, s, face, looks, false) && live.grid.graph.nodes[n].watch == DL_STONE
+        }
+        // What the Conversion Monitor shows goes in.
+        assert dl_use(mut live, s, FACE_UP, looks, false) && live.grid.graph.nodes[till_of(live.grid)].watch == DL_STONE
+        assert dl_carries(s, DL_STONE) == 0u64
+    }
+    assert dl_stored(live, DL_STONE) == 15u64 && dl_stored(live, DL_COAL) == 0u64
+    // One that has data is still something else than the plain one.
+    dl_give(s, 2u16, DL_STONE, 1i64, data)
+    assert dl_use(mut live, s, FACE_UP, 8u32, false)
+    let shown: u64 = live.grid.graph.nodes[till_of(live.grid)].watch
+    assert shown != DL_STONE && live.grid.base(shown) == DL_STONE
+    assert dl_use(mut live, s, FACE_UP, 8u32, false)
+    assert dl_stored(live, shown) == 1u64 && dl_stored(live, DL_STONE) == 15u64
+}
+
+test "an empty hand locks a monitor and clears it, and then it can be taken off" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let live: Live = dl_live(s)
+    for looks in [0u32, 8u32, dl_other_data(s)] {
+        for (face, n) in [(FACE_UP, till_of(live.grid)), (FACE_NORTH, dial_of(live.grid))] {
+            live.grid.watch(n, DL_COAL, false)
+            for locked in [true, false] {
+                assert dl_use(mut live, s, face, looks, true) && live.grid.graph.nodes[n].locked == locked
+                live.grid.tick = live.grid.tick + 40u64
+            }
+            assert live.grid.graph.nodes[n].watch == DL_COAL
+            // The Conversion Monitor keeps left-clicks to itself until it is cleared.
+            assert face != FACE_UP || dl_take(mut live, s, looks, false)
+            assert dl_use(mut live, s, face, looks, false) && live.grid.graph.nodes[n].watch == 0u64
+            live.grid.tick = live.grid.tick + 40u64
+        }
+        assert !dl_take(mut live, s, looks, false)
+    }
+}
+
+test "what a Conversion Monitor gave goes back in, however the button is pressed" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let live: Live = dl_live(s)
+    let n: u64 = till_of(live.grid)
+    live.grid.watch(n, DL_STONE, false)
+    assert live.grid.store(dl_state(live.grid), DL_STONE, 300u64).stored == 300u64
+    // The state the cable is in happens to be the number of some other item's data.
+    let looks: u32 = dl_other_data(s)
+    assert looks != 0u32
+    for locked in [false, true] {
+        live.grid.graph.nodes[n].locked = locked
+        for gap in [1u64, 4u64, 7u64, 40u64] {
+            // A stack goes to slot 0 and one more to slot 1. The player takes the stack in hand.
+            assert dl_take(mut live, s, looks, false) && dl_take(mut live, s, looks, true)
+            assert dl_carries(s, DL_STONE) == 65u64 && dl_stored(live, DL_STONE) == 235u64
+            dl_give(s, 0u16, 0u64, 0i64, 0u32)
+            dl_give(s, 2u16, DL_STONE, 64i64, 0u32)
+            // Put back with one click, and quickly another when the gap is short.
+            assert dl_use(mut live, s, FACE_UP, looks, false)
+            assert live.grid.graph.nodes[n].watch == DL_STONE && dl_stored(live, DL_STONE) == 299u64
+            if gap < 10u64 {
+                live.grid.tick = live.grid.tick + gap
+                assert dl_use(mut live, s, FACE_UP, looks, false)
+                assert live.grid.graph.nodes[n].watch == DL_STONE
+            }
+            assert dl_stored(live, DL_STONE) + dl_carries(s, DL_STONE) == 300u64
+            // The last one with the button held down, unless an empty hand put it into a locked one.
+            live.grid.tick = live.grid.tick + 40u64
+            assert dl_carries(s, DL_STONE) == (if locked && gap < 10u64 { 0u64 } else { 1u64 })
+            dl_give(s, 2u16, DL_STONE, dl_carries(s, DL_STONE).to_i64(), 0u32)
+            dl_give(s, 1u16, 0u64, 0i64, 0u32)
+            dl_hold(mut live, s, looks, false)
+            assert live.grid.graph.nodes[n].watch == DL_STONE && live.grid.graph.nodes[n].locked == locked
+            assert dl_stored(live, DL_STONE) == 300u64 && dl_carries(s, DL_STONE) == 0u64
+            live.grid.tick = live.grid.tick + 40u64
+        }
+    }
+}
+
+test "a bucket is poured out or filled once, however long the button is held" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let live: Live = dl_live(s)
+    let n: u64 = till_of(live.grid)
+    let looks: u32 = dl_other_data(s)
+    dl_give(s, 2u16, dl_bucket(), 1i64, 0u32)
+    assert dl_use(mut live, s, FACE_UP, looks, false) && live.grid.graph.nodes[n].watch == dl_water()
+    live.grid.tick = live.grid.tick + 40u64
+    for locked in [false, true] {
+        live.grid.graph.nodes[n].locked = locked
+        dl_hold(mut live, s, looks, false)
+        assert dl_stored(live, dl_water()) == BUCKET && dl_hand(s).key.bits == empty_bucket()
+        live.grid.tick = live.grid.tick + 40u64
+        dl_hold(mut live, s, looks, false)
+        assert dl_stored(live, dl_water()) == 0u64 && dl_hand(s).key.bits == dl_bucket()
+        assert live.grid.graph.nodes[n].watch == dl_water()
+        live.grid.tick = live.grid.tick + 40u64
+    }
+}
+
+test "a monitor's lock turns once for each push of the button" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let live: Live = dl_live(s)
+    for (face, n) in [(FACE_UP, till_of(live.grid)), (FACE_NORTH, dial_of(live.grid))] {
+        live.grid.watch(n, DL_COAL, false)
+        for locked in [true, false] {
+            for _ in 0u64..6u64 {
+                assert dl_use(mut live, s, face, 8u32, true) && live.grid.graph.nodes[n].locked == locked
+                live.grid.tick = live.grid.tick + 4u64
+            }
+            // The sneak key goes up a little before the button does.
+            assert dl_use(mut live, s, face, 8u32, false)
+            assert live.grid.graph.nodes[n].watch == DL_COAL && live.grid.graph.nodes[n].locked == locked
+            live.grid.tick = live.grid.tick + 40u64
+        }
+    }
+}

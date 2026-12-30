@@ -1,0 +1,596 @@
+namespace bloodnet
+
+// The list of what a network has, as it is drawn on every screen that shows it, and what the
+// Terminals share around it: the buttons at the left, the View Cells at the right, the player's
+// inventory below, and the stack at the mouse pointer.
+
+/// Items beside each other in the list.
+pub const LIST_COLS: u64 = 9u64
+/// Width of the list without its scrollbar.
+pub const LIST_W: f32 = 162.0f32
+/// Width of a screen without the player's inventory: a list, and something beside it.
+pub const BOARD_W: f32 = 348.0f32
+/// Height of a Terminal above its list.
+pub const BOARD_TOP: f32 = 17.0f32
+/// Height of a Terminal below its list, and of one with crafting squares there.
+pub const BOARD_PLAIN: f32 = 99.0f32
+pub const BOARD_SQUARES: f32 = 180.0f32
+/// The least a Terminal leaves free above and below it together.
+priv const BOARD_GAP: f32 = 4.0f32
+/// Width of the column of buttons beside a Terminal, and of its View Cells.
+priv const SIDE_W: f32 = 22.0f32
+/// Side of a button that is only a sign.
+priv const KNOB: f32 = 16.0f32
+/// From one of them to the next.
+priv const KNOB_STEP: f32 = 18.0f32
+/// Between lines of the list.
+priv const LIST_RULE: u32 = 0x2A2F3AFFu32
+/// Behind the row of what the player ordered.
+priv const LIST_WANTED: u32 = 0x2C3342FFu32
+
+/// Where a Terminal ended up on the screen.
+@derive(Copy)
+pub struct TerminalView {
+    /// Its left edge.
+    pub x: f32
+    /// Where its list ends, and where the whole Terminal does.
+    pub mid: f32
+    pub foot: f32
+}
+
+/// Where the parts of a list go.
+@derive(Copy)
+pub struct ListSpot {
+    /// The top left corner of the rows.
+    pub x: f32
+    pub y: f32
+    pub search: marrow.Rect
+    /// The left edge of the scrollbar, and how wide it is.
+    pub bar: f32
+    pub bar_w: f32
+}
+
+/// What the mouse does on the list in this frame.
+@derive(Copy)
+pub struct Poke {
+    /// What it is on. The item is 0 in an empty square.
+    pub line: Shown
+    /// It is on the list at all.
+    pub over: bool
+    pub left: bool
+    pub right: bool
+    pub middle: bool
+}
+
+/// The mouse with the turn of the wheel that Marrow's own lists miss; see `Live.wheel`.
+pub fn Live.mouse(live: Live) -> Mouse needs { marrow.Input } {
+    let (x, y): (f32, f32) = marrow.Input.mouse_pos()
+    let wheel: f32 = marrow.Input.scroll_delta()
+    let late: f32 = if wheel == 0.0f32 { live.wheel } else { 0.0f32 }
+    Mouse { x, y, down: (marrow.Input.mouse_buttons() & 1u32) != 0u32, wheel: wheel + late, late }
+}
+
+/// The scroll position of a list `tall` high in `area`, with its scrollbar at `bar`, in whole rows
+/// `step` high. Returns the first row to show.
+pub fn ui_scroll(live: Live, th: kit_vanilla.VanillaTheme, id: str, area: marrow.Rect, bar: marrow.Rect, tall: f32, step: f32) -> u64 needs { marrow.Ui, marrow.Input } {
+    let off: f32 = ink_scroll(live.mouse(), id, area, tall, step)
+    let dragged: f32 = kit_vanilla.mc_scrollbar_sdk(th, "${id}.bar", bar, area.h, tall, off)
+    if dragged != off {
+        marrow.Ui.set_scroll_offset(id, dragged)
+        off = dragged
+    }
+    ((off + step * 0.5f32) / step).to_u64()
+}
+
+/// The scale of the numbers on icons: small enough for five characters on one, and of whole pixels.
+priv fn Pixels.digits(p: Pixels) -> f32 {
+    match p.scale {
+        0u64 | 3u64 => 0.6666667f32,
+        1u64 => 0.7f32,
+        5u64 => 0.6f32,
+        _ => 0.5f32,
+    }
+}
+
+/// Text on an icon, with a shadow to stand out from it.
+priv fn ui_mark(s: str, x: f32, y: f32, scale: f32, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.glyph_run("", s, x, y, 0u8, scale, rgba, marrow.GLYPH_FLAG_NO_NODE | marrow.GLYPH_FLAG_SHADOW)
+}
+
+/// Whether `item` is a fluid, also when the network has never seen it.
+pub fn Live.stuff_of(live: Live, item: u64) -> Stuff {
+    if live.catalog.is_fluid(item) { Stuff.Fluids } else { live.grid.stuff_of(item) }
+}
+
+/// The icon of `item`, which may be a fluid or carry data.
+pub fn Live.icon(live: Live, item: u64) -> marrow.ItemView {
+    let v: marrow.ItemView = live.grid.show(item, 1u64)
+    if live.catalog.thing_at.lookup(item) is .Some(at) {
+        if live.catalog.things[at].fluid {
+            v.is_fluid = true
+            v.id = live.catalog.things[at].path.clone()
+        }
+    }
+    v
+}
+
+/// A slot that only shows an amount of something, which may be a fluid.
+pub fn Live.draw_amount(live: Live, id: str, label: str, st: Stack, r: marrow.Rect) -> marrow.Interaction needs { marrow.Ui } {
+    let hit: marrow.Interaction = ui_ghost(id, label, 0u64, 0u64, false, r)
+    if st.item != 0u64 {
+        let digits: f32 = live.analyser.pixels.digits()
+        let text: str = amount_brief(live.stuff_of(st.item), st.count)
+        marrow.Ui.item("${id}.item", live.icon(st.item), marrow.rect(r.x + 1.0f32, r.y + 1.0f32, 16.0f32, 16.0f32))
+        ui_mark(text, r.x + 17.5f32 - ink_width(text, digits), r.y + 18.0f32 - 8.0f32 * digits, digits, UI_TEXT)
+    }
+    hit
+}
+
+/// Says of a line of the list how much of it network `state` has, and what a click does.
+priv fn Live.line_notes(live: Live, l: Shown, from: PickFrom, state: u64) -> Vec<str> {
+    let stuff: Stuff = live.stuff_of(l.item)
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push(if l.count == 0u64 { "None in storage" } else { "${amount_exact(stuff, l.count)} in storage" })
+    if state != NONE {
+        let came: u64 = live.grid.states[state].meter.inflow(l.item)
+        let went: u64 = live.grid.states[state].meter.outflow(l.item)
+        if came > 0u64 || went > 0u64 {
+            let unit: str = if stuff == Stuff.Fluids { " buckets" } else { "" }
+            lines.push("In ${amount_brief(stuff, came)}, out ${amount_brief(stuff, went)}${unit} a minute")
+        }
+        if live.grid.states[state].ledger.rule(l.item) is .Some(rule) {
+            lines.push(rule_text(rule, stuff))
+        }
+    }
+    if l.count > 0u64 && from != PickFrom.Craftable {
+        if stuff == Stuff.Fluids {
+            lines.push(if from == PickFrom.Anything { "Right-click to fill a bucket" } else { "Click to fill a bucket" })
+        } else {
+            lines.push("Click for a stack, right-click for half")
+            lines.push("Shift-click into your inventory")
+        }
+    }
+    if l.craft && from != PickFrom.Craftable {
+        lines.push(if l.count > 0u64 { "Middle-click to craft more" } else if from == PickFrom.Anything { "Middle-click to craft it" } else { "Click to craft it" })
+    }
+    if live.catalog.thing_at.lookup(live.grid.base(l.item)) is .Some(at) {
+        lines.push("@${mod_of(live.catalog.things[at].path)}")
+    }
+    lines
+}
+
+/// What a rule of the storage plan says.
+pub fn rule_text(rule: Rule, stuff: Stuff) -> str {
+    let limit: str = if rule.limit == 0u64 { "none" } else { amount_brief(stuff, rule.limit) }
+    "Limit ${limit}, keep ${amount_brief(stuff, rule.keep)}"
+}
+
+/// Draws the search box and `rows` rows of the list where `at` puts them, and says what the mouse
+/// does there. `state` is the network, or `NONE` for one that does not run. `mark` is an item to
+/// draw a red edge around.
+pub fn draw_list(mut live: Live, th: kit_vanilla.VanillaTheme, at: ListSpot, rows: u64, state: u64, from: PickFrom, mark: u64) -> Poke needs { marrow.Ui, marrow.Input } {
+    let x: f32 = at.x
+    let box: marrow.Rect = at.search
+    // Asking for something to be crafted is a list with a search of its own.
+    let asking: bool = from == PickFrom.Craftable
+    let id: str = if asking { "bloodnet.pick" } else { "bloodnet.stock" }
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    let m: Mouse = live.mouse()
+    live.analyser.pixels.look(vw, vh, m.x, m.y)
+    let px: Pixels = live.analyser.pixels.clone()
+
+    marrow.Ui.surface(box, ui_fill(UI_WELL, UI_LINE))
+    let query: str = if asking { live.craft.query.clone() } else { live.query.clone() }
+    live.start_in("${id}.search")
+    let edit: marrow.InputResult = live.field("${id}.search", query, "Search", 40u32, marrow.rect(box.x + 3.0f32, box.y + 2.0f32, box.w - 6.0f32, 9.0f32))
+    if edit.changed {
+        query = edit.value.clone()
+        if asking {
+            live.craft.query = query.clone()
+        } else {
+            live.query = query.clone()
+            live.remember_search(query)
+        }
+        marrow.Ui.set_scroll_offset(id, 0.0f32)
+    }
+    let views: Vec<u64> = live.view_cells()
+    live.stock.refresh(live.grid, live.names, live.catalog, state, from, query, live.liking(), views, live.shift)
+
+    let gy: f32 = at.y
+    let view: marrow.Rect = marrow.rect(x, gy, LIST_W, CELL * rows.to_f32())
+    let total: u64 = live.stock.rows.len()
+    // What the player ordered takes the first row and stays there.
+    let pins: u64 = live.stock.pins.len()
+    let fixed: u64 = if pins > 0u64 { 1u64 } else { 0u64 }
+    let moving: u64 = rows - fixed
+    let all: u64 = most((total + LIST_COLS - 1u64) / LIST_COLS, moving)
+    let top: f32 = gy + fixed.to_f32() * CELL
+    let first: u64 = least(ui_scroll(live, th, id, marrow.rect(x, top, LIST_W, moving.to_f32() * CELL), marrow.rect(at.bar, top, at.bar_w, moving.to_f32() * CELL), all.to_f32() * CELL, CELL), all - moving)
+
+    ui_rect(view.x, view.y, view.w, view.h, UI_WELL)
+    if fixed > 0u64 {
+        ui_rect(view.x, view.y, view.w, CELL, LIST_WANTED)
+    }
+    for c in 0u64..LIST_COLS + 1u64 {
+        ui_rect(least(c * 18u64, 161u64).to_f32() + x, gy, 1.0f32, view.h, LIST_RULE)
+    }
+    for r in 0u64..rows + 1u64 {
+        ui_rect(x, gy + least(r * 18u64, rows * 18u64 - 1u64).to_f32(), view.w, 1.0f32, LIST_RULE)
+    }
+    let middle: bool = (marrow.Input.mouse_buttons() & 4u32) != 0u32
+    let out: Poke = Poke { line: Shown { item: 0u64, count: 0u64, craft: false }, over: false, left: false, right: false, middle: false }
+    let digits: f32 = px.digits()
+    for i in 0u64..rows * LIST_COLS {
+        let pinned: bool = i < fixed * LIST_COLS
+        let n: u64 = if pinned { i } else { first * LIST_COLS + i - fixed * LIST_COLS }
+        let r: marrow.Rect = marrow.rect(x + (i % LIST_COLS).to_f32() * CELL, gy + (i / LIST_COLS).to_f32() * CELL, CELL, CELL)
+        let l: Shown = Shown { item: 0u64, count: 0u64, craft: false }
+        if pinned && n < pins {
+            l = live.stock.pins[n]
+        } else if !pinned && n < total {
+            l = live.stock.rows[n]
+        }
+        if l.item == 0u64 && live.hand.is_empty() {
+            continue
+        }
+        // What is in hand looks as if it had left already.
+        if live.hand.from == Source.Network && live.hand.item == l.item {
+            l.count = minus(l.count, live.hand.count)
+        }
+        let label: str = if l.item == 0u64 { "" } else { live.names.label(l.item) }
+        let hit: marrow.Interaction = marrow.Ui.sense("${id}.${i}", marrow.UiRole.Button, label, r)
+        if hit.hovered {
+            marrow.Ui.capture_mouse()
+            ui_rect(r.x + 1.0f32, r.y + 1.0f32, 17.0f32, 17.0f32, 0xFFFFFF28u32)
+        }
+        if hit.hovered || hit.clicked || hit.right_clicked {
+            out = Poke { line: l, over: true, left: hit.clicked, right: hit.right_clicked, middle: hit.hovered && middle && !live.prev_middle }
+        }
+        if l.item == 0u64 {
+            continue
+        }
+        if l.item == mark {
+            ink_frame(r.x, r.y, 19.0f32, 19.0f32, 1.0f32, UI_ACCENT)
+        }
+        marrow.Ui.item("${id}.${i}.icon", live.icon(l.item), marrow.rect(r.x + 1.0f32, r.y + 1.0f32, 16.0f32, 16.0f32))
+        if l.count > 0u64 {
+            let text: str = amount_brief(live.stuff_of(l.item), l.count)
+            ui_mark(text, r.x + 17.5f32 - ink_width(text, digits), r.y + 18.0f32 - 8.0f32 * digits, digits, UI_TEXT)
+        }
+        if l.craft && !asking {
+            ui_mark("+", r.x + 1.0f32, r.y, 1.0f32, UI_OK)
+        }
+    }
+    live.middle = middle && !live.prev_middle
+    live.prev_middle = middle
+
+    if live.stock.nothing {
+        let why: str = if state == NONE {
+            live.screen_fault()
+        } else if query.len() > 0u64 {
+            "Nothing goes with this search."
+        } else if asking {
+            "Nothing can be crafted here yet. Write patterns and put them into a Pattern Provider."
+        } else if live.liking().sorts != Sorts.Both || live.liking().show != Show.Both || !views.is_empty() {
+            "The buttons and View Cells leave nothing to show."
+        } else {
+            "Nothing is stored in this network."
+        }
+        let _: f32 = ui_paragraph("${id}.none", why, x + 6.0f32, top + 6.0f32, LIST_W - 12.0f32, moving, if state == NONE { UI_BAD } else { UI_DIM })
+    }
+    if out.over && out.line.item != 0u64 && live.hand.is_empty() {
+        live.item_tip("${id}.tip", out.line.item, live.line_notes(out.line, from, state))
+    }
+    out
+}
+
+/// Says what something beside the Terminal is, over the Terminal: from `x` to the right, or with
+/// `ends` up to there. Marrow's own tooltips keep clear of the Terminal, and so end up far away.
+priv fn ui_side_tip(s: str, x: f32, y: f32, ends: bool) needs { marrow.Ui } {
+    let lines: Vec<str> = s.split("\n")
+    let w: f32 = 0.0f32
+    for line in lines {
+        w = w.max(ui_text_w(line))
+    }
+    let left: f32 = if ends { x - w - 8.0f32 } else { x }
+    marrow.Ui.push_layer(marrow.UiLayer.Tooltip)
+    marrow.Ui.surface(marrow.rect(left, y, w + 8.0f32, lines.len().to_f32() * UI_ROW + 6.0f32), ui_fill(0x100010F5u32, 0x3B1180FFu32))
+    for i in 0u64..lines.len() {
+        ui_text("bloodnet.side.${i}", lines[i], left + 4.0f32, y + 4.0f32 + i.to_f32() * UI_ROW, if i == 0u64 { UI_TEXT } else { UI_DIM })
+    }
+    marrow.Ui.pop_layer()
+}
+
+/// A button that is only a sign. Returns whether it was clicked, and whether with the right button.
+pub fn ui_knob(px: Pixels, th: kit_vanilla.VanillaTheme, id: str, label: str, glyph: u64, r: marrow.Rect) -> Option<bool> needs { marrow.Ui } {
+    ui_knob_in(px, th, id, label, glyph, r, UI_TEXT)
+}
+
+/// The same with the sign in the colour `rgba`.
+pub fn ui_knob_in(px: Pixels, th: kit_vanilla.VanillaTheme, id: str, label: str, glyph: u64, r: marrow.Rect, rgba: u32) -> Option<bool> needs { marrow.Ui } {
+    let hit: marrow.Interaction = marrow.Ui.sense(id, marrow.UiRole.Button, label, r)
+    let _: bool = kit_vanilla.mc_button_sdk(th, "", "", true, r)
+    let size: u64 = if r.w >= 16.0f32 { 12u64 } else { 8u64 }
+    let gap: f32 = (r.w - size.to_f32()) * 0.5f32
+    ink_sign(px, glyph, r.x + gap, r.y + gap, size, rgba)
+    if hit.hovered {
+        marrow.Ui.capture_mouse()
+        // Where the window ends too soon, the words go on the other side.
+        let (vw, _): (f32, f32) = marrow.Ui.viewport()
+        if r.x + r.w + 11.0f32 + ui_text_w(label) > vw {
+            ui_side_tip(label, r.x - 3.0f32, r.y, true)
+        } else {
+            ui_side_tip(label, r.x + r.w + 3.0f32, r.y, false)
+        }
+    }
+    if hit.clicked || hit.right_clicked { .Some(hit.right_clicked) } else { .None }
+}
+
+/// The buttons that say how the list is to look: beside the Terminal at `x`, `y`, or with `flat`
+/// small and beside each other from there. `rows` are the least and the most rows that fit; without them it is a list
+/// that is only there to pick from, with fewer buttons.
+pub fn draw_knobs(mut live: Live, th: kit_vanilla.VanillaTheme, x: f32, y: f32, flat: bool, rows: Option<(u64, u64)>) needs { marrow.Ui } {
+    let px: Pixels = live.analyser.pixels.clone()
+    let h: Habit = live.liking()
+    let spot: Vec<marrow.Rect> = [if flat { marrow.rect(x + i.to_f32() * 13.0f32, y, 12.0f32, 12.0f32) } else { side_spot(x, y, i) } for i in 0u64..7u64]
+    let (glyph, by): (u64, str) = match h.sort {
+        .Amount => (GLYPH_SORT_AMOUNT, "amount"),
+        .Name => (GLYPH_SORT_NAME, "name"),
+        .Mod => (GLYPH_SORT_MOD, "mod"),
+    }
+    if ui_knob(px, th, "bloodnet.knob.sort", "Sorted by ${by}", glyph, spot[0u64]) is .Some(back) {
+        h.sort = h.sort.next(back)
+    }
+    let way: str = match h.sort {
+        .Amount => if h.turned { "Least first" } else { "Most first" },
+        _ => if h.turned { "Z to A" } else { "A to Z" },
+    }
+    if ui_knob(px, th, "bloodnet.knob.way", way, if h.turned { GLYPH_ARROW_UP } else { GLYPH_ARROW_DOWN }, spot[1u64]) is .Some(_) {
+        h.turned = !h.turned
+    }
+    let (kinds, both): (u64, str) = match h.sorts {
+        .Both => (GLYPH_CUBE_OR_DROP, "Items and fluids"),
+        .Items => (GLYPH_CUBE, "Only items"),
+        .Fluids => (GLYPH_DROP, "Only fluids"),
+    }
+    if ui_knob(px, th, "bloodnet.knob.kinds", both, kinds, spot[2u64]) is .Some(back) {
+        h.sorts = h.sorts.next(back)
+    }
+    if rows is .Some(fit) {
+        let (what, shows): (u64, str) = match h.show {
+            .Both => (GLYPH_CHEST_OR_GRID, "Stored and craftable"),
+            .Stored => (GLYPH_CHEST, "Only stored"),
+            .Craftable => (GLYPH_CRAFT_GRID, "Only craftable"),
+        }
+        if ui_knob(px, th, "bloodnet.knob.show", shows, what, spot[3u64]) is .Some(back) {
+            h.show = h.show.next(back)
+        }
+        if ui_knob(px, th, "bloodnet.knob.height", "Height: ${h.tall.rows(fit.0, fit.1)} rows", GLYPH_HEIGHT, spot[4u64]) is .Some(back) {
+            h.tall = h.tall.next(back, fit.0, fit.1)
+        }
+        let label: str = if live.sweeping { "Storing.." } else { "Store all\nyour inventory, but not the hotbar" }
+        if ui_knob_in(px, th, "bloodnet.store_all", label, GLYPH_INTAKE, spot[5u64], if live.sweeping { UI_DIM } else { UI_TEXT }) is .Some(_) {
+            live.sweeping = true
+        }
+        if ui_knob(px, th, "bloodnet.knob.options", "Settings", GLYPH_GEAR, spot[6u64]) is .Some(_) {
+            live.go_to(Screen.Options)
+        }
+    }
+    live.like(h)
+}
+
+/// The buttons at the top right corner of the Terminal at `ox`, `oy`: what is being crafted on
+/// network `state`, and the pages beside the list.
+priv fn draw_corner(mut live: Live, th: kit_vanilla.VanillaTheme, ox: f32, oy: f32, state: u64) needs { marrow.Ui } {
+    let px: Pixels = live.analyser.pixels.clone()
+    let spot: marrow.Rect = marrow.rect(ox + 176.0f32, oy + 1.0f32, KNOB, KNOB)
+    let cpus: Vec<u64> = live.grid.crafts.cpus_of(state)
+    let busy: Vec<u64> = [c for c in cpus if live.grid.crafts.cpus[c].busy]
+    let jobs: str = if cpus.is_empty() {
+        "No crafting CPU"
+    } else if busy.is_empty() {
+        "No crafting jobs"
+    } else {
+        "Crafting jobs: ${busy.len()}"
+    }
+    let open: bool = ui_knob(px, th, "bloodnet.knob.jobs", jobs, GLYPH_HAMMER, spot) is .Some(_)
+    if !busy.is_empty() {
+        // How many there are, on the corner of the button.
+        let text: str = "${busy.len()}"
+        let digits: f32 = px.digits()
+        ui_mark(text, spot.x + KNOB + 1.0f32 - ink_width(text, digits), spot.y + KNOB - 7.0f32 * digits, digits, UI_OK)
+    }
+    if open && !cpus.is_empty() {
+        live.craft.shown = live.grid.crafts.cpus[if busy.is_empty() { cpus[0u64] } else { busy[0u64] }].low
+        live.go_to(Screen.Cpu)
+    }
+    let pages: [(u32, str, u64); 3] = [(PAGE_HISTORY, "History", GLYPH_MONITOR), (PAGE_PLAN, "Storage plan", GLYPH_CRAFT_STORAGE), (PAGE_NETWORK, "Network", GLYPH_TREE)]
+    for i in 0u64..3u64 {
+        let (page, label, glyph): (u32, str, u64) = pages[i]
+        if ui_knob(px, th, "bloodnet.tab.${page}", label, glyph, marrow.rect(ox + BOARD_HEAD_W + 2.0f32, oy + 1.0f32 + i.to_f32() * KNOB_STEP, KNOB, KNOB)) is .Some(_) {
+            live.tab = page
+        }
+    }
+}
+
+/// The View Cells in `place`, in a column with its top left corner at `x`, `y`.
+priv fn draw_view_cells(mut live: Live, place: ViewPlace, x: f32, y: f32) needs { marrow.Ui } {
+    let px: Pixels = live.analyser.pixels.clone()
+    let slots: Vec<u64> = live.grid.view_slots(place)
+    marrow.Ui.surface(marrow.rect(x, y, SIDE_W, VIEW_SLOTS.to_f32() * CELL + 4.0f32), ui_fill(INK_PANEL, UI_LINE))
+    for i in 0u64..slots.len() {
+        let r: marrow.Rect = marrow.rect(x + 2.0f32, y + 2.0f32 + i.to_f32() * CELL, CELL, CELL)
+        let id: u64 = slots[i]
+        let at: u64 = live.grid.cell_of.lookup(id) ?? NONE
+        let label: str = if at == NONE { "Empty View Cell slot" } else { "View Cell" }
+        let hit: marrow.Interaction = marrow.Ui.sense("bloodnet.view.${i}", marrow.UiRole.Button, label, r)
+        marrow.Ui.surface(r, ui_fill(UI_WELL, UI_LINE))
+        if hit.hovered {
+            marrow.Ui.capture_mouse()
+            ui_rect(r.x + 1.0f32, r.y + 1.0f32, r.w - 2.0f32, r.h - 2.0f32, 0xFFFFFF28u32)
+        }
+        if at == NONE {
+            ink_sign(px, GLYPH_EYE, r.x + (r.w - 8.0f32) * 0.5f32, r.y + (r.h - 8.0f32) * 0.5f32, 8u64, UI_LINE)
+        } else {
+            marrow.Ui.item("bloodnet.view.${i}.item", ui_item(live.grid.cells[at].item(), 1u64), marrow.rect(r.x + 1.0f32, r.y + 1.0f32, r.w - 2.0f32, r.h - 2.0f32))
+        }
+        if hit.hovered && live.hand.is_empty() {
+            let what: str = if at == NONE { "A View Cell here\nnarrows the list down" } else { "View Cell\n${join_text(live.grid.cells[at].lines(), "\n")}\nClick to take it out" }
+            ui_side_tip(what, x - 2.0f32, r.y, true)
+        }
+        if !hit.clicked && !hit.right_clicked {
+            continue
+        }
+        if live.hand.from is .Slot { ui } {
+            ask(mut live, ACT_VIEW_IN, ui)
+        } else if at != NONE && live.hand.is_empty() {
+            ask(mut live, ACT_VIEW_OUT, i)
+        }
+    }
+}
+
+/// The stack at the mouse pointer.
+priv fn draw_hand(live: Live) needs { marrow.Ui, marrow.Input } {
+    if live.hand.is_empty() {
+        return
+    }
+    let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
+    marrow.Ui.push_layer(marrow.UiLayer.Drag)
+    let shown: marrow.ItemView = if live.hand.count > 1u64 { live.grid.show(live.hand.item, live.hand.count) } else { live.icon(live.hand.item) }
+    marrow.Ui.item("bloodnet.hand", shown, marrow.rect(mx - 8.0f32, my - 8.0f32, 16.0f32, 16.0f32))
+    marrow.Ui.pop_layer()
+}
+
+/// The player's inventory, without what they have in hand.
+priv fn Live.inv_less_hand(live: Live) -> Vec<marrow.ItemView> {
+    let inv: Vec<Held> = live.inv.clone()
+    if live.hand.from is .Slot { ui } {
+        if ui < inv.len() && inv[ui].item == live.hand.item {
+            inv[ui].count = minus(inv[ui].count, live.hand.count)
+            if inv[ui].count == 0u64 {
+                inv[ui].item = 0u64
+            }
+        }
+    }
+    live.show_slots(inv)
+}
+
+/// Sends a click on the list on its way.
+priv fn Live.poke(mut live: Live, p: Poke, from: PickFrom) {
+    let item: u64 = p.line.item
+    if item != 0u64 && (p.left || p.right) {
+        live.picked = item
+    }
+    if live.hand.is_empty() && item != 0u64 && p.line.craft {
+        // On the Pattern Encoding Terminal a click picks it up for the squares.
+        let absent: bool = p.line.count == 0u64 && from != PickFrom.Anything
+        if p.middle || (absent && (p.left || p.right)) {
+            live.ask_for(item)
+            return
+        }
+    }
+    if !p.left && !p.right {
+        return
+    }
+    if live.hand.is_empty() {
+        if item == 0u64 {
+            return
+        }
+        if from == PickFrom.Anything && p.left && !live.shift && live.stuff_of(item) == Stuff.Fluids {
+            // For the squares of a pattern. A right-click still fills a bucket.
+            live.hand = Hand { from: Source.Nowhere, item, count: 0u64, aux: 0u64 }
+            return
+        }
+        if live.shift && p.left && p.line.count > 0u64 && live.stuff_of(item) == Stuff.Items {
+            live.actions.push(UiAction { kind: ACT_WITHDRAW, slot: 0u64, item, one: false, left: 0u64, age: 0u64 })
+            return
+        }
+    }
+    live.actions.push(UiAction { kind: ACT_LIST, slot: 0u64, item, one: p.right, left: if live.shift { 1u64 } else { 0u64 }, age: 0u64 })
+}
+
+/// Sends a click on inventory slot `ui` on its way.
+priv fn Live.poke_slot(mut live: Live, ui: u64, act: marrow.SlotAction) {
+    let held: Held = live.inv[ui]
+    let one: bool = act is .PickupHalf
+    if (act is .QuickMove) || (one && live.shift && live.hand.is_empty()) {
+        if held.item == id_of(VIEW_CELL_PATH) && !one {
+            ask(mut live, ACT_VIEW_IN, ui)
+        } else if one || !live.shift_card(ui) {
+            live.actions.push(UiAction { kind: ACT_DEPOSIT, slot: ui, item: 0u64, one, left: 0u64, age: 0u64 })
+        }
+        return
+    }
+    if live.screen == Screen.PatternDesk && live.hand.is_empty() {
+        if live.grid.crafts.book.of_stack(held) is .Some(at) {
+            // A written pattern: show what is on it.
+            let p: Pattern = live.grid.crafts.book.all[at].clone()
+            live.craft.show_pattern(p)
+            return
+        }
+    }
+    live.actions.push(UiAction { kind: ACT_SLOT, slot: ui, item: 0u64, one, left: 0u64, age: 0u64 })
+}
+
+/// How wide a screen with two halves is: less in a window that would cut it off.
+pub fn board_w() -> f32 needs { marrow.Ui } {
+    marrow.Ui.viewport().0.clamp(320.0f32, BOARD_W)
+}
+
+/// Where the right half of a screen `w` wide at `ox` starts, and how wide it is.
+pub fn right_half(ox: f32, w: f32) -> (f32, f32) {
+    if w < BOARD_W { (ox + 181.0f32, w - 187.0f32) } else { (ox + 184.0f32, w - 192.0f32) }
+}
+
+/// How many rows of a list fit on a Terminal that is `foot` high below them, on a screen `vh` high.
+pub fn board_fit(vh: f32, foot: f32) -> u64 {
+    ((vh - BOARD_TOP - foot - BOARD_GAP) / CELL).max(0.0f32).to_u64()
+}
+
+/// Where the button `i` from the top goes in the column beside a Terminal at `ox`, `oy`.
+pub fn side_spot(ox: f32, oy: f32, i: u64) -> marrow.Rect {
+    marrow.rect(ox - KNOB - 3.0f32, oy + 1.0f32 + i.to_f32() * KNOB_STEP, KNOB, KNOB)
+}
+
+/// Draws what all Terminals have in common, under the name `title`, and passes on what is clicked
+/// there. `foot` is its height below the list: `BOARD_PLAIN` for the player's inventory, and
+/// `BOARD_SQUARES` for that and something above it.
+pub fn draw_terminal(mut live: Live, th: kit_vanilla.VanillaTheme, id: str, title: str, foot: f32, state: u64, from: PickFrom) -> TerminalView needs { marrow.Ui, marrow.Input } {
+    let min_rows: u64 = if foot > BOARD_PLAIN { 2u64 } else { 3u64 }
+    let fit: u64 = most(board_fit(marrow.Ui.viewport().1, foot), min_rows)
+    let rows: u64 = live.liking().tall.rows(min_rows, fit)
+    let head: f32 = BOARD_TOP + rows.to_f32() * CELL
+    let h: f32 = head + foot
+    let (ox, oy): (f32, f32) = ui_board(th, id, title, head + 7.0f32, h)
+    let x: f32 = ox + GAME_SLOTS
+    let spot: ListSpot = ListSpot { x, y: oy + BOARD_TOP, search: marrow.rect(ox + 80.0f32, oy + 3.0f32, 89.0f32, 12.0f32), bar: ox + 175.0f32, bar_w: 12.0f32 }
+    let p: Poke = draw_list(mut live, th, spot, rows, state, from, 0u64)
+    let (slot, act): (i32, marrow.SlotAction) = kit_vanilla.mc_player_inventory_sdk(th, x, oy + h - 96.0f32, live.inv_less_hand())
+    if slot >= 0i32 && !(act is .None) && slot.to_u64() < live.inv.len() {
+        let ui: u64 = slot.to_u64()
+        if act is .PickupAll | .PickupHalf && live.can_join(ui) {
+            // What is in hand goes down when the button goes up: until then more slots can join.
+            live.stroke = Stroke { slots: 1u64 << ui, right: act is .PickupHalf, squares: false }
+        } else {
+            live.poke_slot(ui, act)
+        }
+    }
+    live.follow_stroke(x, oy + h - 85.0f32)
+    draw_corner(mut live, th, ox, oy, state)
+    let views: ViewPlace = live.view_place()
+    if views != ViewPlace.Nowhere {
+        draw_view_cells(mut live, views, ox + BOARD_HEAD_W + 1.0f32, oy + 3.0f32 * KNOB_STEP + 3.0f32)
+    }
+    if live.card_place(NONE) is .Handset { at } {
+        // Its cards, below the View Cells.
+        let cy: f32 = oy + 3.0f32 * KNOB_STEP + 5.0f32 + VIEW_SLOTS.to_f32() * CELL + 4.0f32
+        marrow.Ui.surface(marrow.rect(ox + BOARD_HEAD_W + 1.0f32, cy, SIDE_W, 2.0f32 * CELL + 4.0f32), ui_fill(INK_PANEL, UI_LINE))
+        draw_card_slots(mut live, CardPlace.Handset { at }, ox + BOARD_HEAD_W + 3.0f32, cy + 2.0f32, CELL, false)
+    }
+    draw_hand(live)
+    if p.over {
+        live.poke(p, from)
+    }
+    draw_knobs(mut live, th, ox, oy, false, .Some((min_rows, fit)))
+    TerminalView { x: ox, mid: oy + head, foot: oy + h }
+}

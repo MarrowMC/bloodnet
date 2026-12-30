@@ -1,0 +1,53 @@
+namespace bloodnet
+
+priv const C_IRON: u64 = 11u64
+priv const C_COBBLE: u64 = 22u64
+
+test "cells hold what AE2's hold: one type to the brim, or 63 types at half" {
+    let sizes: Vec<u64> = [8128u64, 32512u64, 130048u64, 520192u64, 2080768u64]
+    for t in 0u8..CELL_TIERS {
+        let c: Cell = Cell.new(1u64, t, Stuff.Items)
+        assert c.room(C_IRON) == sizes[t.to_u64()]
+        for i in 0u64..63u64 {
+            assert c.insert(1000u64 + i, 1u64) == 1u64
+        }
+        assert c.insert(5000u64, 1u64) == 0u64
+        assert c.light() == CellLight.TypesFull
+        assert c.room(1000u64) + 63u64 == sizes[t.to_u64()] / 127u64 * 65u64
+    }
+    assert Cell.new(1u64, 4u8, Stuff.Items).bytes() == 262144u64
+    assert cell_path(4u8, Stuff.Items) == "item_cell_256k"
+    assert cell_path(0u8, Stuff.Fluids) == "fluid_cell_1k"
+}
+
+test "a full cell turns the rest away and gives everything back" {
+    let c: Cell = Cell.new(1u64, 0u8, Stuff.Items)
+    assert c.light() == CellLight.Empty && c.is_blank()
+    assert c.insert(C_IRON, 9000u64) == 8128u64
+    assert c.light() == CellLight.Full
+    assert c.used() == 1024u64
+    assert c.insert(C_COBBLE, 1u64) == 0u64
+    assert c.extract(C_IRON, 100u64) == 100u64
+    assert c.light() == CellLight.Some
+    // A second type costs 8 bytes before its first item.
+    assert c.room(C_COBBLE) == 36u64
+    assert c.insert(C_COBBLE, 40u64) == 36u64
+    assert c.extract(C_IRON, 99999u64) == 8028u64
+    assert c.count(C_IRON) == 0u64 && c.count(C_COBBLE) == 36u64
+    assert c.stacks.len() == 1u64
+    assert c.extract(C_COBBLE, 36u64) == 36u64
+    assert c.is_blank()
+}
+
+test "a cell set to items takes only those, or everything else" {
+    let c: Cell = Cell.new(1u64, 0u8, Stuff.Items)
+    c.program = Program.of_items([C_IRON])
+    assert c.insert(C_COBBLE, 5u64) == 0u64
+    assert c.insert(C_IRON, 5u64) == 5u64
+    assert c.prefers(C_IRON)
+    c.deny = true
+    assert c.insert(C_COBBLE, 5u64) == 5u64
+    assert c.insert(C_IRON, 5u64) == 0u64
+    // What is already inside can always be taken out.
+    assert c.extract(C_IRON, 5u64) == 5u64
+}

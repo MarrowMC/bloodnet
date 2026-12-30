@@ -1,0 +1,619 @@
+namespace bloodnet
+
+priv const LIVE_TAG: u64 = 0x424C_4F4F_444E_4554u64
+priv const LIVE_GEN: u64 = 1u64
+/// Key of bloodnet's world save: "BNETSAV2". Worlds from before stock moved into cells have
+/// theirs under "BNETSAV1", which is never touched.
+pub const SAVE_KEY: u64 = 0x424E_4554_5341_5632u64
+priv const SAVE_FIRST_READ: u64 = 65536u64
+priv const SAVE_MAX_BYTES: u64 = 16000000u64
+/// Ticks a message stays on screen.
+pub const TOAST_TICKS: u64 = 100u64
+/// Ticks between writes of a changed world.
+pub const SAVE_EVERY_TICKS: u64 = 100u64
+
+/// Which bloodnet screen is open.
+@derive(Copy, Eq)
+pub enum Screen {
+    /// No screen.
+    Closed,
+    /// A Console: stock, storage plan, network.
+    Console,
+    /// A Monitor: its dashboard.
+    Monitor,
+    /// An Import or Export Bus: what it moves.
+    Valve,
+    /// Set up a Storage Bus.
+    Depot,
+    /// An Interface.
+    Shelf,
+    /// Any block: its route and its network's health.
+    Info,
+    /// A Generator: its fuel.
+    Burner,
+    /// A Creative Energy Source: the type of power and how much.
+    Source,
+    /// A block of a crafting CPU: its job.
+    Cpu,
+    /// A Pattern Provider: its patterns.
+    Provider,
+    /// Asking for something to be crafted.
+    Request,
+    /// The Pattern Encoding Terminal.
+    PatternDesk,
+    /// The Pattern Access Terminal.
+    PatternIndex,
+    /// The Crafting Terminal's grid.
+    CraftDesk,
+    /// The network analyser, opened with the Network Tool.
+    Analyser,
+    /// A Drive: its cells and its priority.
+    Drive,
+    /// An IO Port: the cells in it and what it does with them.
+    Port,
+    /// A Cell Workbench: the cell on it.
+    Bench,
+    /// The settings window of a Terminal.
+    Options,
+    /// A Wireless Access Point: its boosters and its range.
+    AccessPoint,
+    /// A Spatial IO Port: its cell, and what to do with it.
+    SpatialPort,
+    /// A Level Emitter or an Energy Level Emitter: what it goes by.
+    Emitter,
+    /// An Assembler: what it crafts, and its cards.
+    Assembler,
+    /// A fabrication line: its masks, what is in it and what it makes.
+    Line,
+    /// A Mask Writer.
+    Writer,
+}
+
+/// One slot of the player's inventory as the screens last saw it.
+@derive(Copy, Eq)
+pub struct Held {
+    pub item: u64
+    pub count: u64
+    /// Marrow's number for the data on the stack, where `item` does not stand for that already.
+    /// `Grid.held` leaves it on what bloodnet has a record for, and on what cannot be stored.
+    pub aux: u64
+}
+
+/// Something the player asked for on a screen that touches the world. Screens are drawn from
+/// the render thread; these wait for the next server tick, where the world may be changed.
+@derive(Copy)
+pub struct UiAction {
+    pub kind: u8
+    /// Inventory slot in screen order, for deposits.
+    pub slot: u64
+    /// Item, for withdrawals.
+    pub item: u64
+    /// One item instead of a whole stack.
+    pub one: bool
+    /// Items still to move, for withdrawals.
+    pub left: u64
+    /// Ticks this has been going on. A stack can take several ticks on a narrow link.
+    pub age: u64
+}
+
+/// Ticks a click keeps trying before it gives up on a busy link.
+pub const ACTION_TICKS_MAX: u64 = 60u64
+
+/// `UiAction.kind`: move a stack from the player's inventory into the network.
+pub const ACT_DEPOSIT: u8 = 1u8
+/// `UiAction.kind`: move a stack from the network into the player's inventory.
+pub const ACT_WITHDRAW: u8 = 2u8
+/// `UiAction.kind`: move fuel from the player's inventory into a Generator.
+pub const ACT_FUEL: u8 = 3u8
+/// `UiAction.kind`: hand the fuel in a Generator back to the player.
+pub const ACT_UNFUEL: u8 = 4u8
+
+/// Everything bloodnet keeps in memory between hook calls.
+pub struct Live {
+    pub tag: u64
+    pub generation: u64
+    pub grid: Grid
+    /// True once the save of the current world was read, or found absent.
+    pub hydrated: bool
+    /// True when the save could not be read. The stored save is then never overwritten.
+    pub save_broken: bool
+    /// True when the world changed since the last write.
+    pub dirty: bool
+    pub last_save_tick: u64
+    pub names: Names
+    pub names_ready: bool
+    pub catalog: Catalog
+    pub screen: Screen
+    /// The block the open screen belongs to.
+    pub screen_pos: Pos
+    pub screen_player: u32
+    /// True once the game reported the screen as open; after that, "not open" means it was closed.
+    pub host_open: bool
+    /// The game's number for the open screen; 0 when it has none.
+    pub host_id: u32
+    /// A right-click is waiting to open a screen on the next tick.
+    pub want_open: bool
+    pub want_pos: Pos
+    pub want_player: u32
+    pub want_tick: u64
+    /// The item the click was made with.
+    pub want_item: u64
+    /// Open the network analyser whatever the block is.
+    pub want_info: bool
+    /// What the click on a Conversion Monitor asks to have crafted, or 0.
+    pub want_craft: u64
+    pub want_close: bool
+    /// Selected tab of the Console screen.
+    pub tab: u32
+    /// Text in the search box of the Terminals.
+    pub query: str
+    /// Item picked in the storage plan.
+    pub picked: u64
+    /// Widget picked in the dashboard editor.
+    pub picked_widget: u64
+    /// Filter slot picked on the bus screen, or `NONE`.
+    pub bus_slot: u64
+    /// The amount as it stands on the screen of a Level Emitter.
+    pub level_text: str
+    pub prev_esc: bool
+    /// The cursor is in a text field of the open screen.
+    pub writing: bool
+    pub shift: bool
+    /// The player's 36 inventory slots in screen order: main rows first, then the hotbar.
+    pub inv: Vec<Held>
+    pub actions: Vec<UiAction>
+    /// True while "store all" is still working through the inventory.
+    pub sweeping: bool
+    /// The list on the open screen.
+    pub stock: StockList
+    /// The stack at the mouse pointer.
+    pub hand: Hand
+    /// The player's choices for the list, as an index in `Grid.habits`.
+    pub habit: u64
+    /// Words about crafting jobs that are on the screen or wait for a place there.
+    pub notices: Vec<Notice>
+    /// The search box of the open screen still has to get the cursor.
+    pub focus: bool
+    /// The middle mouse button was down when the last frame was drawn.
+    pub prev_middle: bool
+    /// It went down in this frame.
+    pub middle: bool
+    /// What the stack at the mouse pointer is being drawn over.
+    pub stroke: Stroke
+    pub toast: str
+    pub toast_until: u64
+    /// Monitor whose dashboard is pinned to the HUD, if `pinned` is true.
+    pub pin_pos: Pos
+    pub pinned: bool
+    /// The game's state numbers for blocks that grow parts.
+    pub shapes: Shapes
+    /// The search for blocks whose parts are not in the world's save.
+    pub mending: Mending
+    /// How many ticks the game has been asked for the numbers in `shapes`.
+    pub asked: u32
+    /// Places where a block came or went; the blocks around them may need new parts.
+    pub touched: Vec<Pos>
+    /// Places whose blocks get their parts written again whether they changed or not.
+    pub repaint: Vec<Pos>
+    /// True once the blocks near the player had their parts written after this world loaded.
+    pub painted: bool
+    /// Blocks to write as they are: one that hangs on the face that was clicked, or the air a
+    /// Hub leaves behind.
+    pub hung: Vec<Reshape>
+    /// What came off cables since the last tick.
+    pub drops: Vec<Drop>
+    /// What commands did to blocks of ours.
+    pub replaced: Replaced
+    /// The last click with a part in hand, until the game reports what became of it.
+    pub tap: Option<Tap>
+    /// The meshes that parts are drawn with.
+    pub skins: Skins
+    /// The monitors near the player with what is on their faces.
+    pub dials: Vec<Face>
+    /// The last right-click of each player on a monitor.
+    pub pushes: Map<u32, Push>
+    /// The same for Crafting Monitors.
+    pub job_screens: JobScreens
+    /// What each player's Memory Card holds.
+    pub cards: Vec<LinkCard>
+    /// What the game was told about the looks of facades.
+    pub cladding: Cladding
+    /// How far the mouse wheel turned since the last frame was drawn. The game asks for the
+    /// mouse after a frame's screens are drawn, and Marrow forgets the wheel before the next
+    /// one, so a screen never sees it unless `.Input` keeps it here.
+    pub wheel: f32
+    /// Places where a block that takes in power was removed; its power port is still to be closed.
+    pub unwire: Vec<Pos>
+    /// The game's recipes, for writing patterns.
+    pub cookbook: Cookbook
+    /// What the autocrafting screens remember.
+    pub craft: CraftUi
+    /// The analyser's copy of the network it shows, and what it remembers.
+    pub scan: Scan
+    pub analyser: Analyser
+    pub overlay: Overlay
+    /// What it is drawn with; kept from frame to frame so that nothing is made anew.
+    pub brushes: Paint
+    /// Id of the used storage cell in the player's hand, or 0.
+    pub hand_cell: u64
+    /// Drives that were clicked and whose front is to be looked up; `state` counts the ticks waited.
+    pub fronts: Vec<Reshape>
+    /// What the mod draws in the world with.
+    pub racks: Racks
+    pub rooms: Rooms
+    pub bench: Bench
+    pub art: LineArt
+    /// What wireless access keeps in mind between ticks.
+    pub reach: ReachLive
+    /// The blocks that give redstone as far as the game knows, with one bit for each face.
+    pub lit: Map<Pos, u8>
+}
+
+priv enum LiveClaim {
+    Ready { handle: u64, persisted: bool, slot: Live },
+    Busy,
+    Missing,
+}
+
+/// The result of asking for bloodnet's state.
+pub enum LiveAcquire {
+    /// The state, to be handed back with `live_release`.
+    Ready { handle: u64, persisted: bool, slot: Live },
+    /// Another hook holds it right now.
+    Busy,
+}
+
+pub fn live_fresh() -> Live {
+    let origin: Pos = Pos.at(0i32, 0i32, 0i32, 0i32)
+    Live {
+        tag: LIVE_TAG
+        generation: LIVE_GEN
+        grid: Grid.new()
+        hydrated: false
+        save_broken: false
+        dirty: false
+        last_save_tick: 0u64
+        names: Names.empty()
+        names_ready: false
+        catalog: Catalog.empty()
+        screen: Screen.Closed
+        screen_pos: origin
+        screen_player: 0u32
+        host_open: false
+        host_id: 0u32
+        want_open: false
+        want_pos: origin
+        want_player: 0u32
+        want_tick: 0u64
+        want_item: 0u64
+        want_info: false
+        want_craft: 0u64
+        want_close: false
+        tab: 0u32
+        query: ""
+        picked: 0u64
+        picked_widget: 0u64
+        bus_slot: NONE
+        level_text: ""
+        prev_esc: false
+        writing: false
+        shift: false
+        inv: Vec.new<Held>()
+        actions: Vec.new<UiAction>()
+        sweeping: false
+        stock: StockList.new()
+        hand: Hand.empty()
+        habit: 0u64
+        notices: Vec.new<Notice>()
+        focus: false
+        prev_middle: false
+        middle: false
+        stroke: Stroke.none()
+        toast: ""
+        toast_until: 0u64
+        pin_pos: origin
+        pinned: false
+        shapes: Shapes.unasked()
+        mending: Mending.new()
+        asked: 0u32
+        touched: Vec.new<Pos>()
+        repaint: Vec.new<Pos>()
+        painted: false
+        hung: Vec.new<Reshape>()
+        drops: Vec.new<Drop>()
+        replaced: Replaced.new()
+        tap: .None
+        skins: Skins.new()
+        dials: Vec.new<Face>()
+        pushes: Map.new<u32, Push>()
+        job_screens: JobScreens.new()
+        cards: Vec.new<LinkCard>()
+        cladding: Cladding.new()
+        wheel: 0.0f32
+        unwire: Vec.new<Pos>()
+        cookbook: Cookbook.new()
+        craft: CraftUi.new()
+        scan: Scan.new()
+        analyser: Analyser.new()
+        overlay: Overlay.new(), brushes: Paint.new()
+        hand_cell: 0u64
+        fronts: Vec.new<Reshape>()
+        racks: Racks.new()
+        rooms: Rooms.new()
+        bench: Bench.new()
+        art: LineArt.new()
+        reach: ReachLive.new()
+        lit: Map.new<Pos, u8>()
+    }
+}
+
+priv fn live_claim_existing() -> LiveClaim needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return .Missing
+    }
+    match std.hot.try_box_claim<Live>(h) {
+        .Claimed { value } => {
+            if value.tag == LIVE_TAG && value.generation == LIVE_GEN {
+                .Ready { handle: h, persisted: true, slot: move value }
+            } else {
+                let _: Option<Live> = std.hot.try_box_put<Live>(h, move value)
+                let _: bool = std.hot.try_box_drop<Live>(h)
+                marrow.Core.state_handle_set(0u64)
+                .Missing
+            }
+        }
+        .Busy => .Busy,
+        .Invalid => {
+            marrow.Core.state_handle_set(0u64)
+            .Missing
+        }
+    }
+}
+
+/// Takes hold of bloodnet's state, creating it on first use.
+pub fn live_acquire() -> LiveAcquire needs { marrow.Core } {
+    match live_claim_existing() {
+        .Ready { handle, persisted, slot } => return .Ready { handle, persisted, slot: move slot },
+        .Busy => return .Busy,
+        .Missing => {},
+    }
+    let new_h: u64 = match std.hot.try_box_new_shared<Live>(live_fresh()) {
+        .Ok(val) => val,
+        .Err(err_box) => return .Ready { handle: 0u64, persisted: false, slot: move err_box },
+    }
+    marrow.Core.state_handle_set(new_h)
+    if marrow.Core.state_handle_get() != new_h {
+        let fallback: Live = std.hot.try_box_into_inner<Live>(new_h) ?? live_fresh()
+        return .Ready { handle: 0u64, persisted: false, slot: move fallback }
+    }
+    match std.hot.try_box_claim<Live>(new_h) {
+        .Claimed { value } => .Ready { handle: new_h, persisted: true, slot: move value },
+        .Busy => .Busy,
+        .Invalid => {
+            marrow.Core.state_handle_set(0u64)
+            .Ready { handle: 0u64, persisted: false, slot: live_fresh() }
+        }
+    }
+}
+
+/// Tries this many times to take the state before giving up on a hook call.
+priv const LIVE_WAIT_TRIES: u64 = 4000000u64
+
+/// Takes hold of bloodnet's state, waiting a moment if another thread has it. Screens are drawn
+/// on the render thread and the world runs on the server thread, so the two can meet here; a
+/// block event must not be lost to that.
+pub fn live_acquire_wait() -> LiveAcquire needs { marrow.Core } {
+    let tries: u64 = 0u64
+    while tries < LIVE_WAIT_TRIES {
+        match live_acquire() {
+            .Ready { handle, persisted, slot } => return .Ready { handle, persisted, slot: move slot },
+            .Busy => {},
+        }
+        tries = tries + 1u64
+    }
+    marrow.Core.log(marrow.LogLevel.Warn, "bloodnet: state stayed busy; one hook call was skipped")
+    .Busy
+}
+
+/// Hands the state back after a hook is done with it.
+pub fn live_release(handle: u64, persisted: bool, move slot: Live) {
+    if persisted && handle != 0u64 {
+        let _: Option<Live> = std.hot.try_box_put<Live>(handle, move slot)
+    }
+}
+
+/// Drops the state when the mod stops.
+pub fn live_drop() needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h != 0u64 {
+        let _: bool = std.hot.try_box_drop<Live>(h)
+        marrow.Core.state_handle_set(0u64)
+    }
+}
+
+/// Shows `text` on the HUD for a few seconds.
+pub fn Live.say(mut live: Live, text: str) {
+    live.toast = text.clone()
+    live.toast_until = live.grid.tick + TOAST_TICKS
+}
+
+/// True if a message was set in this very tick.
+pub fn Live.just_said(live: Live) -> bool {
+    live.toast.len() > 0u64 && live.toast_until == live.grid.tick + TOAST_TICKS
+}
+
+/// Forgets the open screen without telling the game.
+pub fn Live.close_local(mut live: Live) {
+    live.leave_terminal()
+    live.screen = Screen.Closed
+    live.host_open = false
+    live.host_id = 0u32
+    live.want_close = false
+    live.sweeping = false
+    live.actions.clear()
+    live.reach.handset = 0u64
+}
+
+/// How many ticks to wait for the game to know bloodnet's blocks before saying that it does not.
+priv const LEARN_TICKS: u32 = 200u32
+
+/// Asks the game for the numbers of bloodnet's blocks, until it has them.
+priv fn Live.learn_shapes(mut live: Live) needs { marrow.Core, marrow.WorldRead } {
+    if live.asked > LEARN_TICKS {
+        return
+    }
+    live.asked += 1u32
+    if state_starts() is .Some(starts) {
+        live.shapes = Shapes.starting_at(starts)
+        live.grid.settle_shapes(live.shapes)
+    } else if live.asked > LEARN_TICKS {
+        marrow.Core.log(marrow.LogLevel.Warn, "bloodnet: the game does not know all of bloodnet's blocks, so cables cannot change shape")
+    }
+}
+
+/// How far from the player blocks get their parts written when a world loads, in blocks.
+priv const REPAINT_REACH: i64 = 64i64
+
+/// Controllers, blocks of CPUs, machines of lines and Pattern Providers in the world that show something else than bloodnet
+/// believes, looked for once a second: their network may have started, stopped or broken while nobody was
+/// near enough for the change to reach them, and older versions had no such states.
+priv fn Live.check_shown(live: Live, mut changes: Vec<Reshape>) needs { marrow.WorldRead } {
+    for i in 0u64..live.grid.graph.nodes.len() {
+        let kind: Kind = live.grid.graph.nodes[i].kind
+        if !kind.has_mood() && kind != Kind.Provider {
+            continue
+        }
+        let state: u32 = live.grid.graph.nodes[i].shown
+        let .Some((first, last)) = live.shapes.reach_of(kind) else { continue }
+        if state < first || state > last {
+            continue
+        }
+        let pos: Pos = live.grid.graph.nodes[i].pos
+        let seen: u32 = marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)
+        if seen != state && seen >= first && seen <= last {
+            changes.push(Reshape { pos, state })
+        }
+    }
+}
+
+/// Gives every block around a change the parts that match what it now touches.
+pub fn Live.run_shapes(mut live: Live) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if live.shapes.off {
+        live.learn_shapes()
+    }
+    let changes: Vec<Reshape> = Vec.new<Reshape>()
+    if !live.painted && live.hydrated && !live.shapes.off {
+        // Wait for a player: the blocks around them are certain to be loaded.
+        let ids: [u32; 1] = [0u32; 1]
+        if marrow.WorldRead.player_list(mut ids) > 0u32 {
+            live.painted = true
+            let at: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+            for r in live.grid.repaint_near(live.shapes, marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID), at.x.floor().to_i32(), at.z.floor().to_i32(), REPAINT_REACH) {
+                changes.push(r)
+            }
+        }
+    }
+    if !live.shapes.off {
+        for pos in live.grid.crafts.restyle.clone() {
+            live.touched.push(pos)
+        }
+        for pos in live.grid.stale_moods(live.shapes) {
+            live.touched.push(pos)
+        }
+        if live.grid.tick % TICKS_PER_SECOND == 0u64 {
+            live.check_shown(mut changes)
+        }
+        for pos in live.touched {
+            for r in live.grid.reshape(live.shapes, pos, false) {
+                changes.push(r)
+            }
+        }
+        for pos in live.repaint {
+            for r in live.grid.reshape(live.shapes, pos, true) {
+                changes.push(r)
+            }
+        }
+    }
+    if !live.shapes.off {
+        for r in live.hung {
+            changes.push(r)
+        }
+    }
+    live.touched.clear()
+    live.grid.crafts.restyle.clear()
+    live.repaint.clear()
+    live.hung.clear()
+    for r in changes {
+        live.replaced.drawn.insert(r.pos)
+        marrow.WorldWrite.set_block(r.pos.dim, r.pos.x, r.pos.y, r.pos.z, r.state)
+    }
+}
+
+/// Reads the current world's save, once. A save that cannot be read is left untouched and
+/// bloodnet stops writing for this world, so a bad read can never wipe a good save.
+pub fn Live.hydrate(mut live: Live) needs { marrow.Core, marrow.Save } {
+    if live.hydrated {
+        return
+    }
+    live.hydrated = true
+    let tuning: Tuning = read_tuning()
+    live.grid.graph.tuning = tuning
+    let buf: Vec<u8> = Vec.filled<u8>(SAVE_FIRST_READ, 0u8)
+    let total: i64 = marrow.Save.load_blob(SAVE_KEY, mut buf.view_of_mut())
+    if total == -1i64 || total == 0i64 {
+        live.mending.on = true
+        return
+    }
+    if total < 0i64 {
+        live.save_broken = true
+        marrow.Core.log(marrow.LogLevel.Error, "bloodnet: could not read the world save (${total}); not saving this session")
+        return
+    }
+    let need: u64 = total.to_u64()
+    if need > SAVE_MAX_BYTES {
+        live.save_broken = true
+        marrow.Core.log(marrow.LogLevel.Error, "bloodnet: world save is too large (${need} bytes); not saving this session")
+        return
+    }
+    if need > buf.len() {
+        let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let got: i64 = marrow.Save.load_blob(SAVE_KEY, mut big.view_of_mut())
+        if got != total {
+            live.save_broken = true
+            marrow.Core.log(marrow.LogLevel.Error, "bloodnet: world save changed while reading; not saving this session")
+            return
+        }
+        buf = move big
+    }
+    match Grid.decode_with(buf.view_of()[0u64..need], tuning) {
+        .Some(grid) => {
+            marrow.Core.log(marrow.LogLevel.Info, "bloodnet: loaded ${grid.graph.nodes.len()} blocks in ${grid.graph.nets.len()} networks")
+            live.grid = move grid
+            live.grid.settle_shapes(live.shapes)
+        }
+        .None => {
+            live.save_broken = true
+            marrow.Core.log(marrow.LogLevel.Error, "bloodnet: world save is not readable by this version; not saving this session")
+        }
+    }
+}
+
+/// Writes the world if it changed. With `force`, writes now; otherwise at most every few seconds.
+pub fn Live.persist(mut live: Live, force: bool) needs { marrow.Core, marrow.Save } {
+    if !live.dirty || !live.hydrated || live.save_broken {
+        return
+    }
+    if !force && live.grid.tick < live.last_save_tick + SAVE_EVERY_TICKS {
+        return
+    }
+    let bytes: Vec<u8> = live.grid.encode()
+    if marrow.Save.save_blob(SAVE_KEY, bytes) {
+        marrow.Save.mark_dirty()
+        live.dirty = false
+        live.last_save_tick = live.grid.tick
+    } else {
+        marrow.Core.log(marrow.LogLevel.Warn, "bloodnet: the host did not accept the world save (${bytes.len()} bytes)")
+        live.last_save_tick = live.grid.tick
+    }
+}

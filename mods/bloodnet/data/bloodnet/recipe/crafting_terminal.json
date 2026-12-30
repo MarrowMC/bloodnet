@@ -1,0 +1,13 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "misc",
+  "ingredients": [
+    "bloodnet:console",
+    "minecraft:crafting_table",
+    "bloodnet:circuit_interface"
+  ],
+  "result": {
+    "id": "bloodnet:crafting_terminal",
+    "count": 1
+  }
+}

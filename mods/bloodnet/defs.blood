@@ -1,0 +1,366 @@
+namespace bloodnet
+
+/// Namespace of every bloodnet block and item.
+pub const MOD_ID: str = "bloodnet"
+/// Registry path of the plain decorative block, the Casing. See `build_bloodnet_mcnt_clot` for why it exists.
+pub const COVER_PATH: str = "cover"
+
+/// How a block changes shape, as `BlockLook.state` gives it.
+pub const LOOK_PLAIN: u8 = 0u8
+/// The block mounts on the face it was placed against and looks away from it, six ways.
+pub const LOOK_FACING: u8 = 1u8
+/// The block grows a part towards each side it is linked on.
+pub const LOOK_LINKS: u8 = 2u8
+/// The block turns its front to the player who places it, four ways.
+pub const LOOK_TURNED: u8 = 3u8
+/// The block joins blocks of its own kind on every side and shows how its network does.
+pub const LOOK_CORE: u8 = 4u8
+/// The block grows parts as one with `LOOK_LINKS` does, and shows which of its sides it works with.
+pub const LOOK_AIMED: u8 = 5u8
+/// Property of a `LOOK_AIMED` block: the one side it works with, or all of them. It sorts before the
+/// names of the sides.
+priv const AIM_PROP: str = "aim"
+/// The block joins the other blocks of its crafting CPU on every side and shows whether that runs.
+pub const LOOK_CPU: u8 = 6u8
+/// The block is a machine of a fabrication line: it turns its front to the player, joins the machines on its
+/// left and right, and shows whether the line runs.
+pub const LOOK_LINE: u8 = 7u8
+/// Its property for the side it looks out of. The two for the sides it is joined on are `left` and `right`, as
+/// seen from the front.
+priv const FRONT_PROP: str = "front"
+/// Property of a Controller, next to the game's own `active`, which makes a block give light: true
+/// while something is wrong with it.
+priv const ALARM_PROP: str = "alarm"
+
+priv fn bn_block_def(look: BlockLook) -> content.BlockDef {
+    // Only the Casing fills its whole space with no gaps, so only it may hide its neighbours' faces.
+    let flags: u32 = if look.path == COVER_PATH { content.BLK_OPAQUE | content.BLK_TICKLESS } else { content.BLK_TICKLESS }
+    let state_bits: u16 = if look.state == LOOK_FACING { content.STATE_FACING_6 } else if look.state == LOOK_TURNED { content.STATE_FACING } else if look.state is LOOK_CORE | LOOK_CPU | LOOK_LINE { content.STATE_ACTIVE } else { 0u16 }
+    content.BlockDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        hardness: 2.0f32
+        blast_res: 6.0f32
+        light_level: look.light
+        min_tool_tier: 0u8
+        tool_kind_mask: content.TOOL_PICKAXE
+        render_layer: look.layer
+        flags
+        state_bits
+        model_id: 0u32
+        loot_table_id: 0u32
+        map_color: if look.path == COVER_PATH { 0x2A2D34FFu32 } else { 0x6E1420FFu32 }
+    }
+}
+
+priv fn bn_item_def(max_stack: u16, category: u8) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack
+        durability: 0u32
+        rarity: content.RARITY_COMMON
+        category
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 0.0f32
+        harvest_tier: 0u8
+        enchantability: 0u16
+        armor_slot: content.ARMOR_NONE
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags: 0u32
+        block_id: 0u32
+        model_id: 0u32
+        tab_id: 1u32
+    }
+}
+
+/// A part on every face, as one bit per face.
+pub const PARTS_ALL: u8 = 63u8
+
+/// Registry path of the block the world shows for a cable (or, without `cable`, a Hub) with
+/// parts on the faces in `parts`.
+///
+/// The game allows a block one outline, whatever its state, so every set of faces is a block of
+/// its own. That makes the outline fit: a click lands on a part or goes past it, as it would
+/// with separate blocks. `Live.draw_parts` draws the cable and the parts. The block itself shows
+/// only something plain and a little smaller inside each part, for where those drawings cannot be
+/// seen, so it has a property for each of its parts: whether it is a screen, which is wide.
+pub fn stand_in_path(parts: u8, cable: bool) -> str {
+    if cable { "ganglion_${parts}" } else { "septum_${parts}" }
+}
+
+/// The outline of a cable or a Hub with parts on the faces in `parts`.
+pub fn stand_in_boxes(parts: u8, cable: bool) -> Vec<Cuboid> {
+    let boxes: Vec<Cuboid> = Vec.new<Cuboid>()
+    if cable {
+        boxes.push(core_box())
+    }
+    for face in 0u8..6u8 {
+        if (parts & (1u8 << face)) != 0u8 {
+            boxes.push(plate_box(face))
+            if cable {
+                boxes.push(neck_box(face))
+            }
+        }
+    }
+    boxes
+}
+
+/// Gives the block at `path` a true-or-false property for each side in `sides`, after the one called
+/// `more` when that is not empty.
+priv fn add_side_props(mut b: content.ContentPackBuilder, path: str, sides: u8, more: str) {
+    let props: Vec<str> = link_props()
+    let linked: Vec<u64> = []
+    if !more.is_empty() {
+        linked.push(content.id_hash(MOD_ID, more))
+    }
+    for i in 0u64..props.len() {
+        if (sides & (1u8 << i.to_u8())) != 0u8 {
+            linked.push(content.id_hash(MOD_ID, props[i]))
+        }
+    }
+    let _: bool = content.ContentPackBuilder.set_block_state_props(mut b, MOD_ID, path, linked.view_of())
+}
+
+/// Boxes for an outline, which has four units to a pixel.
+priv fn quarter_boxes(boxes: Vec<Cuboid>) -> Vec<content.QuarterBox> {
+    [content.QuarterBox {
+        min_x: c.x0 * 4i16, min_y: c.y0 * 4i16, min_z: c.z0 * 4i16, max_x: c.x1 * 4i16, max_y: c.y1 * 4i16, max_z: c.z1 * 4i16,
+    } for c in boxes]
+}
+
+priv fn add_stand_in(mut b: content.ContentPackBuilder, parts: u8, cable: bool) {
+    let path: str = stand_in_path(parts, cable)
+    let look: BlockLook = BlockLook {
+        path: path.clone(), layer: 1u8, light: 3u8, x0: 5u8, y0: 5u8, z0: 5u8, x1: 11u8, y1: 11u8, z1: 11u8,
+        state: LOOK_PLAIN, sides: 0u8,
+    }
+    content.ContentPackBuilder.add_block_with_shape(mut b, MOD_ID, path, bn_block_def(look), content.BlockShapeBox.new(5u8, 5u8, 5u8, 11u8, 11u8, 11u8))
+    let quarters: Vec<content.QuarterBox> = quarter_boxes(stand_in_boxes(parts, cable))
+    for channel in [content.MSH2_CH_OUTLINE, content.MSH2_CH_COLLISION, content.MSH2_CH_RAYCAST] {
+        let _: bool = content.ContentPackBuilder.set_block_shape_msh2_channel(mut b, MOD_ID, path, content.MSH2_STATE_DEFAULT, channel, quarters.view_of())
+    }
+    add_side_props(mut b, path, sides_of(parts), "")
+}
+
+/// The names of the carapace's properties, one for each face, in the order of `link_faces()`.
+pub fn carapace_props() -> Vec<str> {
+    ["on_${p}" for p in link_props()]
+}
+
+/// The outline of a cable that has on each face, in the order of `link_faces()`, what `on` says.
+pub fn carapace_boxes(on: Vec<u32>) -> Vec<Cuboid> {
+    let faces: Vec<u8> = link_faces()
+    let boxes: Vec<Cuboid> = [core_box()]
+    for i in 0u64..6u64 {
+        if on[i] == FACE_COVER {
+            boxes.push(facade_box(faces[i]))
+        } else if on[i] == FACE_PART {
+            boxes.push(plate_box(faces[i]))
+            boxes.push(neck_box(faces[i]))
+        }
+    }
+    boxes
+}
+
+/// The block for a cable with facades. Its outline depends on its state.
+priv fn add_carapace(mut b: content.ContentPackBuilder) {
+    let look: BlockLook = BlockLook {
+        path: CARAPACE_PATH, layer: 1u8, light: 0u8, x0: 5u8, y0: 5u8, z0: 5u8, x1: 11u8, y1: 11u8, z1: 11u8,
+        state: LOOK_PLAIN, sides: 0u8,
+    }
+    content.ContentPackBuilder.add_block_with_shape(mut b, MOD_ID, CARAPACE_PATH, bn_block_def(look), content.BlockShapeBox.new(5u8, 5u8, 5u8, 11u8, 11u8, 11u8))
+    let props: Vec<u64> = Vec.new<u64>()
+    for name in carapace_props() {
+        content.ContentPackBuilder.add_state_prop(mut b, MOD_ID, name, "open,part,facade", content.StatePropSpec {
+            id_hash: 0u64, name_off: 0u32, name_len: 0u32, values_off: 0u32, values_len: 0u32,
+            kind: content.PROP_ENUM, bit_width: 2u8, value_count: 3u16, min_val: 0i16, default_val: 0u16,
+        })
+        props.push(content.id_hash(MOD_ID, name))
+    }
+    let _: bool = content.ContentPackBuilder.set_block_state_props(mut b, MOD_ID, CARAPACE_PATH, props.view_of())
+    for n in 0u32..CARAPACE_STATES {
+        let on: Vec<u32> = Vec.new<u32>()
+        // The key of an outline: two bits for each property, the first one lowest.
+        let key: u32 = 0u32
+        let left: u32 = n
+        for i in 0u32..6u32 {
+            on.push(left % 3u32)
+            key = key | ((left % 3u32) << (i * 2u32))
+            left = left / 3u32
+        }
+        let quarters: Vec<content.QuarterBox> = quarter_boxes(carapace_boxes(on))
+        let _: bool = content.ContentPackBuilder.set_block_shape_msh2(mut b, MOD_ID, CARAPACE_PATH, key.to_u16(), quarters.view_of())
+    }
+}
+
+/// The items of storage, the upgrade cards and the patterns.
+priv fn item_rows() -> Vec<ItemRow> {
+    let out: Vec<ItemRow> = storage_items()
+    for row in upgrade_items() {
+        out.push(row.clone())
+    }
+    for row in pattern_items() {
+        out.push(row.clone())
+    }
+    for row in fab_items() {
+        out.push(row.clone())
+    }
+    out
+}
+
+/// Registry paths of the items that are not blocks.
+pub fn plain_items() -> Vec<str> {
+    let paths: Vec<str> = ["filament", "stethoscope", MEMORY_CARD, FACADE_PATH, "wireless_booster", HANDSET_PATH, CRAFT_HANDSET_PATH, "spatial_cell_2", "spatial_cell_16", "spatial_cell_128"]
+    for k in part_kinds() {
+        paths.push(k.path())
+    }
+    for row in item_rows() {
+        paths.push(row.path.clone())
+    }
+    paths
+}
+
+/// The name shown for the plain item `bloodnet:<path>`.
+pub fn plain_item_label(path: str) -> str {
+    for k in part_kinds() {
+        if k.path() == path {
+            return k.label()
+        }
+    }
+    if path == "filament" {
+        "Fiber"
+    } else if path == MEMORY_CARD {
+        "Memory Card"
+    } else if path == FACADE_PATH {
+        "Cable Facade"
+    } else if path == "wireless_booster" {
+        "Wireless Booster"
+    } else if path == HANDSET_PATH {
+        "Wireless Terminal"
+    } else if path == CRAFT_HANDSET_PATH {
+        "Wireless Crafting Terminal"
+    } else if path == "spatial_cell_2" {
+        "Spatial Cell 2"
+    } else if path == "spatial_cell_16" {
+        "Spatial Cell 16"
+    } else if path == "spatial_cell_128" {
+        "Spatial Cell 128"
+    } else if path == "stethoscope" {
+        "Network Tool"
+    } else {
+        for row in item_rows() {
+            if row.path == path {
+                return row.label.clone()
+            }
+        }
+        title_case(path)
+    }
+}
+
+/// How many of the plain item `bloodnet:<path>` fit in one slot.
+pub fn plain_item_stack(path: str) -> u16 {
+    if path == "stethoscope" || path == MEMORY_CARD || path == HANDSET_PATH || path == CRAFT_HANDSET_PATH || path.starts_with("spatial_cell_") {
+        return 1u16
+    }
+    for row in item_rows() {
+        if row.path == path {
+            return row.stack
+        }
+    }
+    64u16
+}
+
+/// Builds the content pack `marrow fuse` picks up: every block, its item, and the plain items.
+///
+/// Marrow numbers blocks by the hash of their id and treats number 0 as "not a mod block", so
+/// whichever block sorts first cannot be told apart from vanilla in events. The Casing is
+/// named so that it sorts first; it does nothing, so nothing is lost. `tools/gen_assets.py`
+/// checks that this still holds.
+pub fn build_bloodnet_mcnt_clot() -> Vec<u8> {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    // One true-or-false property per side, shared by every block that grows parts or carries them.
+    let props: Vec<str> = link_props()
+    props.push(ALARM_PROP.clone())
+    props.push("left")
+    props.push("right")
+    for name in props {
+        content.ContentPackBuilder.add_state_prop(mut b, MOD_ID, name, "false,true", content.StatePropSpec {
+            id_hash: 0u64, name_off: 0u32, name_len: 0u32, values_off: 0u32, values_len: 0u32,
+            kind: content.PROP_BOOL, bit_width: 1u8, value_count: 2u16, min_val: 0i16, default_val: 0u16,
+        })
+    }
+    content.ContentPackBuilder.add_state_prop(mut b, MOD_ID, AIM_PROP, "all,down,up,north,south,west,east", content.StatePropSpec {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, values_off: 0u32, values_len: 0u32,
+        kind: content.PROP_ENUM, bit_width: 3u8, value_count: AIMS.to_u16(), min_val: 0i16, default_val: 0u16,
+    })
+    content.ContentPackBuilder.add_state_prop(mut b, MOD_ID, FRONT_PROP, "north,south,west,east", content.StatePropSpec {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, values_off: 0u32, values_len: 0u32,
+        kind: content.PROP_ENUM, bit_width: 2u8, value_count: 4u16, min_val: 0i16, default_val: 0u16,
+    })
+    let looks: Vec<BlockLook> = block_looks()
+    for look in looks {
+        let whole: bool = look.x0 == 0u8 && look.y0 == 0u8 && look.z0 == 0u8 && look.x1 == 16u8 && look.y1 == 16u8 && look.z1 == 16u8
+        if whole {
+            content.ContentPackBuilder.add_block(mut b, MOD_ID, look.path, bn_block_def(look))
+        } else {
+            let shape: content.BlockShapeBox = content.BlockShapeBox.new(look.x0, look.y0, look.z0, look.x1, look.y1, look.z1)
+            content.ContentPackBuilder.add_block_with_shape(mut b, MOD_ID, look.path, bn_block_def(look), shape)
+        }
+        if look.grows() {
+            add_side_props(mut b, look.path, look.sides, if look.state == LOOK_CORE { ALARM_PROP } else if look.state == LOOK_AIMED { AIM_PROP } else { "" })
+        }
+        if look.state == LOOK_LINE {
+            let props: Vec<u64> = [content.id_hash(MOD_ID, p) for p in [FRONT_PROP, "left", "right"]]
+            let _: bool = content.ContentPackBuilder.set_block_state_props(mut b, MOD_ID, look.path, props.view_of())
+        }
+        content.ContentPackBuilder.add_item(mut b, MOD_ID, look.path, bn_item_def(64u16, content.ITEM_BLOCK_ITEM))
+    }
+    for parts in 1u8..=PARTS_ALL {
+        add_stand_in(mut b, parts, true)
+        add_stand_in(mut b, parts, false)
+    }
+    add_carapace(mut b)
+    let extra: Vec<str> = plain_items()
+    for path in extra {
+        content.ContentPackBuilder.add_item(mut b, MOD_ID, path, bn_item_def(plain_item_stack(path), content.ITEM_PLAIN))
+    }
+    // What the materials, masks and circuits are for, in the words of the language file. The game shows it by itself.
+    for row in fab_items() {
+        let _: bool = content.ContentPackBuilder.set_item_tooltips(mut b, MOD_ID, row.path, ["item.${MOD_ID}.${row.path}.tip"])
+    }
+    // The key that opens each wireless terminal. Like most mods' keys they start out unset.
+    for path in [HANDSET_PATH, CRAFT_HANDSET_PATH] {
+        content.ContentPackBuilder.add_keybind(mut b, MOD_ID, path, "key.category.bloodnet.main", content.KeybindDef {
+            id_hash: 0u64, name_off: 0u32, name_len: 0u32, category_off: 0u32, category_len: 0u32,
+            default_key: 0u16, mod_mask: 0u16, context: content.KEYCTX_INGAME,
+        })
+    }
+    let defs: u32 = looks.len().to_u32() * 2u32 + PARTS_ALL.to_u32() * 2u32 + 1u32 + extra.len().to_u32() + 2u32
+    let mcnt: Vec<u8> = content.ContentPackBuilder.finish(move b)
+
+    let clot: pack.ClotBuilder = pack.ClotBuilder.new()
+    let _: u32 = clot.add_mod(MOD_ID, "0.1.0", 2u8, 0u64, 0u64)
+    let topo: [u16; 1] = [0u16]
+    clot.set_topo_order(topo)
+    clot.set_section_bytes(pack.SECT_CONTENT_DEFS, defs, mcnt.view_of())
+    clot.finish()
+}
+
+/// The id hash Marrow reports in events for the block or item `bloodnet:<path>`.
+pub fn id_of(path: str) -> u64 {
+    marrow.channel_hash("bloodnet:${path}")
+}
+
+/// The kind of block or part whose id has the hash `hash`, if it is one of bloodnet's.
+pub fn kind_of_hash(hash: u64) -> Option<Kind> {
+    if ware_of_hash(hash) is .Some(ware) { .Some(ware.kind) } else { .None }
+}

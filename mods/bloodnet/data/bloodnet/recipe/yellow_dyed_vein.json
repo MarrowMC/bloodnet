@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "group": "bloodnet:dyed_vein",
+  "pattern": [
+    "CCC",
+    "CDC",
+    "CCC"
+  ],
+  "key": {
+    "C": "#bloodnet:vein",
+    "D": "minecraft:yellow_dye"
+  },
+  "result": {
+    "id": "bloodnet:yellow_dyed_vein",
+    "count": 8
+  }
+}

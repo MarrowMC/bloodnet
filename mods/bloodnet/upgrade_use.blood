@@ -1,0 +1,230 @@
+namespace bloodnet
+
+// Upgrade cards on their way between a device and a player, and their slots on a screen.
+
+/// `UiAction.kind`: put cards from inventory slot `slot` into the open device.
+pub const ACT_UPGRADE_IN: u8 = 100u8
+/// `UiAction.kind`: hand cards in the open device back to the player. `slot` is the number of
+/// the card.
+pub const ACT_UPGRADE_OUT: u8 = 101u8
+
+/// What holds the cards of a screen.
+@derive(Copy, Eq)
+pub enum CardPlace {
+    /// The block or part at this node.
+    Block { node: u64 },
+    /// The Wireless Terminal at this index in the records.
+    Handset { at: u64 },
+}
+
+/// What holds the cards of the open screen, whose block is the one at `node`.
+pub fn Live.card_place(live: Live, node: u64) -> CardPlace {
+    if live.reach.handset != 0u64 {
+        if live.grid.handset_at(live.reach.handset) is .Some(at) {
+            return CardPlace.Handset { at }
+        }
+    }
+    CardPlace.Block { node }
+}
+
+/// The cards that fit there.
+pub fn Grid.plan_of(g: Grid, place: CardPlace) -> CardPlan {
+    match place {
+        .Block { node } => g.graph.nodes[node].kind.card_plan(),
+        .Handset { .. } => handset_plan(),
+    }
+}
+
+/// The cards that are there.
+pub fn Grid.cards_of(g: Grid, place: CardPlace) -> Upgrades {
+    match place {
+        .Block { node } => g.graph.nodes[node].upgrades,
+        .Handset { at } => g.reach.handsets[at].cards,
+    }
+}
+
+/// Makes it `count` cards of the kind `c`. A battery loses what it has no room for any more.
+pub fn Grid.set_cards(mut g: Grid, place: CardPlace, c: Upgrade, count: u64) {
+    match place {
+        .Block { node } => g.graph.nodes[node].set_cards(c, count),
+        .Handset { at } => {
+            g.reach.handsets[at].cards.set(c, count)
+            g.reach.handsets[at].charge = least(g.reach.handsets[at].charge, g.reach.handsets[at].capacity(g.graph.tuning))
+        }
+    }
+}
+
+/// Moves cards from the player's slot `slot` to `place`, as many as fit or just
+/// `one`. Returns false when it takes none like that; anything else that stops it is said.
+pub fn Live.cards_from_slot(mut live: Live, place: CardPlace, player: u32, slot: u16, one: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let h: Held = live.grid.held(marrow.WorldRead.player_slot_get(player, slot))
+    if h.count == 0u64 {
+        return false
+    }
+    let .Some(card) = upgrade_of(h.item) else { return false }
+    let plan: CardPlan = live.grid.plan_of(place)
+    let limit: u64 = plan.limit(card)
+    if limit == 0u64 {
+        return false
+    }
+    live.grid.note_stack(h.item, h.count)
+    let held: Upgrades = live.grid.cards_of(place)
+    let have: u64 = held.count(card)
+    let add: u64 = least(if one { 1u64 } else { h.count }, held.room(plan, card))
+    if add == 0u64 {
+        live.say(if have == limit { "This takes no more than ${limit} ${card.label()}${if limit > 1u64 { "s" } else { "" }}." } else { "All ${plan.slots} card slots are in use." })
+        return true
+    }
+    if live.grid.set_slot(player, slot, Held { item: h.item, count: h.count - add, aux: h.aux }) {
+        live.grid.set_cards(place, card, have + add)
+        live.dirty = true
+    }
+    true
+}
+
+/// Moves the cards a player clicked the device at `node` with into it. Returns false when they
+/// hold none that it takes.
+pub fn Live.cards_from_hand(mut live: Live, node: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if live.grid.graph.nodes[node].kind.card_plan().slots == 0u64 || upgrade_of(live.want_item) is .None {
+        return false
+    }
+    let .Some(slot) = hand_slot(live.want_player, live.want_item) else { return false }
+    live.cards_from_slot(CardPlace.Block { node }, live.want_player, slot, false)
+}
+
+/// Carries out what the player did with the cards on the screen of the device at `node`, or of a
+/// Wireless Terminal.
+pub fn Live.run_card_action(mut live: Live, node: u64, a: UiAction) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let place: CardPlace = live.card_place(node)
+    if a.kind == ACT_UPGRADE_IN {
+        let _: bool = live.cards_from_slot(place, live.screen_player, inv_slot(a.slot), a.one)
+        return
+    }
+    if a.slot >= UPGRADES {
+        return
+    }
+    let card: Upgrade = all_upgrades()[a.slot]
+    let have: u64 = live.grid.cards_of(place).count(card)
+    if have == 0u64 {
+        return
+    }
+    let got: u64 = hand_over(mut live, id_of(card.path()), if a.one { 1u64 } else { have })
+    if got == 0u64 {
+        live.say("Your inventory has no room for the card.")
+        return
+    }
+    live.grid.set_cards(place, card, have - got)
+    live.bus_slot = NONE
+    live.dirty = true
+}
+
+/// Leaves the cards `held` of a device that is gone in the world at `pos`.
+pub fn Live.drop_cards(mut live: Live, pos: Pos, held: Upgrades) {
+    for card in held.each() {
+        live.drops.push(Drop { pos, item: id_of(card.path()), look: .None })
+    }
+}
+
+/// Asks to put the cards in inventory slot `at` into the open device at `node`: all that fit, or
+/// one. Returns false when what is there is no card that it takes.
+pub fn Live.offer_cards(mut live: Live, node: u64, at: u64, one: bool) -> bool {
+    live.offer_to(CardPlace.Block { node }, at, one)
+}
+
+/// The same for a `place` on the open screen.
+pub fn Live.offer_to(mut live: Live, place: CardPlace, at: u64, one: bool) -> bool {
+    let .Some(card) = upgrade_of(live.inv[at].item) else { return false }
+    if live.grid.plan_of(place).limit(card) == 0u64 {
+        return false
+    }
+    live.actions.push(UiAction { kind: ACT_UPGRADE_IN, slot: at, item: 0u64, one, left: 0u64, age: 0u64 })
+    true
+}
+
+/// What a device that takes `plan` has room for, for the tip of an empty card slot.
+pub fn Upgrades.wants(u: Upgrades, plan: CardPlan) -> str {
+    let out: str = "Card slot. It takes:"
+    for (card, count) in plan.most {
+        out = "${out}\n${card.label()}, ${u.count(card)} of ${count}"
+    }
+    out
+}
+
+/// What the cards of the kind `c` do for this block or part as it is now.
+pub fn Node.card_effect(n: Node, t: Tuning, c: Upgrade) -> str {
+    match c {
+        .Speed => match n.kind {
+            .IoPort => "Moves up to ${group(n.port_rate(t))} items a tick",
+            .Burner => "Makes up to ${bu(n.burn_most(t))} BU a tick",
+            .Workcell => "One craft takes ${if n.bench_ticks(t) == 1u64 { "1 tick" } else { "${n.bench_ticks(t)} ticks" }} and ${bu_rate(n.bench_energy(t))} BU",
+            _ => "Moves up to ${n.bus_rate(t)} a second",
+        },
+        .Energy => "Fuel gives ${n.burn_worth(100u64)}% of its energy",
+        .Capacity => "${n.bus.list.len()} filter slots",
+        .Redstone => n.gate.when.text(),
+        .Fuzzy => "An item in the filter stands for its kind, whatever data it has. One that does not wear out also stands for all with the same tags",
+        .Inverter => "The filter lists what it leaves alone",
+        .Overflow => "Destroys what does not fit",
+        .Crafting => if n.kind == Kind.LevelEmitter { "Redstone is on while the item is being crafted" } else { "Orders what the network does not have" },
+    }
+}
+
+/// The same for a `place` on the open screen.
+priv fn Grid.card_effect(g: Grid, place: CardPlace, c: Upgrade) -> str {
+    match place {
+        .Block { node } => g.graph.nodes[node].card_effect(g.graph.tuning, c),
+        .Handset { at } => "The battery holds ${bu(g.reach.handsets[at].capacity(g.graph.tuning))} BU",
+    }
+}
+
+/// The card slots of the open device at `node`, hanging on the right of its panel, which starts at
+/// `ox`, `oy`. A filter with a scrollbar there pushes them outwards.
+pub fn draw_side_cards(mut live: Live, node: u64, ox: f32, oy: f32) needs { marrow.Ui } {
+    let x: f32 = ox + GAME_W + 2.0f32 + (if live.grid.graph.nodes[node].bus.list.len() > FILTER_SHOWN { 8.0f32 } else { 0.0f32 })
+    let slots: u64 = live.grid.graph.nodes[node].kind.card_plan().slots
+    marrow.Ui.surface(marrow.rect(x, oy + 1.0f32, 22.0f32, slots.to_f32() * 18.0f32 + 4.0f32), ui_fill(INK_PANEL, UI_LINE))
+    draw_upgrades(mut live, node, x + 2.0f32, oy + 3.0f32, false)
+}
+
+/// The card slots of the open device at `node`, `across` in a row or else one below the other.
+pub fn draw_upgrades(mut live: Live, node: u64, x: f32, y: f32, across: bool) needs { marrow.Ui } {
+    draw_card_slots(mut live, CardPlace.Block { node }, x, y, 18.0f32, across)
+}
+
+/// The card slots of `place`, each `side` wide. A card at the mouse pointer goes in with a click.
+pub fn draw_card_slots(mut live: Live, place: CardPlace, x: f32, y: f32, side: f32, across: bool) needs { marrow.Ui } {
+    let plan: CardPlan = live.grid.plan_of(place)
+    let held: Upgrades = live.grid.cards_of(place)
+    let cards: Vec<Upgrade> = held.each()
+    for i in 0u64..plan.slots {
+        let step: f32 = i.to_f32() * side
+        let r: marrow.Rect = marrow.rect(if across { x + step } else { x }, if across { y } else { y + step }, side, side)
+        let id: str = "bloodnet.upgrade.${i}"
+        if i >= cards.len() {
+            let it: marrow.Interaction = ui_ghost(id, "Empty card slot", 0u64, 0u64, false, r)
+            if live.hand.from is .Slot { ui } {
+                if it.clicked || it.right_clicked {
+                    let _: bool = live.offer_to(place, ui, it.right_clicked)
+                }
+            } else if it.hovered {
+                ui_tip("${id}.tip", "${held.wants(plan)}\n${if place is .Handset { .. } { "Shift-click" } else { "Click" }} one in your inventory to put it in")
+            }
+            continue
+        }
+        let card: Upgrade = cards[i]
+        let it: marrow.Interaction = ui_ghost(id, card.label(), id_of(card.path()), 1u64, false, r)
+        if it.hovered {
+            ui_tip("${id}.tip", "${card.label()}, ${held.count(card)} of ${plan.limit(card)}\n${live.grid.card_effect(place, card)}\nClick to take it out")
+        }
+        if it.clicked || it.right_clicked {
+            live.actions.push(UiAction { kind: ACT_UPGRADE_OUT, slot: card.code(), item: 0u64, one: !live.shift, left: 0u64, age: 0u64 })
+        }
+    }
+}
+
+/// Puts the card in inventory slot `ui` into the open Wireless Terminal, if that has room for one.
+pub fn Live.shift_card(mut live: Live, ui: u64) -> bool {
+    let place: CardPlace = live.card_place(NONE)
+    let .Some(card) = upgrade_of(live.inv[ui].item) else { return false }
+    place is .Handset { .. } && live.grid.cards_of(place).room(live.grid.plan_of(place), card) > 0u64 && live.offer_to(place, ui, false)
+}

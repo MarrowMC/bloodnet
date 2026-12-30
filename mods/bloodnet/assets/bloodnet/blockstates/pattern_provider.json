@@ -1,0 +1,168 @@
+{
+  "multipart": [
+    {
+      "apply": {
+        "model": "bloodnet:block/pattern_provider_frame"
+      }
+    },
+    {
+      "when": {
+        "aim": "all|down"
+      },
+      "apply": {
+        "model": "bloodnet:block/pattern_provider_open",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "aim": "east|north|south|up|west"
+      },
+      "apply": {
+        "model": "bloodnet:block/pattern_provider_shut",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "down": "true"
+      },
+      "apply": {
+        "model": "bloodnet:block/hookup",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "aim": "all|east"
+      },
+      "apply": {
+        "model": "bloodnet:block/pattern_provider_open",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "aim": "down|north|south|up|west"
+      },
+      "apply": {
+        "model": "bloodnet:block/pattern_provider_shut",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "east": "true"
+      },
+      "apply": {
+        "model": "bloodnet:block/hookup",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "aim": "all|north"
+      },
+      "apply": {
+        "model": "bloodnet:block/pattern_provider_open"
+      }
+    },
+    {
+      "when": {
+        "aim": "down|east|south|up|west"
+      },
+      "apply": {
+        "model": "bloodnet:block/pattern_provider_shut"
+      }
+    },
+    {
+      "when": {
+        "north": "true"
+      },
+      "apply": {
+        "model": "bloodnet:block/hookup"
+      }
+    },
+    {
+      "when": {
+        "aim": "all|south"
+      },
+      "apply": {
+        "model": "bloodnet:block/pattern_provider_open",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "aim": "down|east|north|up|west"
+      },
+      "apply": {
+        "model": "bloodnet:block/pattern_provider_shut",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "south": "true"
+      },
+      "apply": {
+        "model": "bloodnet:block/hookup",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "aim": "all|up"
+      },
+      "apply": {
+        "model": "bloodnet:block/pattern_provider_open",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "aim": "down|east|north|south|west"
+      },
+      "apply": {
+        "model": "bloodnet:block/pattern_provider_shut",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "up": "true"
+      },
+      "apply": {
+        "model": "bloodnet:block/hookup",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "aim": "all|west"
+      },
+      "apply": {
+        "model": "bloodnet:block/pattern_provider_open",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "aim": "down|east|north|south|up"
+      },
+      "apply": {
+        "model": "bloodnet:block/pattern_provider_shut",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "west": "true"
+      },
+      "apply": {
+        "model": "bloodnet:block/hookup",
+        "y": 270
+      }
+    }
+  ]
+}

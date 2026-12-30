@@ -1,0 +1,623 @@
+namespace bloodnet
+
+priv fn c_pos(x: i32, y: i32) -> Pos {
+    Pos.at(0i32, x, 64i32 + y, 0i32)
+}
+
+priv fn c_item(name: str) -> u64 {
+    marrow.channel_hash("minecraft:${name}")
+}
+
+/// Puts `count` of an item into slot `slot` of the simulated chest at `pos`. `meta` stands for
+/// the data a stack carries.
+priv fn c_fill(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pos: Pos, slot: u16, item: u64, meta: u64, count: i64) {
+    let stack: marrow.StackHandle = marrow.StackHandle { key: resource.key_from_bits(item), amount: count, aux_val: meta }
+    marrow.sim_set_container_slot(s, pos.dim, pos.x, pos.y, pos.z, slot, stack, "", 64i64, true, true)
+}
+
+/// How many plain `item` are in the simulated chest at `pos`.
+priv fn c_count(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pos: Pos, item: u64) -> u64 {
+    let g: Grid = Grid.new()
+    let f: Front = provide { marrow.SimHost(s) } { front_of(mut g, pos.step(FACE_WEST), FACE_EAST, Stuff.Items) }
+    for st in f.stacks {
+        if st.item == item {
+            return st.count
+        }
+    }
+    0u64
+}
+
+/// The next turn of the bus, and what it moved.
+priv fn c_run(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Grid) -> u64 {
+    g.tick = g.tick + g.graph.tuning.bus_every()
+    provide { marrow.SimHost(s) } { g.run_valves(small_game(false)) }
+}
+
+/// A Drive on a cable at x = 0, and a bus on the cable at x = 1, on the side of a chest at x = 2.
+priv fn c_world(kind: Kind) -> Grid {
+    let g: Grid = Grid.unmetered()
+    assert g.place(c_pos(-1i32, 0i32), Kind.Drive)
+    assert g.place(c_pos(0i32, 0i32), Kind.Capillary)
+    assert g.place(c_pos(1i32, 0i32), Kind.Capillary)
+    assert g.place(c_pos(1i32, 0i32).on(FACE_EAST), kind)
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    assert g.slot_put(g.graph.find(c_pos(-1i32, 0i32)) ?? NONE, 0u64, id) == id
+    g.rebuild()
+    // With one Acceleration Card a turn is for eight items.
+    g.graph.nodes[c_bus(g)].set_cards(Upgrade.Speed, 1u64)
+    g
+}
+
+priv fn c_bus(g: Grid) -> u64 {
+    g.graph.find(c_pos(1i32, 0i32).on(FACE_EAST)) ?? NONE
+}
+
+priv fn c_note(g: Grid) -> BusNote {
+    g.graph.nodes[c_bus(g)].bus.note
+}
+
+priv fn c_stored(g: Grid, item: u64) -> u64 {
+    g.states[g.graph.nets[g.graph.nodes[c_bus(g)].net].state].ledger.count(item)
+}
+
+test "an Import Bus empties a chest and leaves stacks with data nobody can read" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = c_world(Kind.Intake)
+    let chest: Pos = c_pos(2i32, 0i32)
+    let coal: u64 = c_item("coal")
+    let iron: u64 = c_item("iron_ingot")
+    assert c_run(s, mut g) == 0u64 && c_note(g) == BusNote.Alone
+    marrow.sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 27u32, 0u32, "")
+    c_fill(s, chest, 0u16, coal, 0u64, 12i64)
+    c_fill(s, chest, 1u16, iron, 0u64, 3i64)
+    c_fill(s, chest, 2u16, iron, 77u64, 1i64)
+    g.graph.nodes[c_bus(g)].bus.wake = 0u64
+    assert c_run(s, mut g) == 8u64 && c_stored(g, coal) == 8u64 && c_count(s, chest, coal) == 4u64
+    // One turn is for eight items, of as many kinds as it takes.
+    assert c_run(s, mut g) == 7u64
+    assert c_stored(g, coal) == 12u64 && c_stored(g, iron) == 3u64
+    assert c_count(s, chest, coal) == 0u64 && c_count(s, chest, iron) == 0u64
+    assert c_run(s, mut g) == 0u64 && c_note(g) == BusNote.Marked
+}
+
+test "a bus takes a turn every five ticks, and cards make the turns larger" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let coal: u64 = c_item("coal")
+    for (cards, each) in [(0u64, 1u64), (1u64, 8u64), (2u64, 32u64), (3u64, 64u64), (4u64, 96u64)] {
+        let g: Grid = c_world(Kind.Intake)
+        g.graph.nodes[c_bus(g)].set_cards(Upgrade.Speed, cards)
+        marrow.sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 27u32, 0u32, "")
+        for slot in 0u16..27u16 {
+            c_fill(s, c_pos(2i32, 0i32), slot, coal, 0u64, 64i64)
+        }
+        let moved: u64 = 0u64
+        for _ in 0u64..TICKS_PER_SECOND {
+            g.tick = g.tick + 1u64
+            moved = moved + provide { marrow.SimHost(s) } { g.run_valves(small_game(false)) }
+        }
+        assert moved == each * 4u64 && c_stored(g, coal) == moved
+        assert g.bus_text(c_bus(g), Names.build()).contains("${moved} a second")
+    }
+}
+
+test "an Export Bus goes on to the filter slots a Capacity Card adds" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = c_world(Kind.Outlet)
+    let bus: u64 = c_bus(g)
+    let coal: u64 = c_item("coal")
+    marrow.sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 27u32, 0u32, "")
+    g.graph.nodes[bus].set_cards(Upgrade.Capacity, 1u64)
+    assert g.graph.nodes[bus].bus.set(26u64, coal) == 26u64
+    assert g.receive(bus, coal, 5u64) == 0u64
+    assert c_run(s, mut g) == 5u64 && c_count(s, c_pos(2i32, 0i32), coal) == 5u64
+}
+
+test "a filter lets an Import Bus take only what is in it" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = c_world(Kind.Intake)
+    let chest: Pos = c_pos(2i32, 0i32)
+    let coal: u64 = c_item("coal")
+    let iron: u64 = c_item("iron_ingot")
+    marrow.sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 27u32, 0u32, "")
+    c_fill(s, chest, 0u16, coal, 0u64, 12i64)
+    c_fill(s, chest, 1u16, iron, 0u64, 3i64)
+    let bus: u64 = c_bus(g)
+    assert g.graph.nodes[bus].bus.set(0u64, iron) == 0u64
+    assert c_run(s, mut g) == 3u64
+    assert c_run(s, mut g) == 0u64 && c_note(g) == BusNote.NothingThere
+    assert c_count(s, chest, coal) == 12u64 && c_stored(g, iron) == 3u64
+    // A stack with data matters only when it is one the bus is set to.
+    c_fill(s, chest, 2u16, c_item("bow"), 77u64, 1i64)
+    g.graph.nodes[bus].bus.wake = 0u64
+    assert c_run(s, mut g) == 0u64 && c_note(g) == BusNote.NothingThere
+    c_fill(s, chest, 3u16, iron, 78u64, 1i64)
+    g.graph.nodes[bus].bus.wake = 0u64
+    assert c_run(s, mut g) == 0u64 && c_note(g) == BusNote.Marked
+}
+
+test "an Export Bus set to an item says that a tank does not take it" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = c_world(Kind.Outlet)
+    let tank: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 2i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_FLUID)
+    assert marrow.sim_port_register_full(s, tank, 9u16, marrow.PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 81000i64, 0u32)
+    assert g.graph.nodes[c_bus(g)].bus.set(0u64, c_item("coal")) == 0u64
+    assert g.receive(c_bus(g), c_item("coal"), 5u64) == 0u64
+    assert c_run(s, mut g) == 0u64 && c_note(g) == BusNote.Refused && c_stored(g, c_item("coal")) == 5u64
+}
+
+test "an Export Bus fills a chest and keeps what does not fit" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = c_world(Kind.Outlet)
+    let chest: Pos = c_pos(2i32, 0i32)
+    let coal: u64 = c_item("coal")
+    marrow.sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 2u32, 0u32, "")
+    c_fill(s, chest, 0u16, c_item("dirt"), 0u64, 64i64)
+    c_fill(s, chest, 1u16, coal, 0u64, 51i64)
+    let bus: u64 = c_bus(g)
+    assert g.receive(bus, coal, 50u64) == 0u64
+    // Nothing is set, so nothing leaves.
+    assert c_run(s, mut g) == 0u64 && c_note(g) == BusNote.Unset
+    assert g.graph.nodes[bus].bus.set(0u64, coal) == 0u64
+    assert c_run(s, mut g) == 8u64
+    // Room for five more.
+    assert c_run(s, mut g) == 5u64
+    assert c_stored(g, coal) == 37u64 && c_count(s, chest, coal) == 64u64
+    assert c_run(s, mut g) == 0u64 && c_note(g) == BusNote.Refused
+    assert c_stored(g, coal) == 37u64 && c_count(s, chest, coal) == 64u64
+    // With the chest gone it does nothing at all.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| { st.port_be.containers.clear() })
+    g.graph.nodes[bus].bus.wake = 0u64
+    assert c_run(s, mut g) == 0u64 && c_note(g) == BusNote.Alone && c_stored(g, coal) == 37u64
+}
+
+test "a bus leaves a chest alone that nobody has opened" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 27u32, 0u32, "minecraft:chests/simple_dungeon")
+    for kind in [Kind.Intake, Kind.Outlet] {
+        let g: Grid = c_world(kind)
+        let bus: u64 = c_bus(g)
+        assert g.receive(bus, c_item("coal"), 50u64) == 0u64
+        assert g.graph.nodes[bus].bus.set(0u64, c_item("coal")) == 0u64
+        assert c_run(s, mut g) == 0u64 && c_note(g) == BusNote.Sealed
+        assert c_stored(g, c_item("coal")) == 50u64
+    }
+}
+
+test "three buses on one chest neither lose nor double anything" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = c_world(Kind.Intake)
+    let chest: Pos = c_pos(2i32, 0i32)
+    let coal: u64 = c_item("coal")
+    for (x, y) in [(1i32, 1i32), (2i32, 1i32), (3i32, 1i32), (3i32, 0i32)] {
+        assert g.place(c_pos(x, y), Kind.Capillary)
+    }
+    let others: Vec<Pos> = [c_pos(2i32, 1i32).on(FACE_DOWN), c_pos(3i32, 0i32).on(FACE_WEST)]
+    for pos in others {
+        assert g.place(pos, Kind.Outlet)
+        assert g.graph.nodes[g.graph.find(pos) ?? NONE].bus.set(0u64, coal) == 0u64
+    }
+    marrow.sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 3u32, 0u32, "")
+    c_fill(s, chest, 0u16, coal, 0u64, 64i64)
+    c_fill(s, chest, 1u16, coal, 0u64, 30i64)
+    for _ in 0u64..200u64 {
+        let _: u64 = c_run(s, mut g)
+        assert c_stored(g, coal) + c_count(s, chest, coal) == 94u64
+    }
+}
+
+test "an item tunnel shares what it gets among chests and machines" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let live: Live = live_fresh()
+    live.grid = Grid.unmetered()
+    for x in 0i32..3i32 {
+        assert live.grid.place(c_pos(x, 0i32), Kind.Capillary)
+        assert live.grid.place(c_pos(x, 0i32).on(FACE_UP), Kind.Tunnel)
+    }
+    let input: Pos = c_pos(0i32, 0i32).on(FACE_UP)
+    let coal: u64 = c_item("coal")
+    assert live.attune(input, c_item("chest"))
+    live.use_card(input, 1u32, true)
+    live.use_card(c_pos(1i32, 0i32).on(FACE_UP), 1u32, false)
+    live.use_card(c_pos(2i32, 0i32).on(FACE_UP), 1u32, false)
+    // One slot with room for two, and a machine of another mod.
+    let chest: Pos = c_pos(1i32, 1i32)
+    marrow.sim_set_container(s, 0i32, 1i32, 65i32, 0i32, 1u32, 0u32, "")
+    c_fill(s, chest, 0u16, coal, 0u64, 62i64)
+    let machine: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 2i32, 65i32, 0i32, FACE_DOWN, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(s, machine, 9u16, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 1000i64, 0u32)
+    provide { marrow.SimHost(s) } { live.run_tunnels() }
+    // A pipe pushes ten into the input, which are shared out one tick later.
+    let took: i64 = provide { marrow.SimHost(s) } {
+        let v: marrow.PortView = marrow.WorldRead.port_query_neighbor(0i32, 0i32, 65i32, 0i32, FACE_DOWN, marrow.PORT_DOMAIN_ITEM)
+        assert v.present
+        marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, v.face, marrow.PORT_DOMAIN_ITEM, coal, 0u32, 10i64, false)
+    }
+    assert took == 10i64
+    live.grid.tick = live.grid.tick + 1u64
+    provide { marrow.SimHost(s) } { live.run_tunnels() }
+    assert c_count(s, chest, coal) == 64u64
+    assert (marrow.sim_port_get(s, machine) ?? marrow.port_view_empty()).amount == 8i64
+    let at: u64 = live.grid.graph.find(input) ?? NONE
+    assert live.grid.graph.nodes[at].end.load.count == 0u64 && live.grid.graph.nodes[at].end.sent == 10u64
+}
+
+test "single items pushed at the pace of a hopper go to every output in turn" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let live: Live = live_fresh()
+    live.grid = Grid.unmetered()
+    let input: Pos = c_pos(0i32, 0i32).on(FACE_UP)
+    let coal: u64 = c_item("coal")
+    for x in 0i32..3i32 {
+        assert live.grid.place(c_pos(x, 0i32), Kind.Capillary)
+        assert live.grid.place(c_pos(x, 0i32).on(FACE_UP), Kind.Tunnel)
+        if x == 0i32 {
+            assert live.attune(input, c_item("chest"))
+        } else {
+            marrow.sim_set_container(s, 0i32, x, 65i32, 0i32, 27u32, 0u32, "")
+        }
+        live.use_card(c_pos(x, 0i32).on(FACE_UP), 1u32, x == 0i32)
+    }
+    provide { marrow.SimHost(s) } {
+        live.run_tunnels()
+        for _ in 0u64..10u64 {
+            assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, FACE_UP, marrow.PORT_DOMAIN_ITEM, coal, 0u32, 1i64, false) == 1i64
+            live.grid.tick = live.grid.tick + 8u64
+            live.run_tunnels()
+        }
+    }
+    assert c_count(s, c_pos(1i32, 1i32), coal) == 5u64 && c_count(s, c_pos(2i32, 1i32), coal) == 5u64
+}
+
+test "a stack with data that waits in a tunnel keeps its data through a restart" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let live: Live = live_fresh()
+    live.grid = Grid.unmetered()
+    for x in 0i32..2i32 {
+        assert live.grid.place(c_pos(x, 0i32), Kind.Capillary)
+        assert live.grid.place(c_pos(x, 0i32).on(FACE_UP), Kind.Tunnel)
+    }
+    let input: Pos = c_pos(0i32, 0i32).on(FACE_UP)
+    let sword: u64 = c_item("iron_sword")
+    assert live.attune(input, c_item("chest"))
+    live.use_card(input, 1u32, true)
+    live.use_card(c_pos(1i32, 0i32).on(FACE_UP), 1u32, false)
+    // A name, as the bytes Marrow would give for it.
+    let data: Vec<u8> = marrow.empty_mcp1_patch().to_vec()
+    assert provide { marrow.SimHost(s) } { marrow.WorldWrite.component_intern(0x80001234u32, data) }
+    provide { marrow.SimHost(s) } {
+        live.run_tunnels()
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, FACE_UP, marrow.PORT_DOMAIN_ITEM, sword, 0x80001234u32, 1i64, false) == 1i64
+        live.run_tunnels()
+    }
+    let .Some(back) = Grid.decode(live.grid.encode()) else { assert false; return }
+    let at: u64 = back.graph.find(input) ?? NONE
+    let held: Load = back.graph.nodes[at].end.load
+    assert held.count == 1u64 && held.item == special_number(sword, data)
+    let .Some(e) = back.specials.find(held.item) else { assert false; return }
+    assert back.specials.list[e].item == sword && back.specials.list[e].data == data
+}
+
+test "a stack with data in a tunnel of an old save gets its number" {
+    let g: Grid = Grid.unmetered()
+    assert g.place(c_pos(0i32, 0i32), Kind.Capillary)
+    let input: Pos = c_pos(0i32, 0i32).on(FACE_UP)
+    assert g.place(input, Kind.Tunnel)
+    let sword: u64 = c_item("iron_sword")
+    let at: u64 = g.graph.find(input) ?? NONE
+    g.graph.nodes[at].end = End { mode: TunnelMode.Items, link: 5u32, load: Load { item: sword, count: 2u64, pin: 0x80001234u32 }, ..End.new() }
+    let data: Vec<u8> = [1u8, 2u8, 3u8]
+    let pins: Vec<u8> = Vec.new<u8>()
+    pins.push_u32_le(0x80001234u32)
+    pins.push_u32_le(3u32)
+    for b in data {
+        pins.push(b)
+    }
+    assert g.decode_pins(pins.view_of()) is .Some(_)
+    g.adopt_pins()
+    let l: Load = g.graph.nodes[at].end.load
+    assert l.item == special_number(sword, data) && l.count == 2u64 && l.pin == 0u32 && g.pins.is_empty()
+}
+
+/// The cell in slot `slot` of the Drive, by its place in the list.
+priv fn c_cell(g: Grid, slot: u64) -> u64 {
+    g.cell_at(g.graph.find(c_pos(-1i32, 0i32)) ?? NONE, slot) ?? NONE
+}
+
+test "an Import Bus leaves behind what no cell takes" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = c_world(Kind.Intake)
+    let chest: Pos = c_pos(2i32, 0i32)
+    let coal: u64 = c_item("coal")
+    let iron: u64 = c_item("iron_ingot")
+    let cell: u64 = c_cell(g, 0u64)
+    g.cells[cell].program = Program.of_items([iron])
+    g.resolve_programs(Catalog.empty())
+    g.rebuild()
+    marrow.sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 27u32, 0u32, "")
+    c_fill(s, chest, 0u16, coal, 0u64, 12i64)
+    c_fill(s, chest, 1u16, iron, 0u64, 3i64)
+    assert c_run(s, mut g) == 3u64
+    assert c_run(s, mut g) == 0u64 && c_note(g) == BusNote.NetworkFull
+    assert c_count(s, chest, coal) == 12u64 && c_stored(g, coal) == 0u64 && c_stored(g, iron) == 3u64
+}
+
+test "an Import Bus fills the last room in a cell and stops, or destroys the rest with an Overflow Card" {
+    for void in [false, true] {
+        let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+        defer marrow.sim_close(move s)
+        let g: Grid = c_world(Kind.Intake)
+        let chest: Pos = c_pos(2i32, 0i32)
+        let coal: u64 = c_item("coal")
+        let cell: u64 = c_cell(g, 0u64)
+        let room: u64 = g.cells[cell].room(coal)
+        assert g.receive(c_bus(g), coal, room - 5u64) == 0u64 && c_stored(g, coal) == room - 5u64
+        g.cells[cell].program = Program.of_items([coal])
+        g.cells[cell].void = void
+        g.resolve_programs(Catalog.empty())
+        g.rebuild()
+        marrow.sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 27u32, 0u32, "")
+        c_fill(s, chest, 0u16, coal, 0u64, 12i64)
+        for _ in 0u64..40u64 {
+            let _: u64 = c_run(s, mut g)
+        }
+        assert c_stored(g, coal) == room
+        assert c_count(s, chest, coal) == (if void { 0u64 } else { 7u64 })
+        assert void || c_note(g) == BusNote.NetworkFull
+    }
+}
+
+test "a fluid goes from a tank into a fluid cell to the last whole thousandth" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = c_world(Kind.Intake)
+    let lava: u64 = c_item("lava")
+    let tank: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 2i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_FLUID)
+    assert marrow.sim_port_register_full(s, tank, 9u16, marrow.PORT_ACCESS_BOTH, lava, 0u32, 162040i64, 810000i64, 0u32)
+    // Without a fluid cell nothing is touched.
+    assert c_run(s, mut g) == 0u64 && c_note(g) == BusNote.NetworkFull
+    assert (marrow.sim_port_get(s, tank) ?? marrow.port_view_empty()).amount == 162040i64
+    let id: u64 = g.new_cell(0u8, Stuff.Fluids)
+    assert g.slot_put(g.graph.find(c_pos(-1i32, 0i32)) ?? NONE, 1u64, id) == id
+    g.rebuild()
+    g.graph.nodes[c_bus(g)].bus.wake = 0u64
+    assert c_run(s, mut g) == 8u64 && c_stored(g, lava) == 1000u64
+    for _ in 0u64..5u64 {
+        let _: u64 = c_run(s, mut g)
+    }
+    assert c_stored(g, lava) == 2000u64 && g.cells[c_cell(g, 1u64)].count(lava) == 2000u64
+    assert (marrow.sim_port_get(s, tank) ?? marrow.port_view_empty()).amount == 40i64
+}
+
+test "an Import Bus on a machine brings its Provider the result it waits for" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = c_world(Kind.Intake)
+    let coal: u64 = c_item("coal")
+    // On the other side of the chest.
+    assert g.place(c_pos(3i32, 0i32), Kind.Provider)
+    let p: u64 = g.crafts.supply_of.lookup(c_pos(3i32, 0i32)) ?? NONE
+    g.crafts.supplies[p].hold = Hold.Back(coal, 12u64)
+    marrow.sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 27u32, 0u32, "")
+    c_fill(s, c_pos(2i32, 0i32), 0u16, coal, 0u64, 12i64)
+    assert c_run(s, mut g) == 8u64 && g.crafts.supplies[p].hold == Hold.Back(coal, 4u64)
+    assert c_run(s, mut g) == 4u64 && !g.crafts.supplies[p].is_locked()
+}
+
+test "a bus set to redstone pulses takes one turn for each" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = c_world(Kind.Intake)
+    let bus: u64 = c_bus(g)
+    marrow.sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 27u32, 0u32, "")
+    c_fill(s, c_pos(2i32, 0i32), 0u16, c_item("coal"), 0u64, 40i64)
+    g.graph.nodes[bus].set_cards(Upgrade.Redstone, 1u64)
+    g.graph.nodes[bus].gate.set(When.OncePerPulse)
+    assert c_run(s, mut g) == 0u64 && c_note(g) == BusNote.Shut
+    for _ in 0u64..2u64 {
+        assert !g.graph.nodes[bus].gate.hear(false) && g.graph.nodes[bus].gate.hear(true)
+        assert c_run(s, mut g) == 8u64
+        assert c_run(s, mut g) == 0u64 && c_note(g) == BusNote.Shut
+    }
+    g.graph.nodes[bus].gate.set(When.WithSignal)
+    let _: bool = g.graph.nodes[bus].gate.hear(true)
+    assert c_run(s, mut g) == 8u64 && c_run(s, mut g) == 8u64
+    let _: bool = g.graph.nodes[bus].gate.hear(false)
+    assert c_run(s, mut g) == 0u64
+}
+
+test "an Export Bus with a Fuzzy Card also sends what is nearly the same" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = c_world(Kind.Outlet)
+    let bus: u64 = c_bus(g)
+    let red: u64 = c_item("red_wool")
+    let blue: u64 = c_item("blue_wool")
+    marrow.sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 27u32, 0u32, "")
+    assert g.receive(bus, red, 3u64) == 0u64 && g.receive(bus, blue, 4u64) == 0u64 && g.receive(bus, c_item("dirt"), 9u64) == 0u64
+    assert g.graph.nodes[bus].bus.set(0u64, red) == 0u64
+    assert c_run(s, mut g) == 3u64 && c_stored(g, blue) == 4u64
+    g.graph.nodes[bus].set_cards(Upgrade.Fuzzy, 1u64)
+    assert c_run(s, mut g) == 4u64 && c_note(g) == BusNote.Moving
+    assert c_count(s, c_pos(2i32, 0i32), blue) == 4u64 && c_stored(g, c_item("dirt")) == 9u64
+    assert c_run(s, mut g) == 0u64 && c_note(g) == BusNote.NoneInStock
+}
+
+test "an Export Bus goes through its filter in order, in turn or at random" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let chest: Pos = c_pos(2i32, 0i32)
+    let coal: u64 = c_item("coal")
+    let iron: u64 = c_item("iron_ingot")
+    let clay: u64 = c_item("clay_ball")
+    for order in all_rotas() {
+        let g: Grid = c_world(Kind.Outlet)
+        let bus: u64 = c_bus(g)
+        marrow.sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 27u32, 0u32, "")
+        for i in 0u16..27u16 {
+            c_fill(s, chest, i, coal, 0u64, 0i64)
+        }
+        g.graph.nodes[bus].bus.order = order
+        for (slot, item) in [(1u64, coal), (4u64, iron), (17u64, clay)] {
+            assert g.graph.nodes[bus].bus.set(slot, item) == slot && g.receive(bus, item, 200u64) == 0u64
+        }
+        for _ in 0u64..12u64 {
+            assert c_run(s, mut g) == 8u64
+        }
+        let came: (u64, u64, u64) = (c_count(s, chest, coal), c_count(s, chest, iron), c_count(s, chest, clay))
+        match order {
+            .First => { assert came == (96u64, 0u64, 0u64) }
+            .Turns => { assert came == (32u64, 32u64, 32u64) }
+            .Random => { assert came.0 + came.1 + came.2 == 96u64 && came.0 > 0u64 && came.1 > 0u64 && came.2 > 0u64 }
+        }
+        let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+        assert back.graph.nodes[c_bus(back)].bus.order == order
+        assert back.graph.nodes[c_bus(back)].bus.next == (if order == Rota.First { 0u64 } else { g.graph.nodes[bus].bus.next })
+    }
+}
+
+/// Data for a stack that the simulated game can read, and Marrow's number for it.
+priv fn c_data(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, n: u64) -> (Vec<u8>, u32) {
+    let data: Vec<u8> = Carried { what: 3u8, id: n }.wire()
+    let meta: u32 = provide { marrow.SimHost(s) } { marrow.WorldWrite.component_merge(0u32, data) }
+    (data, meta)
+}
+
+test "buses carry items with data, each by its own number" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let bow: u64 = c_item("bow")
+    let (worn, worn_meta): (Vec<u8>, u32) = c_data(s, 1u64)
+    let (named, named_meta): (Vec<u8>, u32) = c_data(s, 2u64)
+    assert worn_meta != named_meta
+    let g: Grid = c_world(Kind.Intake)
+    let chest: Pos = c_pos(2i32, 0i32)
+    marrow.sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 27u32, 0u32, "")
+    c_fill(s, chest, 0u16, bow, 0u64, 1i64)
+    c_fill(s, chest, 1u16, bow, worn_meta.to_u64(), 1i64)
+    c_fill(s, chest, 2u16, bow, named_meta.to_u64(), 2i64)
+    // Set to one of them it takes that one alone.
+    let one: u64 = special_number(bow, named)
+    assert g.graph.nodes[c_bus(g)].bus.set(0u64, one) == 0u64
+    assert c_run(s, mut g) == 2u64 && c_stored(g, one) == 2u64
+    assert g.graph.nodes[c_bus(g)].bus.clear(0u64)
+    assert c_run(s, mut g) == 2u64
+    assert c_stored(g, bow) == 1u64 && c_stored(g, special_number(bow, worn)) == 1u64
+    // An Export Bus on the same network puts back exactly what it is set to.
+    let out: Grid = c_world(Kind.Outlet)
+    let bus: u64 = c_bus(out)
+    let id: u64 = out.learn(bow, named, Facts { size: 1u64, damage: 0u32, max_damage: 0u32, glint: false, name: "" })
+    assert out.receive(bus, id, 1u64) == 0u64 && out.receive(bus, bow, 1u64) == 0u64
+    assert out.graph.nodes[bus].bus.set(0u64, id) == 0u64
+    assert c_run(s, mut out) == 1u64 && c_stored(out, bow) == 1u64 && c_stored(out, id) == 0u64
+    let seen: marrow.StackHandle = provide { marrow.SimHost(s) } { marrow.WorldRead.container_slot_get(0i32, 2i32, 64i32, 0i32, 0u16) }
+    assert seen.key.bits == bow && seen.aux_val == named_meta.to_u64()
+}
+
+test "an Import Bus leaves a storage cell that is not empty" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = c_world(Kind.Intake)
+    let full: u64 = g.new_cell(0u8, Stuff.Items)
+    let at: u64 = g.cell_of.lookup(full) ?? NONE
+    let item: u64 = g.cells[at].item()
+    let c: Carried = Carried { what: CARRY_CELL, id: full }
+    assert provide { marrow.SimHost(s) } { c.teach() }
+    marrow.sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 27u32, 0u32, "")
+    c_fill(s, c_pos(2i32, 0i32), 0u16, item, c.meta().to_u64(), 1i64)
+    let coal: u64 = c_item("coal")
+    let _: u64 = g.cells[at].insert(coal, 5u64)
+    assert c_run(s, mut g) == 0u64 && c_note(g) == BusNote.Marked
+    assert g.cells[at].extract(coal, 5u64) == 5u64
+    g.graph.nodes[c_bus(g)].bus.wake = 0u64
+    assert c_run(s, mut g) == 1u64
+}
+
+test "what the game does not take falls later and is not lost" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = Grid.unmetered()
+    let id: u64 = g.learn(c_item("bow"), [1u8, 2u8, 3u8], Facts { size: 1u64, damage: 0u32, max_damage: 0u32, glint: false, name: "" })
+    provide { marrow.SimHost(s) } { g.drop_stack(c_pos(0i32, 0i32), id, 2u64) }
+    assert g.crafts.spill.len() == 1u64 && g.crafts.spill[0u64].item == id && g.crafts.spill[0u64].count == 2u64
+    assert !provide { marrow.SimHost(s) } { g.drop_loose() }
+    assert g.crafts.spill.len() == 1u64 && g.crafts.spill[0u64].count == 2u64
+}
+
+test "with a Fuzzy Card buses go by wear when they are set to" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let bow: u64 = c_item("bow")
+    let (some, some_meta): (Vec<u8>, u32) = c_data(s, 1u64)
+    let (much, much_meta): (Vec<u8>, u32) = c_data(s, 2u64)
+    let chest: Pos = c_pos(2i32, 0i32)
+    marrow.sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 27u32, 0u32, "")
+    c_fill(s, chest, 0u16, bow, 0u64, 1i64)
+    c_fill(s, chest, 1u16, bow, some_meta.to_u64(), 1i64)
+    c_fill(s, chest, 2u16, bow, much_meta.to_u64(), 1i64)
+    let ids: (u64, u64) = (0u64, 0u64)
+    for kind in [Kind.Intake, Kind.Outlet] {
+        let g: Grid = c_world(kind)
+        let bus: u64 = c_bus(g)
+        ids = (g.learn(bow, some.clone(), Facts { size: 1u64, damage: 10u32, max_damage: 384u32, glint: false, name: "" }), g.learn(bow, much.clone(), Facts { size: 1u64, damage: 380u32, max_damage: 384u32, glint: false, name: "" }))
+        g.graph.nodes[bus].set_cards(Upgrade.Fuzzy, 1u64)
+        g.graph.nodes[bus].wear = Wear.Half
+        assert g.graph.nodes[bus].bus.set(0u64, bow) == 0u64
+        if kind == Kind.Intake {
+            assert c_run(s, mut g) == 2u64 && c_stored(g, bow) == 1u64 && c_stored(g, ids.0) == 1u64 && c_stored(g, ids.1) == 0u64
+        } else {
+            for item in [bow, ids.0, ids.1] {
+                assert g.receive(bus, item, 1u64) == 0u64
+            }
+            assert c_run(s, mut g) == 2u64 && c_stored(g, ids.1) == 1u64 && c_stored(g, bow) == 0u64
+            let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+            assert back.graph.nodes[bus].wear == Wear.Half
+        }
+    }
+}
+
+test "special items behind a Storage Bus are listed, moved and remembered" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let bow: u64 = c_item("bow")
+    let (worn, meta): (Vec<u8>, u32) = c_data(s, 1u64)
+    let one: u64 = special_number(bow, worn)
+    let g: Grid = c_world(Kind.StorageBus)
+    let chest: Pos = c_pos(2i32, 0i32)
+    marrow.sim_set_container(s, 0i32, 2i32, 64i32, 0i32, 27u32, 0u32, "")
+    c_fill(s, chest, 0u16, bow, 0u64, 1i64)
+    c_fill(s, chest, 1u16, bow, meta.to_u64(), 2i64)
+    g.tick = g.tick + 1u64
+    provide { marrow.SimHost(s) } { g.run_annexes(small_game(false)) }
+    assert c_stored(g, one) == 2u64 && c_stored(g, bow) == 1u64
+    // It is forgotten neither while the chest is far away and not looked at, nor with a full table.
+    g.tick = g.tick + 1000000u64
+    let _: Vec<u8> = g.encode()
+    assert g.specials.find(one) is .Some(_)
+    let state: u64 = g.state_of(c_bus(g))
+    provide { marrow.SimHost(s) } {
+        g.ready_out(state, one, 1u64)
+        assert g.take(state, one, 1u64, false) == 1u64
+        g.put_away(state)
+    }
+    assert c_stored(g, one) == 1u64 && c_stored(g, bow) == 1u64
+    provide { marrow.SimHost(s) } {
+        g.ready_in(state, one, 1u64)
+        assert g.deposit(c_bus(g), one, 1u64).stored == 1u64
+        g.put_away(state)
+    }
+    assert c_stored(g, one) == 2u64 && c_stored(g, bow) == 1u64
+    let f: Front = provide { marrow.SimHost(s) } { front_of(mut g, chest.step(FACE_WEST), FACE_EAST, Stuff.Items) }
+    assert count_in(f.stacks, one) == 2u64 && count_in(f.stacks, bow) == 1u64
+}

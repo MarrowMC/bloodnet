@@ -1,0 +1,71 @@
+namespace bloodnet
+
+priv const IRON: u64 = 11u64
+priv const COBBLE: u64 = 22u64
+priv const DIAMOND: u64 = 33u64
+
+/// A network of one Drive with a 1k cell, and the index of its records.
+priv fn one_drive() -> Grid {
+    let g: Grid = Grid.unmetered()
+    let _: bool = g.place(Pos.at(0i32, 0i32, 64i32, 0i32), Kind.Drive)
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    let _: u64 = g.slot_put(0u64, 0u64, id)
+    g
+}
+
+test "the ledger adds up what moves" {
+    let l: Ledger = Ledger.new()
+    l.add(IRON, 60u64)
+    l.add(COBBLE, 40u64)
+    l.add(IRON, 5u64)
+    assert l.total == 105u64 && l.count(IRON) == 65u64
+    l.sub(COBBLE, 40u64)
+    l.sub(COBBLE, 1u64)
+    l.sub(IRON, 25u64)
+    assert l.count(COBBLE) == 0u64
+    assert l.stacks == [Stack { item: IRON, count: 40u64 }]
+    assert l.total == 40u64
+}
+
+test "a limit caps one item and the overflow choice decides the rest" {
+    let g: Grid = one_drive()
+    g.states[0u64].ledger.set_rule(Rule { limit: 64u64, overflow: Overflow.Void, ..Rule.of(COBBLE) })
+    g.states[0u64].ledger.set_rule(Rule { limit: 64u64, ..Rule.of(IRON) })
+    assert g.store(0u64, COBBLE, 100u64) == Receipt { stored: 64u64, voided: 36u64, refused: 0u64 }
+    assert g.store(0u64, COBBLE, 5u64) == Receipt { stored: 0u64, voided: 5u64, refused: 0u64 }
+    assert g.store(0u64, IRON, 100u64) == Receipt { stored: 64u64, voided: 0u64, refused: 36u64 }
+    assert g.states[0u64].ledger.total == 128u64
+    // Items without a rule follow the network's default.
+    g.states[0u64].ledger.default_limit = 10u64
+    assert g.store(0u64, DIAMOND, 25u64) == Receipt { stored: 10u64, voided: 0u64, refused: 15u64 }
+    assert g.states[0u64].ledger.clear_rule(COBBLE)
+    assert !g.states[0u64].ledger.clear_rule(COBBLE)
+    assert g.room_for(0u64, COBBLE) == 0u64
+    assert g.states[0u64].ledger.rule(IRON) is .Some(_)
+}
+
+test "automation leaves the working stock a rule protects" {
+    let g: Grid = one_drive()
+    g.states[0u64].ledger.set_rule(Rule { keep: 16u64, ..Rule.of(IRON) })
+    assert g.store(0u64, IRON, 40u64).stored == 40u64
+    assert g.states[0u64].ledger.available(IRON, true) == 24u64
+    assert g.take(0u64, IRON, 100u64, true) == 24u64
+    assert g.take(0u64, IRON, 100u64, true) == 0u64
+    assert g.take(0u64, IRON, 10u64, false) == 10u64
+    assert g.states[0u64].ledger.count(IRON) == 6u64
+}
+
+test "a cell can destroy what does not fit, and what cannot be delivered is never lost" {
+    let g: Grid = one_drive()
+    assert g.store(0u64, IRON, 8128u64).stored == 8128u64
+    assert g.store(0u64, IRON, 10u64).refused == 10u64
+    g.cells[0u64].void = true
+    assert g.store(0u64, IRON, 10u64) == Receipt { stored: 0u64, voided: 10u64, refused: 0u64 }
+    // Handing back what was taken goes in even though the cell filled up meanwhile.
+    assert g.take(0u64, IRON, 8u64, false) == 8u64
+    assert g.store(0u64, IRON, 8u64).stored == 8u64
+    assert g.restore(0u64, IRON, 8u64) == 0u64
+    assert g.states[0u64].ledger.count(IRON) == 8136u64
+    assert g.faults(0u64)[0u64].kind == FaultKind.Overfull
+    assert g.take(0u64, IRON, 9999u64, false) == 8136u64
+}

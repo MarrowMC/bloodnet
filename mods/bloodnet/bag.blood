@@ -1,0 +1,71 @@
+namespace bloodnet
+
+/// A counted pile of items: what a crafting CPU holds, or waits for.
+pub struct Bag {
+    pub stacks: Vec<Stack>
+    pub slot: Map<u64, u64>
+}
+
+/// An empty bag.
+pub fn Bag.new() -> Bag {
+    Bag { stacks: Vec.new<Stack>(), slot: Map.new<u64, u64>() }
+}
+
+/// A bag with everything in `stacks`, the same items added up.
+pub fn Bag.of(stacks: Vec<Stack>) -> Bag {
+    let b: Bag = Bag.new()
+    for st in stacks {
+        b.add(st.item, st.count)
+    }
+    b
+}
+
+/// How many of `item` are in it.
+pub fn Bag.count(b: Bag, item: u64) -> u64 {
+    if b.slot.lookup(item) is .Some(at) { b.stacks[at].count } else { 0u64 }
+}
+
+/// True when nothing is in it.
+pub fn Bag.is_empty(b: Bag) -> bool {
+    b.stacks.is_empty()
+}
+
+/// Everything in it added up.
+pub fn Bag.total(b: Bag) -> u64 {
+    let sum: u64 = 0u64
+    for st in b.stacks {
+        sum = sum + st.count
+    }
+    sum
+}
+
+/// Adds `amount` of `item`.
+pub fn Bag.add(mut b: Bag, item: u64, amount: u64) {
+    if amount == 0u64 || item == 0u64 {
+        return
+    }
+    if b.slot.lookup(item) is .Some(at) {
+        b.stacks[at].count = b.stacks[at].count + amount
+    } else {
+        b.slot.insert(item, b.stacks.len())
+        b.stacks.push(Stack { item, count: amount })
+    }
+}
+
+/// Takes up to `amount` of `item` out and returns how many came.
+pub fn Bag.sub(mut b: Bag, item: u64, amount: u64) -> u64 {
+    let .Some(at) = b.slot.lookup(item) else { return 0u64 }
+    let taken: u64 = least(amount, b.stacks[at].count)
+    b.stacks[at].count = b.stacks[at].count - taken
+    if b.stacks[at].count == 0u64 {
+        let last: u64 = b.stacks.len() - 1u64
+        if at != last {
+            let moved: u64 = b.stacks[last].item
+            b.stacks.swap(at, last)
+            b.slot.insert(moved, at)
+        }
+        b.stacks.truncate(last)
+        let _: Option<u64> = b.slot.remove(item)
+    }
+    taken
+}

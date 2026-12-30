@@ -1,0 +1,37 @@
+namespace bloodnet
+
+test "colours blend and fade" {
+    assert blend(0x000000FFu32, 0xFFFFFFFFu32, 0.0f32) == 0x000000FFu32
+    assert blend(0x000000FFu32, 0xFFFFFFFFu32, 1.0f32) == 0xFFFFFFFFu32
+    assert blend(0x00000000u32, 0xFF8000FFu32, 0.5f32) == 0x80400080u32
+    assert blend(0x10101010u32, 0x20202020u32, 7.0f32) == 0x20202020u32
+    assert faded(0xAABBCCFFu32, 0x40u32) == 0xAABBCC40u32
+}
+
+test "red is kept for trouble" {
+    for tint in 0u8..17u8 {
+        assert tint_color(tint) != LAY_BAD
+    }
+    assert fill_color(1000u64) == LAY_WARN
+    assert traffic_color(0u64, 10u64) == LAY_QUIET && traffic_color(10u64, 10u64) == 0xEAFBFFFFu32
+    assert age_color(1000u64, 0u64) == LAY_QUIET && age_color(1000u64, 1000u64) == LAY_BAD
+    assert age_color(100000u64, 90000u64) == 0xB08A4CFFu32
+}
+
+test "only creative blocks are purple" {
+    assert kind_color(Kind.CreativeCell, LAY_PLAIN) == LAY_CREATIVE && kind_color(Kind.CreativeSource, LAY_PLAIN) == LAY_CREATIVE
+    assert kind_color(Kind.EnergyCell, LAY_PLAIN) == LAY_PLAIN
+}
+
+test "layers follow each other in a circle" {
+    let l: Layer = Layer.Health
+    for _ in all_layers() {
+        l = l.after()
+    }
+    assert l == Layer.Health
+}
+
+test "rates read well" {
+    assert rate_text(4u64) == "0.4" && rate_text(40u64) == "4" && rate_text(43u64) == "4.3"
+    assert rate_text(123u64) == "12" && rate_text(15000u64) == "1.5k"
+}

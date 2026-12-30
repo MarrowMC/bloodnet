@@ -1,0 +1,199 @@
+namespace bloodnet
+
+// Clicks on a P2P Tunnel: linking its ends with a Memory Card, and changing what it carries.
+
+/// What a player's Memory Card holds: the link and the type of the tunnel it was used on last.
+/// Not saved; sneaking and clicking the input again brings the same link back.
+@derive(Copy)
+pub struct LinkCard {
+    pub player: u32
+    pub link: u32
+    pub mode: TunnelMode
+}
+
+/// The items that change what a tunnel carries, by their full names: any cable for channels, a
+/// chest or hopper for items, a bucket or bottle for fluids, an Energy Cell for energy.
+priv fn attuning_items() -> Vec<(str, TunnelMode)> {
+    let out: Vec<(str, TunnelMode)> = Vec.new<(str, TunnelMode)>()
+    for k in all_kinds() {
+        if k.is_cable() {
+            out.push(("${MOD_ID}:${k.path()}", TunnelMode.Channels))
+        } else if k is .EnergyCell | .DenseCell | .CoreCell | .CreativeCell {
+            out.push(("${MOD_ID}:${k.path()}", TunnelMode.Energy))
+        }
+    }
+    for name in ["chest", "trapped_chest", "hopper"] {
+        out.push(("minecraft:${name}", TunnelMode.Items))
+    }
+    for name in ["bucket", "glass_bottle"] {
+        out.push(("minecraft:${name}", TunnelMode.Fluids))
+    }
+    out
+}
+
+/// What a tunnel carries after a click with `item`, if that is an item that changes it.
+pub fn attuned_by(item: u64) -> Option<TunnelMode> {
+    for (name, mode) in attuning_items() {
+        if marrow.channel_hash(name) == item {
+            return .Some(mode)
+        }
+    }
+    .None
+}
+
+/// A link number no tunnel has yet. `seed` keeps the numbers, and with them the lamps, varied.
+pub fn Graph.free_link(g: Graph, seed: u64) -> u32 {
+    let used: Map<u32, bool> = Map.new<u32, bool>()
+    for n in g.nodes {
+        if n.kind == Kind.Tunnel && n.end.link != 0u32 {
+            used.insert(n.end.link, true)
+        }
+    }
+    let link: u32 = (((seed + 1u64) * 40503u64) & 0xFFFFu64).to_u32()
+    while link == 0u32 || used.contains(link) {
+        // Past the sixty-five thousand that the lamps can show, numbers go on without them.
+        link = link + 1u32
+    }
+    link
+}
+
+/// Makes the tunnel end at node `at` an input and returns its link. An input that is linked
+/// already keeps its link, so that more outputs can be added to it.
+pub fn Grid.make_input(mut g: Grid, at: u64, seed: u64) -> u32 {
+    let end: End = g.graph.nodes[at].end
+    if end.link == 0u32 || end.output {
+        g.graph.nodes[at].end.link = g.graph.free_link(seed)
+        g.graph.nodes[at].end.output = false
+        g.rebuild()
+    }
+    g.graph.nodes[at].end.link
+}
+
+/// Makes the tunnel end at node `at` an output of `link`, of the same type as its input.
+pub fn Grid.make_output(mut g: Grid, at: u64, link: u32, mode: TunnelMode) {
+    g.leave_end(at)
+    g.graph.nodes[at].end.link = link
+    g.graph.nodes[at].end.mode = mode
+    g.graph.nodes[at].end.output = true
+    g.rebuild()
+}
+
+/// Uses the Memory Card in a player's hand on the block at `pos`.
+pub fn Live.use_card(mut live: Live, pos: Pos, player: u32, sneaking: bool) {
+    let at: u64 = live.grid.graph.find(pos) ?? NONE
+    if at == NONE || live.grid.graph.nodes[at].kind != Kind.Tunnel {
+        live.say("A Memory Card links P2P Tunnels. Sneak and right-click the input, then right-click the outputs.")
+        return
+    }
+    let slot: u64 = loop (i: u64 = 0u64) {
+        if i >= live.cards.len() || live.cards[i].player == player {
+            break i
+        }
+        continue(i + 1u64)
+    }
+    if sneaking {
+        let link: u32 = live.grid.make_input(at, live.grid.tick)
+        let card: LinkCard = LinkCard { player, link, mode: live.grid.graph.nodes[at].end.mode }
+        if slot == live.cards.len() {
+            live.cards.push(card)
+        } else {
+            live.cards[slot] = card
+        }
+        live.say("Input of link ${link_text(link)}. Now right-click the outputs with the Memory Card.")
+    } else if slot == live.cards.len() {
+        live.say("This Memory Card is empty. Sneak and right-click the input of a tunnel first.")
+        return
+    } else {
+        let card: LinkCard = live.cards[slot]
+        let end: End = live.grid.graph.nodes[at].end
+        if end.link == card.link && !end.output {
+            live.say("This is the input of link ${link_text(card.link)}. Right-click another tunnel to make it an output.")
+            return
+        }
+        live.grid.make_output(at, card.link, card.mode)
+        live.say("Output of link ${link_text(card.link)}.")
+    }
+    live.dirty = true
+    live.touched.push(pos.block())
+}
+
+/// Changes what the tunnel at `pos` carries if `item`, in a player's hand, is one that does
+/// that. Returns whether it is. The item is not used up.
+pub fn Live.attune(mut live: Live, pos: Pos, item: u64) -> bool {
+    let .Some(at) = live.grid.graph.find(pos) else { return false }
+    if live.grid.graph.nodes[at].kind != Kind.Tunnel {
+        return false
+    }
+    let .Some(mode) = attuned_by(item) else { return false }
+    if live.grid.graph.nodes[at].end.mode != mode {
+        live.grid.leave_end(at)
+        live.grid.graph.nodes[at].end.mode = mode
+        live.grid.rebuild()
+        live.dirty = true
+        live.touched.push(pos.block())
+    }
+    live.say("This end now carries ${mode.word()}. Both ends of a tunnel have to carry the same.")
+    true
+}
+
+/// A click on the block at `pos` that has to do with tunnels: one with a Memory Card, or one that
+/// changes what a tunnel carries. Returns whether it was. On a cable a Memory Card says what it
+/// is for; anything else, a chest or a Terminal, takes the click as always.
+pub fn Live.tunnel_click(mut live: Live, ev: marrow.EventContext, pos: Pos) -> bool needs { marrow.Core, marrow.WorldRead } {
+    let card: bool = ev.item_hash == id_of(MEMORY_CARD)
+    if !card && attuned_by(ev.item_hash) is .None {
+        return false
+    }
+    let .Some(at) = live.grid.graph.find(pos) else { return false }
+    let part: Pos = live.clicked_part(ev.player_id, at)
+    let sneaking: bool = (ev.flags & 1u32) != 0u32
+    if card {
+        let kind: Kind = live.grid.graph.nodes[live.grid.graph.find(part) ?? at].kind
+        if kind != Kind.Tunnel && !kind.is_cable() {
+            return false
+        }
+        live.use_card(part, ev.player_id, sneaking)
+    } else if sneaking || !live.attune(part, ev.item_hash) {
+        return false
+    }
+    live.want_open = false
+    marrow.Core.cancel_event()
+    true
+}
+
+/// The ends that belong with the one at node `at` and sit on the same network.
+pub fn Graph.partners(g: Graph, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    if g.nodes[at].end.link == 0u32 {
+        return out
+    }
+    for i in 0u64..g.nodes.len() {
+        if g.paired(at, i) && g.nodes[i].net == g.nodes[at].net {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// What the tunnel end at node `at` is set to and does, in a sentence or two.
+pub fn Grid.tunnel_text(g: Grid, at: u64) -> str {
+    let end: End = g.graph.nodes[at].end
+    let what: str = end.mode.label()
+    if end.link == 0u32 {
+        return "${what}, not linked. Use a Memory Card on both ends."
+    }
+    let others: u64 = g.graph.partners(at).len()
+    let role: str = if end.output { "output" } else { "input" }
+    let head: str = "${what}, ${role} of link ${link_text(end.link)}"
+    if others == 0u64 {
+        return "${head}. ${if end.output { "Its input is" } else { "Its outputs are" }} not on this network or of another type."
+    }
+    let far: str = if end.output { "" } else if others == 1u64 { " with 1 output" } else { " with ${others} outputs" }
+    if end.mode == TunnelMode.Channels {
+        return "${head}${far}. Passes on ${of_limit(end.through, g.graph.tuning.tunnel_channels())} channels."
+    }
+    if end.load.count > 0u64 {
+        return "${head}${far}. What is behind it is full or does not take this."
+    }
+    "${head}${far}."
+}

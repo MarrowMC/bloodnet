@@ -1,0 +1,73 @@
+namespace bloodnet
+
+priv const PORT_H: f32 = 208.0f32
+
+/// One side of an IO Port: six slots in two columns, with the fill of each cell below it.
+priv fn draw_side(mut live: Live, th: kit_vanilla.VanillaTheme, node: u64, first: u64, label: str, x: f32, y: f32) needs { marrow.Ui } {
+    ui_text("bloodnet.port.side.${first}", label, x, y, UI_DIM)
+    for i in 0u64..PORT_SIDE {
+        let sx: f32 = x + (i % 2u64).to_f32() * 18.0f32
+        let sy: f32 = y + 11.0f32 + (i / 2u64).to_f32() * 23.0f32
+        let at: u64 = live.grid.cell_at(node, first + i) ?? NONE
+        let shown: marrow.ItemView = if at == NONE { marrow.item_view_empty() } else { ui_item(live.grid.cells[at].item(), 1u64) }
+        let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "bloodnet.port.slot.${first + i}", shown, marrow.SLOT_FLAG_DARK, marrow.rect(sx, sy, 18.0f32, 18.0f32))
+        if at == NONE {
+            continue
+        }
+        ui_bar(marrow.rect(sx, sy + 19.0f32, 18.0f32, 2.0f32), live.grid.cells[at].used(), live.grid.cells[at].bytes(), light_color(live.grid.cells[at].light()))
+        if !(act is .None) {
+            ask(mut live, ACT_CELL_OUT, first + i)
+        }
+    }
+}
+
+/// The IO Port's screen: cells to work on at the left, finished ones at the right, and what it does
+/// with them in between.
+pub fn draw_port(mut live: Live) needs { marrow.Ui } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else {
+        live.want_close = true
+        return
+    }
+    let (ox, oy): (f32, f32) = ui_slim(th, "bloodnet.port", "IO Port", PORT_H)
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.close", "Done", true, marrow.rect(ox + GAME_W - 46.0f32, oy + 3.0f32, 38.0f32, 13.0f32)) {
+        live.want_close = true
+    }
+    let x: f32 = ox + GAME_SLOTS
+    let y: f32 = oy + 20.0f32
+    draw_side(mut live, th, node, 0u64, "Input", x, y)
+    draw_side(mut live, th, node, PORT_SIDE, "Output", x + LIST_W - 36.0f32, y)
+    let plan: PortPlan = live.grid.graph.nodes[node].port
+    if side_choice(th, "bloodnet.port.fill", if plan.fill { "Fill cells" } else { "Empty cells" }, if plan.fill { "Moves things from the network into the cells" } else { "Moves things from the cells into the network" }, ox, oy, 0u64) {
+        live.grid.graph.nodes[node].port = PortPlan { fill: !plan.fill, pass: if plan.fill { PassWhen.Empty } else { PassWhen.Full } }
+        live.dirty = true
+    }
+    if side_choice(th, "bloodnet.port.pass", plan.pass.word(), "Passes a cell on ${plan.pass.text()}", ox, oy, 1u64) {
+        live.grid.graph.nodes[node].port = PortPlan { fill: plan.fill, pass: plan.pass.next() }
+        live.dirty = true
+    }
+    if live.grid.graph.nodes[node].upgrades.has(Upgrade.Redstone) {
+        let when: When = live.grid.graph.nodes[node].gate.when
+        if side_choice(th, "bloodnet.port.when", when.word(), "Redstone Card\n${when.text()}", ox, oy, 2u64) {
+            let next: u64 = (when.code().to_u64() + 1u64) % Kind.IoPort.whens().len()
+            live.grid.graph.nodes[node].gate.set(Kind.IoPort.whens()[next])
+            live.dirty = true
+        }
+    }
+    let online: bool = live.grid.graph.online(node)
+    let note: str = if !online {
+        live.grid.offline_text(node)
+    } else if live.grid.graph.nodes[node].is_shut() {
+        "Waits for redstone to ${if live.grid.graph.nodes[node].gate.when == When.WithSignal { "come on" } else { "go off" }}."
+    } else if plan.fill {
+        "Items go from the network into the cells."
+    } else {
+        "Items go from the cells into the network."
+    }
+    let _: f32 = ui_paragraph("bloodnet.port.note", note, x + 43.0f32, y + 11.0f32, LIST_W - 86.0f32, 8u64, if online { UI_DIM } else { UI_BAD })
+    draw_side_cards(mut live, node, ox, oy)
+    let (slot, pick): (i32, marrow.SlotAction) = live.draw_bag(th, x, oy + 113.0f32)
+    if slot >= 0i32 && !(pick is .None) && !live.offer_cards(node, slot.to_u64(), pick is .PickupHalf) {
+        ask(mut live, ACT_CELL_IN, slot.to_u64())
+    }
+}

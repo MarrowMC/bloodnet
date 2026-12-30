@@ -1,0 +1,12 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "misc",
+  "ingredients": [
+    "minecraft:redstone_torch",
+    "bloodnet:circuit_sensor"
+  ],
+  "result": {
+    "id": "bloodnet:level_emitter",
+    "count": 1
+  }
+}

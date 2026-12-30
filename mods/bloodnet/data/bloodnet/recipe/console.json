@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "FGF",
+    "FLF",
+    "III"
+  ],
+  "key": {
+    "F": "bloodnet:filament",
+    "G": "minecraft:glass_pane",
+    "L": "bloodnet:circuit_interface",
+    "I": "minecraft:iron_ingot"
+  },
+  "result": {
+    "id": "bloodnet:console",
+    "count": 1
+  }
+}

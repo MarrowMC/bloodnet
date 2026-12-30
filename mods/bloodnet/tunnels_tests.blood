@@ -1,0 +1,343 @@
+namespace bloodnet
+
+priv fn up(x: i32, y: i32, z: i32) -> Pos {
+    Pos.at(0i32, x, 64i32 + y, z)
+}
+
+priv fn u_at(g: Graph, pos: Pos) -> u64 {
+    g.find(pos) ?? NONE
+}
+
+/// Sets the tunnel end at `pos`.
+priv fn u_link(mut g: Graph, pos: Pos, link: u32, output: bool) {
+    let at: u64 = u_at(g, pos)
+    assert at != NONE
+    g.nodes[at].end.link = link
+    g.nodes[at].end.output = output
+    g.nodes[at].end.live = true
+}
+
+/// A Controller at x=0 with a tunnel's input against it, and `outputs` outputs a little way off
+/// on the same carrying cable, each against a dense cable with `each` Terminals behind it.
+///
+/// The carrying cable runs along y=2 and is a network of its own.
+priv fn u_world(outputs: i32, each: i32) -> Graph {
+    let g: Graph = Graph.new()
+    assert g.add(up(0i32, 0i32, 0i32), Kind.Heart)
+    assert g.add(up(0i32, 1i32, 0i32), Kind.Capillary)
+    assert g.add(up(0i32, 1i32, 0i32).on(FACE_DOWN), Kind.Tunnel)
+    u_link(mut g, up(0i32, 1i32, 0i32).on(FACE_DOWN), 7u32, false)
+    for i in 1i32..outputs * 10i32 + 1i32 {
+        assert g.add(up(i, 1i32, 0i32), Kind.Capillary)
+    }
+    for o in 1i32..outputs + 1i32 {
+        let x: i32 = o * 10i32
+        assert g.add(up(x, 1i32, 0i32).on(FACE_DOWN), Kind.Tunnel)
+        u_link(mut g, up(x, 1i32, 0i32).on(FACE_DOWN), 7u32, true)
+        assert g.add(up(x, 0i32, 0i32), Kind.Artery)
+        // Branches of eight Terminals hang off a line of dense cable.
+        let left: i32 = each
+        let z: i32 = 1i32
+        while left > 0i32 {
+            assert g.add(up(x, 0i32, z), Kind.Artery)
+            for y in 1i32..3i32 {
+                assert g.add(up(x, 0i32 - y, z), Kind.Vein)
+                for face in [FACE_NORTH, FACE_SOUTH, FACE_EAST, FACE_WEST] {
+                    if left > 0i32 {
+                        assert g.add(up(x, 0i32 - y, z).on(face), Kind.Console)
+                        left = left - 1i32
+                    }
+                }
+            }
+            z = z + 1i32
+        }
+    }
+    g.rebuild()
+    g
+}
+
+test "a channel tunnel joins two pieces of a network and stays out of it" {
+    let g: Graph = u_world(1i32, 3i32)
+    let heart: u64 = u_at(g, up(0i32, 0i32, 0i32))
+    let input: u64 = u_at(g, up(0i32, 1i32, 0i32).on(FACE_DOWN))
+    let output: u64 = u_at(g, up(10i32, 1i32, 0i32).on(FACE_DOWN))
+    let far: u64 = u_at(g, up(10i32, 0i32, 0i32))
+    assert g.nodes[far].net == g.nodes[heart].net
+    assert g.nodes[far].parent == heart && g.nodes[far].depth == 1u32
+    assert g.nets[g.nodes[heart].net].channels == 3u64 && g.nets[g.nodes[heart].net].wanted == 3u64
+    assert g.nodes[input].end.through == 3u64 && g.nodes[output].end.through == 3u64
+    // The carrying network is its own, with the two ends as its devices.
+    assert g.nodes[input].net != g.nodes[heart].net && g.nodes[input].net == g.nodes[output].net
+    assert g.nets[g.nodes[input].net].channels == 2u64
+    // It works the other way round too, with the Controller at an output.
+    g.nodes[input].end.output = true
+    g.nodes[output].end.output = false
+    g.rebuild()
+    assert g.nodes[far].net == g.nodes[heart].net
+}
+
+test "a tunnel that is not linked, or has no energy, joins nothing" {
+    let g: Graph = u_world(1i32, 3i32)
+    let heart: u64 = u_at(g, up(0i32, 0i32, 0i32))
+    let output: u64 = u_at(g, up(10i32, 1i32, 0i32).on(FACE_DOWN))
+    let far: u64 = u_at(g, up(10i32, 0i32, 0i32))
+    g.nodes[output].end.live = false
+    g.rebuild()
+    assert g.nodes[far].net != g.nodes[heart].net
+    g.nodes[output].end.live = true
+    g.nodes[output].end.link = 8u32
+    g.rebuild()
+    assert g.nodes[far].net != g.nodes[heart].net
+    g.nodes[output].end.link = 7u32
+    g.nodes[output].end.mode = TunnelMode.Items
+    g.rebuild()
+    assert g.nodes[far].net != g.nodes[heart].net
+    g.nodes[output].end.mode = TunnelMode.Channels
+    g.rebuild()
+    assert g.nodes[far].net == g.nodes[heart].net
+}
+
+test "the outputs of a tunnel share its thirty-two channels" {
+    let g: Graph = u_world(2i32, 20i32)
+    let heart: u64 = u_at(g, up(0i32, 0i32, 0i32))
+    let input: u64 = u_at(g, up(0i32, 1i32, 0i32).on(FACE_DOWN))
+    let near: u64 = u_at(g, up(10i32, 1i32, 0i32).on(FACE_DOWN))
+    let last: u64 = u_at(g, up(20i32, 1i32, 0i32).on(FACE_DOWN))
+    assert g.nets[g.nodes[heart].net].wanted == 40u64
+    assert g.nets[g.nodes[heart].net].channels == 32u64
+    assert g.nodes[input].end.through == 32u64
+    assert g.nodes[near].end.through + g.nodes[last].end.through == 32u64
+    assert g.nodes[near].end.through > 0u64 && g.nodes[last].end.through > 0u64
+}
+
+/// A Controller, a first tunnel from it to a second carrying cable at y=10, and on that cable
+/// the two ends of an inner tunnel between two loose Drives.
+priv fn u_nested(mode: TunnelMode) -> Graph {
+    let g: Graph = u_world(1i32, 0i32)
+    for x in 10i32..21i32 {
+        assert g.add(up(x, -1i32, 0i32), Kind.Capillary)
+    }
+    for x in [12i32, 20i32] {
+        let end: Pos = up(x, -1i32, 0i32).on(FACE_DOWN)
+        assert g.add(end, Kind.Tunnel)
+        u_link(mut g, end, 9u32, x == 20i32)
+        let at: u64 = u_at(g, end)
+        g.nodes[at].end.mode = mode
+        assert g.add(up(x, -2i32, 0i32), Kind.Drive)
+    }
+    g.rebuild()
+    g
+}
+
+test "the channel of a channel tunnel does not pass through another one" {
+    let g: Graph = u_nested(TunnelMode.Channels)
+    let heart: u64 = u_at(g, up(0i32, 0i32, 0i32))
+    let inner: u64 = u_at(g, up(12i32, -1i32, 0i32).on(FACE_DOWN))
+    let a: u64 = u_at(g, up(12i32, -2i32, 0i32))
+    let b: u64 = u_at(g, up(20i32, -2i32, 0i32))
+    assert g.nodes[inner].net == g.nodes[heart].net
+    assert !g.nodes[inner].fed && !g.nodes[inner].end.open
+    assert g.nodes[a].net != g.nodes[b].net
+    // Tunnels of other types may.
+    let g2: Graph = u_nested(TunnelMode.Items)
+    let item: u64 = u_at(g2, up(12i32, -1i32, 0i32).on(FACE_DOWN))
+    assert g2.nodes[item].fed && g2.nodes[item].net == g2.nodes[u_at(g2, up(0i32, 0i32, 0i32))].net
+}
+
+test "a tunnel that leads into the network that carries it closes instead of flickering" {
+    let g: Graph = u_world(1i32, 0i32)
+    // The far side now touches the carrying cable.
+    assert g.add(up(9i32, 0i32, 0i32), Kind.Artery)
+    g.rebuild()
+    let output: u64 = u_at(g, up(10i32, 1i32, 0i32).on(FACE_DOWN))
+    let heart: u64 = u_at(g, up(0i32, 0i32, 0i32))
+    assert g.nodes[output].net != g.nodes[heart].net
+    let open: bool = g.nodes[output].end.open
+    g.rebuild()
+    assert g.nodes[output].end.open == open && !open
+}
+
+test "tunnels sit on the network they serve as well" {
+    // The input stands against the Controller, on a cable that also comes from it.
+    let g: Graph = Graph.new()
+    assert g.add(up(0i32, 0i32, 0i32), Kind.Heart)
+    for x in 1i32..6i32 {
+        assert g.add(up(x, 0i32, 0i32), Kind.Capillary)
+    }
+    assert g.add(up(1i32, 1i32, 0i32), Kind.Capillary)
+    assert g.add(up(1i32, 1i32, 0i32).on(FACE_WEST), Kind.Tunnel)
+    assert g.add(up(0i32, 1i32, 0i32), Kind.Heart)
+    assert g.add(up(5i32, 0i32, 0i32).on(FACE_EAST), Kind.Tunnel)
+    assert g.add(up(6i32, 0i32, 0i32), Kind.Drive)
+    u_link(mut g, up(1i32, 1i32, 0i32).on(FACE_WEST), 3u32, false)
+    u_link(mut g, up(5i32, 0i32, 0i32).on(FACE_EAST), 3u32, true)
+    g.rebuild()
+    let drive: u64 = u_at(g, up(6i32, 0i32, 0i32))
+    assert g.nodes[drive].fed && g.nodes[drive].net == g.nodes[u_at(g, up(0i32, 0i32, 0i32))].net
+    // Two ends and the Drive, which takes nothing from the cable: its way is through the tunnel.
+    assert g.nets[g.nodes[drive].net].channels == 3u64
+    assert g.nodes[u_at(g, up(5i32, 0i32, 0i32))].channels == 1u64
+}
+
+test "tunnel ends keep their settings in the save" {
+    let g: Grid = Grid.unmetered()
+    assert g.place(up(0i32, 0i32, 0i32), Kind.Capillary)
+    assert g.place(up(0i32, 0i32, 0i32).on(FACE_UP), Kind.Tunnel)
+    let at: u64 = g.graph.find(up(0i32, 0i32, 0i32).on(FACE_UP)) ?? NONE
+    g.graph.nodes[at].end = End { mode: TunnelMode.Energy, link: 70000u32, output: true, live: true, ..End.new() }
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    let b: u64 = back.graph.find(up(0i32, 0i32, 0i32).on(FACE_UP)) ?? NONE
+    let e: End = back.graph.nodes[b].end
+    assert e.mode == TunnelMode.Energy && e.link == 70000u32 && e.output && e.live && !e.open
+}
+
+test "every part has the picture that was made for it" {
+    let kinds: Vec<Kind> = part_kinds()
+    assert kinds.len() == PART_SKINS
+    for i in 0u64..kinds.len() {
+        assert skin_of_part(kinds[i]) == i
+    }
+}
+
+/// Four tunnel ends on one cable, on top of the blocks at x = 0 to 3.
+priv fn u_ends() -> Live {
+    let live: Live = live_fresh()
+    live.grid = Grid.unmetered()
+    for x in 0i32..4i32 {
+        assert live.grid.place(up(x, 0i32, 0i32), Kind.Capillary)
+        assert live.grid.place(up(x, 0i32, 0i32).on(FACE_UP), Kind.Tunnel)
+    }
+    live
+}
+
+priv fn u_end(live: Live, x: i32) -> End {
+    live.grid.graph.nodes[live.grid.graph.find(up(x, 0i32, 0i32).on(FACE_UP)) ?? NONE].end
+}
+
+test "a Memory Card makes one input and any number of outputs" {
+    let live: Live = u_ends()
+    live.use_card(up(1i32, 0i32, 0i32).on(FACE_UP), 5u32, false)
+    assert u_end(live, 1i32).link == 0u32
+    live.use_card(up(0i32, 0i32, 0i32).on(FACE_UP), 5u32, true)
+    let link: u32 = u_end(live, 0i32).link
+    assert link != 0u32 && !u_end(live, 0i32).output
+    assert live.attune(up(0i32, 0i32, 0i32).on(FACE_UP), marrow.channel_hash("minecraft:hopper"))
+    live.use_card(up(0i32, 0i32, 0i32).on(FACE_UP), 5u32, true)
+    assert u_end(live, 0i32).link == link
+    for x in 1i32..3i32 {
+        live.use_card(up(x, 0i32, 0i32).on(FACE_UP), 5u32, false)
+        // An output takes over what its input carries.
+        assert u_end(live, x).link == link && u_end(live, x).output && u_end(live, x).mode == TunnelMode.Items
+    }
+    let at: u64 = live.grid.graph.find(up(0i32, 0i32, 0i32).on(FACE_UP)) ?? NONE
+    assert live.grid.graph.partners(at).len() == 2u64
+    // The input cannot become an output of itself, and another player has another card.
+    live.use_card(up(0i32, 0i32, 0i32).on(FACE_UP), 5u32, false)
+    assert !u_end(live, 0i32).output
+    live.use_card(up(3i32, 0i32, 0i32).on(FACE_UP), 6u32, false)
+    assert u_end(live, 3i32).link == 0u32
+    // An output that is made an input gets a link of its own.
+    live.use_card(up(2i32, 0i32, 0i32).on(FACE_UP), 5u32, true)
+    assert u_end(live, 2i32).link != link && !u_end(live, 2i32).output
+    assert live.grid.graph.partners(at).len() == 1u64
+}
+
+test "a tunnel changes with the items that AE2 uses for it" {
+    let live: Live = u_ends()
+    let pos: Pos = up(0i32, 0i32, 0i32).on(FACE_UP)
+    for (item, mode) in [
+        ("minecraft:chest", TunnelMode.Items),
+        ("minecraft:bucket", TunnelMode.Fluids),
+        ("bloodnet:cell", TunnelMode.Energy),
+        ("bloodnet:artery", TunnelMode.Channels),
+        ("minecraft:hopper", TunnelMode.Items),
+    ] {
+        assert live.attune(pos, marrow.channel_hash(item))
+        assert u_end(live, 0i32).mode == mode
+    }
+    assert !live.attune(pos, marrow.channel_hash("minecraft:stone"))
+    assert !live.attune(up(0i32, 0i32, 0i32), marrow.channel_hash("minecraft:chest"))
+}
+
+test "link numbers do not repeat" {
+    let live: Live = u_ends()
+    let first: u32 = live.grid.graph.free_link(1u64)
+    live.grid.graph.nodes[1u64].end.link = first
+    assert live.grid.graph.free_link(1u64) != first && live.grid.graph.free_link(1u64) != 0u32
+    assert link_text(0x3F2Au32) == "3F2A"
+}
+
+test "outputs share what arrives as evenly as can be" {
+    assert share(64u64, 2u64, 0u64) == 32u64 && share(64u64, 2u64, 1u64) == 32u64
+    assert share(5u64, 3u64, 0u64) == 2u64 && share(5u64, 3u64, 1u64) == 2u64 && share(5u64, 3u64, 2u64) == 1u64
+    assert share(5u64, 0u64, 0u64) == 0u64
+}
+
+test "what waits in a tunnel is saved, and comes out when the tunnel goes" {
+    let live: Live = u_ends()
+    let pos: Pos = up(0i32, 0i32, 0i32).on(FACE_UP)
+    let at: u64 = live.grid.graph.find(pos) ?? NONE
+    assert live.attune(pos, marrow.channel_hash("minecraft:chest"))
+    live.grid.graph.nodes[at].end.load = Load { item: 777u64, count: 12u64, pin: 0u32 }
+    let .Some(back) = Grid.decode(live.grid.encode()) else { assert false; return }
+    let b: u64 = back.graph.find(pos) ?? NONE
+    assert back.graph.nodes[b].end.load.item == 777u64 && back.graph.nodes[b].end.load.count == 12u64
+    assert live.grid.remove(pos) == .Some(Kind.Tunnel)
+    assert live.grid.remnants.len() == 1u64 && live.grid.remnants[0u64].load.count == 12u64
+    // The same when it is made to carry something else.
+    let pos2: Pos = up(1i32, 0i32, 0i32).on(FACE_UP)
+    let at2: u64 = live.grid.graph.find(pos2) ?? NONE
+    live.grid.graph.nodes[at2].end.mode = TunnelMode.Items
+    live.grid.graph.nodes[at2].end.load = Load { item: 5u64, count: 3u64, pin: 0u32 }
+    assert live.attune(pos2, marrow.channel_hash("minecraft:bucket"))
+    assert live.grid.remnants.len() == 2u64 && live.grid.remnants[1u64].mode == TunnelMode.Items
+}
+
+test "a tunnel says what is wrong with it" {
+    let live: Live = u_ends()
+    let first: Pos = up(0i32, 0i32, 0i32).on(FACE_UP)
+    let second: Pos = up(1i32, 0i32, 0i32).on(FACE_UP)
+    let fault: fn(Live, Pos) -> Option<FaultKind> = u_fault
+    assert fault(live, first) == .Some(FaultKind.TunnelLoose)
+    live.use_card(first, 5u32, true)
+    assert fault(live, first) == .Some(FaultKind.TunnelAlone)
+    live.use_card(second, 5u32, false)
+    assert fault(live, first) == .None && fault(live, second) == .None
+    assert live.attune(second, marrow.channel_hash("minecraft:bucket"))
+    assert fault(live, first) == .Some(FaultKind.TunnelAlone) && fault(live, second) == .Some(FaultKind.TunnelAlone)
+    assert live.attune(first, marrow.channel_hash("minecraft:bucket"))
+    assert fault(live, first) == .None
+    let at: u64 = live.grid.graph.find(first) ?? NONE
+    live.grid.graph.nodes[at].end.load = Load { item: 9u64, count: 81u64, pin: 0u32 }
+    assert fault(live, first) == .Some(FaultKind.TunnelStuck)
+    // A channel tunnel behind another one names that as the reason, not a full cable.
+    let g: Grid = Grid.unmetered()
+    g.graph = u_nested(TunnelMode.Channels)
+    g.rebuild()
+    let inner: Pos = up(12i32, -1i32, 0i32).on(FACE_DOWN)
+    let .Some(why) = g.block_fault(inner) else { assert false; return }
+    assert why.kind == FaultKind.TunnelNested
+}
+
+/// The fault that the network of the block at `pos` lists for it.
+priv fn u_fault(live: Live, pos: Pos) -> Option<FaultKind> {
+    let at: u64 = live.grid.graph.find(pos) ?? NONE
+    for f in live.grid.faults(live.grid.graph.nodes[at].net) {
+        if f.pos == pos {
+            return .Some(f.kind)
+        }
+    }
+    .None
+}
+
+test "a cable grows an arm towards a channel tunnel that looks at it" {
+    let g: Graph = u_world(1i32, 1i32)
+    let out: Pos = up(10i32, 1i32, 0i32).on(FACE_DOWN)
+    let far: u64 = u_at(g, up(10i32, 0i32, 0i32))
+    let up_bit: u8 = 1u8 << 4u8
+    assert (g.links(far, 63u8) & up_bit) != 0u8
+    let end: u64 = u_at(g, out)
+    g.nodes[end].end.mode = TunnelMode.Items
+    g.rebuild()
+    assert (g.links(far, 63u8) & up_bit) == 0u8
+}

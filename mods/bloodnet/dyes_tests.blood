@@ -1,0 +1,76 @@
+namespace bloodnet
+
+priv fn at_x(x: i32) -> Pos {
+    Pos.at(0i32, x, 64i32, 0i32)
+}
+
+priv const RED: u8 = 14u8
+priv const BLUE: u8 = 11u8
+
+test "every dyed cable is a block and an item of its own" {
+    assert dyed_wares().len() == 80u64
+    let lowest: u64 = id_of(COVER_PATH)
+    let seen: Map<u64, bool> = Map.new<u64, bool>()
+    for w in dyed_wares() {
+        let hash: u64 = id_of(w.kind.path_in(w.tint))
+        assert hash > lowest
+        assert !seen.contains(hash)
+        seen.insert(hash, true)
+        assert ware_of_hash(hash) == .Some(w)
+        assert kind_of_hash(hash) == .Some(w.kind)
+    }
+    assert Kind.Vein.path_in(RED) == "red_dyed_vein"
+    assert Kind.Vein.label_in(RED) == "Red Covered Cable"
+    assert Kind.Spine.label_in(3u8) == "Light Blue Dense Smart Cable"
+    // Nothing else comes in a colour.
+    assert Kind.Heart.path_in(RED) == "heart"
+    assert Kind.Vein.path_in(TINT_PLAIN) == "vein"
+    assert ware_of_hash(id_of("vein")) == .Some(Ware { kind: Kind.Vein, tint: TINT_PLAIN })
+    assert block_looks().len() == all_looks().len() + 80u64
+}
+
+test "a dyed cable has states of its own and shows its arms with them" {
+    let s: Shapes = Shapes.new()
+    let .Some(red) = s.base(Kind.Vein, RED) else { assert false; return }
+    // Counted from the ids by a separate script.
+    assert red.first == ASSUMED_START + 5484u32
+    let g: Grid = Grid.new()
+    assert g.place_dyed(at_x(0i32), Ware { kind: Kind.Vein, tint: RED })
+    assert g.place_dyed(at_x(1i32), Ware { kind: Kind.Nerve, tint: RED })
+    let shown: Vec<Reshape> = g.reshape(s, at_x(0i32), false)
+    assert shown.len() == 2u64
+    assert shown[0u64].state == red.state(2u8)
+    // Red does not join blue; both join a cable without a dye.
+    assert g.place_dyed(at_x(-1i32), Ware { kind: Kind.Vein, tint: BLUE })
+    assert g.graph.nets.len() == 2u64
+    assert g.reshape(s, at_x(-1i32), false).len() == 0u64
+    assert g.place(at_x(2i32), Kind.Vein)
+    assert g.place_dyed(at_x(3i32), Ware { kind: Kind.Vein, tint: BLUE })
+    assert g.graph.nets.len() == 2u64
+}
+
+test "a dyed cable comes off as itself, and keeps its colour in the save" {
+    let live: Live = live_fresh()
+    let pos: Pos = at_x(0i32)
+    assert live.grid.place_dyed(pos, Ware { kind: Kind.Vein, tint: RED })
+    assert live.grid.place(pos.on(FACE_UP), Kind.Console)
+    let .Some(back) = Grid.decode(live.grid.encode()) else { assert false; return }
+    let .Some(at) = back.graph.find(pos) else { assert false; return }
+    assert back.graph.nodes[at].tint == RED
+    live.take_off(pos.on(FACE_UP), false)
+    live.take_off(pos, false)
+    assert live.drops.len() == 2u64
+    assert live.drops[0u64].item == id_of("console")
+    assert live.drops[1u64].item == id_of("red_dyed_vein")
+}
+
+test "a cable gives a Hub its colour" {
+    let live: Live = live_fresh()
+    let hub: Pos = at_x(0i32)
+    assert live.grid.place(hub, Kind.Hub)
+    assert live.grid.place(hub.on(FACE_SOUTH), Kind.Intake)
+    live.tap = .Some(Tap { pos: hub, face: FACE_NORTH, player: 7u32, tick: live.grid.tick })
+    assert live.thread_placed(7u32, hub.step(FACE_NORTH), Ware { kind: Kind.Vein, tint: BLUE })
+    let .Some(at) = live.grid.graph.find(hub) else { assert false; return }
+    assert live.grid.graph.nodes[at].tint == BLUE
+}

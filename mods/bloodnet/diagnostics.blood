@@ -1,0 +1,573 @@
+namespace bloodnet
+
+/// Fill level, in thousandths, from which storage counts as nearly full.
+pub const NEARLY_FULL_PM: u64 = 950u64
+
+/// How bad a fault is.
+@derive(Copy, Eq)
+pub enum Severity {
+    /// Worth knowing.
+    Note,
+    /// Something is slower or tighter than it should be.
+    Warning,
+    /// Something does not work.
+    Failure,
+}
+
+/// The things bloodnet can find wrong with a network.
+@derive(Copy, Eq)
+pub enum FaultKind {
+    /// The network has two Controllers that do not touch.
+    HeartSplit,
+    /// The Controller is longer than 7 blocks on a side.
+    HeartTooLarge,
+    /// A Controller block has neighbours on both sides along more than one axis.
+    HeartCrossed,
+    /// The network has no energy.
+    NoPower,
+    /// The network will run out of energy soon.
+    LowPower,
+    /// The network has no storage cell.
+    NoStorage,
+    /// The cells are nearly full.
+    NearlyFull,
+    /// The cells hold more than they are made for.
+    Overfull,
+    /// A device has no channel, because its route to the Controller is full.
+    NoChannel,
+    /// A network without a Controller has more devices than it can run.
+    Crowded,
+    /// An Outlet Valve has no item chosen.
+    OutletUnset,
+    /// A valve touches no container it can use.
+    ValveAlone,
+    /// A Shunt has no Shunt of another network next to it.
+    ShuntAlone,
+    /// There are Pattern Providers but no crafting storage to run a job with.
+    NoCompute,
+    /// An end of a P2P Tunnel was never linked.
+    TunnelLoose,
+    /// An end of a P2P Tunnel is linked, but its other side is not on this network.
+    TunnelAlone,
+    /// The channel of a channel tunnel would have to pass through another channel tunnel.
+    TunnelNested,
+    /// The input of a P2P Tunnel holds something that no output takes.
+    TunnelStuck,
+    /// A machine is missing in the row of a fabrication line; the fault's block is the kind of it.
+    LineLacks,
+    /// Two Lithography Machines stand in one row.
+    LineDoubled,
+    /// There are more machines in a row than a fabrication line can have.
+    LineTooLong,
+    /// A fabrication line has no mask, or not the one for its ingredients.
+    LineNoMask,
+    /// The finished dies in a fabrication line leave no room for more.
+    LineFull,
+    /// What a fabrication line is to make needs better optics; the fault's value is which.
+    LineCoarse,
+}
+
+/// Stable number for a fault kind, used in the event log.
+pub fn FaultKind.code(k: FaultKind) -> u64 {
+    match k {
+        .HeartSplit => 2u64,
+        .HeartTooLarge => 13u64,
+        .HeartCrossed => 14u64,
+        .NoPower => 15u64,
+        .LowPower => 16u64,
+        .NoStorage => 3u64,
+        .NearlyFull => 4u64,
+        .Overfull => 5u64,
+        .NoChannel => 17u64,
+        .Crowded => 18u64,
+        .OutletUnset => 9u64,
+        .ValveAlone => 12u64,
+        .ShuntAlone => 10u64,
+        .NoCompute => 11u64,
+        .TunnelLoose => 40u64,
+        .TunnelAlone => 41u64,
+        .TunnelNested => 42u64,
+        .TunnelStuck => 43u64,
+        .LineLacks => 50u64,
+        .LineDoubled => 51u64,
+        .LineTooLong => 52u64,
+        .LineNoMask => 53u64,
+        .LineFull => 54u64,
+        .LineCoarse => 55u64,
+    }
+}
+
+/// How bad this kind of fault is.
+pub fn FaultKind.severity(k: FaultKind) -> Severity {
+    match k {
+        .HeartSplit => Severity.Failure,
+        .HeartTooLarge => Severity.Failure,
+        .HeartCrossed => Severity.Failure,
+        .NoPower => Severity.Failure,
+        .Overfull => Severity.Failure,
+        .LowPower => Severity.Warning,
+        .NoStorage => Severity.Note,
+        .NearlyFull => Severity.Warning,
+        .NoChannel => Severity.Failure,
+        .Crowded => Severity.Failure,
+        .NoCompute => Severity.Warning,
+        .OutletUnset => Severity.Note,
+        .ValveAlone => Severity.Note,
+        .ShuntAlone => Severity.Note,
+        .TunnelLoose => Severity.Note,
+        .TunnelAlone => Severity.Warning,
+        .TunnelNested => Severity.Failure,
+        .TunnelStuck => Severity.Warning,
+        .LineLacks => Severity.Note,
+        .LineDoubled => Severity.Failure,
+        .LineTooLong => Severity.Failure,
+        .LineNoMask => Severity.Note,
+        .LineFull => Severity.Warning,
+        .LineCoarse => Severity.Note,
+    }
+}
+
+/// One thing found wrong.
+@derive(Copy)
+pub struct Fault {
+    pub kind: FaultKind
+    /// Where it is: the block concerned, or the Heart for a network-wide fault.
+    pub pos: Pos
+    /// The block kind concerned, as a `Kind` code.
+    pub block: u8
+    /// A number that goes with the fault: a load in thousandths, an item count.
+    pub value: u64
+    /// A second number, where one helps.
+    pub extra: u64
+}
+
+/// `part` of `whole` in thousandths, never more than 1000.
+pub fn permille(part: u64, whole: u64) -> u64 {
+    if whole == 0u64 {
+        return 0u64
+    }
+    if part >= whole {
+        return 1000u64
+    }
+    if whole < (1u64 << 50u64) {
+        return part * 1000u64 / whole
+    }
+    least(part / (whole / 1000u64), 1000u64)
+}
+
+/// One block on the way from a device to the root.
+@derive(Copy)
+pub struct Hop {
+    pub pos: Pos
+    pub kind: Kind
+    /// Channels that pass through it, its own included.
+    pub channels: u64
+    /// The most it can pass on; 0 for a Controller, which has no limit of its own.
+    pub limit: u64
+    /// Smoothed items a tick through it, in thousandths.
+    pub rate: u64
+}
+
+/// The route from the block at `node` to the root, device first. Empty when no Heart reaches it.
+pub fn Graph.route(g: Graph, node: u64) -> Vec<Hop> {
+    let hops: Vec<Hop> = Vec.new<Hop>()
+    if node >= g.nodes.len() || g.nodes[node].net == NONE {
+        return hops
+    }
+    let at: u64 = node
+    while at != NONE {
+        hops.push(Hop {
+            pos: g.nodes[at].pos
+            kind: g.nodes[at].kind
+            channels: g.nodes[at].channels
+            limit: if g.nodes[at].kind == Kind.Heart { 0u64 } else { g.tuning.channels_of(g.nodes[at].kind) }
+            rate: g.nodes[at].rate
+        })
+        at = g.nodes[at].parent
+    }
+    hops
+}
+
+/// The block on the way from `node` to the root that has the fewest channels left, nearest the
+/// device when several tie. The device itself does not count.
+pub fn Graph.tightest(g: Graph, node: u64) -> Option<Hop> {
+    let best: Option<Hop> = .None
+    for hop in g.route(node) {
+        if hop.limit == 0u64 || hop.pos == g.nodes[node].pos {
+            continue
+        }
+        let free: u64 = minus(hop.limit, hop.channels)
+        let least_free: u64 = if best is .Some(b) { minus(b.limit, b.channels) } else { NONE }
+        if free < least_free {
+            best = .Some(hop)
+        }
+    }
+    best
+}
+
+/// Why the device at `node` has no channel.
+priv fn channel_fault(g: Grid, node: u64) -> Fault {
+    let net: u64 = g.graph.nodes[node].net
+    if g.graph.nets[net].hearts == 0u64 {
+        return Fault {
+            kind: FaultKind.Crowded
+            pos: g.graph.nets[net].root_pos
+            block: g.graph.nodes[g.graph.nets[net].root].kind.code()
+            value: g.graph.nets[net].wanted
+            extra: g.graph.tuning.ad_hoc()
+        }
+    }
+    let limit: u64 = if g.graph.tunnel_full(node) {
+        g.graph.tuning.tunnel_channels()
+    } else if g.graph.tightest(node) is .Some(h) {
+        h.limit
+    } else {
+        CHANNELS_NORMAL * g.graph.tuning.channels
+    }
+    let nested: bool = g.graph.carries_channels(node) && g.graph.leaps(node)
+    Fault {
+        kind: if nested { FaultKind.TunnelNested } else { FaultKind.NoChannel }
+        pos: g.graph.nodes[node].pos
+        block: g.graph.nodes[node].kind.code()
+        value: limit
+        extra: 0u64
+    }
+}
+
+/// Everything wrong with network `net`, worst first.
+pub fn Grid.faults(g: Grid, net: u64) -> Vec<Fault> {
+    let out: Vec<Fault> = Vec.new<Fault>()
+    if net >= g.graph.nets.len() {
+        return out
+    }
+    if g.graph.nodes[g.graph.nets[net].root].kind.stands_alone() {
+        // A Cell Workbench is no network and lacks nothing.
+        return out
+    }
+    let root: Pos = g.graph.nets[net].root_pos
+    let code_at: u8 = g.graph.nodes[g.graph.nets[net].root].kind.code()
+    if heart_fault_kind(g.graph.nets[net].fault) is .Some(kind) {
+        out.push(Fault { kind, pos: root, block: code_at, value: g.graph.nets[net].hearts, extra: 0u64 })
+        return out
+    }
+    let at: u64 = g.graph.nets[net].state
+    if !g.graph.nets[net].powered {
+        out.push(Fault { kind: FaultKind.NoPower, pos: root, block: code_at, value: g.energy_of(at) / MILLI, extra: g.states[at].draw })
+        return out
+    }
+    if g.power_left(at) is .Some(secs) {
+        if secs < LOW_POWER_SECONDS {
+            out.push(Fault { kind: FaultKind.LowPower, pos: root, block: code_at, value: secs, extra: 0u64 })
+        }
+    }
+    let used: u64 = g.states[at].ledger.used
+    let capacity: u64 = g.states[at].ledger.capacity
+    if g.states[at].mounts.is_empty() && g.only_chips(net) {
+        // A line or a Mask Writer that stands alone with its energy needs no storage.
+    } else if g.states[at].mounts.is_empty() {
+        out.push(Fault { kind: FaultKind.NoStorage, pos: root, block: code_at, value: 0u64, extra: 0u64 })
+    } else if g.states[at].ledger.cells == 0u64 {
+        // Its storage is behind Storage Buses, which say themselves when they have no room.
+    } else if used > capacity {
+        out.push(Fault { kind: FaultKind.Overfull, pos: root, block: code_at, value: used, extra: capacity })
+    } else if permille(used, capacity) >= NEARLY_FULL_PM {
+        out.push(Fault { kind: FaultKind.NearlyFull, pos: root, block: code_at, value: used, extra: capacity })
+    }
+    let stations: u64 = 0u64
+    let crowded: bool = false
+    for i in 0u64..g.graph.nodes.len() {
+        if g.graph.nodes[i].net != net {
+            continue
+        }
+        let kind: Kind = g.graph.nodes[i].kind
+        let code: u8 = kind.code()
+        let pos: Pos = g.graph.nodes[i].pos
+        if kind.is_provider() {
+            stations = stations + 1u64
+        }
+        if !g.graph.nodes[i].fed {
+            let f: Fault = channel_fault(g, i)
+            // Without a Controller all devices stop for one and the same reason.
+            if f.kind != FaultKind.Crowded || !crowded {
+                out.push(f)
+            }
+            crowded = crowded || f.kind == FaultKind.Crowded
+        }
+        if kind == Kind.Outlet && g.graph.nodes[i].bus.is_open() {
+            out.push(Fault { kind: FaultKind.OutletUnset, pos, block: code, value: 0u64, extra: 0u64 })
+        }
+        if kind is .Intake | .Outlet | .StorageBus && g.graph.nodes[i].probed && g.graph.nodes[i].ports == 0u32 {
+            out.push(Fault { kind: FaultKind.ValveAlone, pos, block: code, value: 0u64, extra: 0u64 })
+        }
+        if kind == Kind.Tunnel && g.graph.nodes[i].fed {
+            if g.tunnel_fault(i) is .Some(wrong) {
+                out.push(Fault { kind: wrong, pos, block: code, value: 0u64, extra: 0u64 })
+            }
+        }
+        if kind.in_line() && g.graph.nodes[i].fed {
+            if g.line_fault(pos) is .Some(f) {
+                out.push(f)
+            }
+        }
+        if kind == Kind.Shunt && !grid_shunt_has_peer(g, i) {
+            out.push(Fault { kind: FaultKind.ShuntAlone, pos, block: code, value: 0u64, extra: 0u64 })
+        }
+    }
+    if stations > 0u64 && g.graph.nets[net].memory == 0u64 {
+        out.push(Fault { kind: FaultKind.NoCompute, pos: root, block: code_at, value: stations, extra: 0u64 })
+    }
+    out.sort_by { (a: Fault, b: Fault) -> std.Ordering => fault_rank(b).cmp(fault_rank(a)) }
+    out
+}
+
+/// The fault that goes with a Controller that is built wrong.
+priv fn heart_fault_kind(f: HeartFault) -> Option<FaultKind> {
+    match f {
+        .None => .None,
+        .Split => .Some(FaultKind.HeartSplit),
+        .TooLarge => .Some(FaultKind.HeartTooLarge),
+        .Crossed => .Some(FaultKind.HeartCrossed),
+    }
+}
+
+/// Seconds until network `state` runs out of energy at the rate of the last minute. Nothing
+/// when it is not losing any, or so little that it lasts for days.
+pub fn Grid.power_left(g: Grid, state: u64) -> Option<u64> {
+    if g.endless(state) {
+        return .None
+    }
+    let samples: u64 = g.states[state].meter.spent.filled
+    let made: u64 = g.states[state].meter.made.sum()
+    let spent: u64 = g.states[state].meter.spent.sum()
+    if samples == 0u64 || spent <= made {
+        return .None
+    }
+    let secs: u64 = g.energy_of(state) / most((spent - made) / samples, 1u64)
+    if secs > AMPLE_SECONDS { .None } else { .Some(secs) }
+}
+
+priv fn fault_rank(f: Fault) -> u64 {
+    let base: u64 = match f.kind.severity() {
+        .Failure => 3000000u64,
+        .Warning => 2000000u64,
+        .Note => 1000000u64,
+    }
+    base + least(f.value, 999999u64)
+}
+
+priv fn grid_shunt_has_peer(g: Grid, node: u64) -> bool {
+    let here: Pos = g.graph.nodes[node].pos
+    for face in 0u8..6u8 {
+        if g.graph.find(here.step(face)) is .Some(other) {
+            if g.graph.nodes[other].kind == Kind.Shunt
+                && g.graph.nodes[other].net != g.graph.nodes[node].net
+                && g.graph.online(other)
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// What is wrong with the tunnel end at `node`, which has a channel.
+priv fn Grid.tunnel_fault(g: Grid, node: u64) -> Option<FaultKind> {
+    let end: End = g.graph.nodes[node].end
+    if end.link == 0u32 {
+        .Some(FaultKind.TunnelLoose)
+    } else if g.graph.partners(node).is_empty() {
+        .Some(FaultKind.TunnelAlone)
+    } else if end.load.count > 0u64 && end.sent == 0u64 {
+        .Some(FaultKind.TunnelStuck)
+    } else {
+        .None
+    }
+}
+
+/// What is wrong with the line of the machine at `pos`. It is told once for a line, at its Lithography Machine,
+/// and at every machine in a row without one.
+priv fn Grid.line_fault(g: Grid, pos: Pos) -> Option<Fault> {
+    let l: u64 = g.fabs.line_of.lookup(pos) ?? NONE
+    if l != NONE && g.fabs.lines[l].pos != pos {
+        return .None
+    }
+    let state: LineState = if l == NONE { g.machine_state(pos) } else { g.line_state(l) }
+    let kind: FaultKind = match state {
+        .Needs(_) => FaultKind.LineLacks,
+        .Doubled if l != NONE => FaultKind.LineDoubled,
+        .TooLong if l != NONE => FaultKind.LineTooLong,
+        .NoMask(_) => FaultKind.LineNoMask,
+        .Empty if !g.fabs.lines[l].has_mask() => FaultKind.LineNoMask,
+        .Full => FaultKind.LineFull,
+        .TooFine(_) => FaultKind.LineCoarse,
+        _ => return .None,
+    }
+    let block: Kind = if state is .Needs(k) { k } else { Kind.Litho }
+    let optics: u8 = if state is .TooFine(die) { g.fabs.book.optics_for(die) } else { 0u8 }
+    .Some(Fault { kind, pos, block: block.code(), value: optics.to_u64(), extra: 0u64 })
+}
+
+/// True for a network with nothing on it but machines of chip making, their energy and cables.
+priv fn Grid.only_chips(g: Grid, net: u64) -> bool {
+    let some: bool = false
+    for n in g.graph.nodes {
+        if n.net == net {
+            if n.kind.is_fab() {
+                some = true
+            } else if !n.kind.is_cable() && !n.kind.is_power() {
+                return false
+            }
+        }
+    }
+    some
+}
+
+/// Why the block at `pos` does not work: its whole network is down, or it has no channel.
+pub fn Grid.block_fault(g: Grid, pos: Pos) -> Option<Fault> {
+    let .Some(node) = g.graph.find(pos) else { return .None }
+    if g.graph.online(node) {
+        return .None
+    }
+    if g.graph.running(g.graph.nodes[node].net) {
+        return .Some(channel_fault(g, node))
+    }
+    let faults: Vec<Fault> = g.faults(g.graph.nodes[node].net)
+    if faults.is_empty() { .None } else { .Some(faults[0u64]) }
+}
+
+/// Why the block at `node` does not work, for a place where it is clear which block that is.
+pub fn Grid.offline_text(g: Grid, node: u64) -> str {
+    let .Some(f) = g.block_fault(g.graph.nodes[node].pos) else { return "This network is not running." }
+    if f.kind == FaultKind.NoChannel {
+        return "No channel: all ${f.value} on its way to the Controller are in use. Add a cable."
+    }
+    f.text()
+}
+
+priv fn kind_label_of(code: u8) -> str {
+    if Kind.from_code(code) is .Some(k) { k.label() } else { "Block" }
+}
+
+/// The fault in plain words, with where it is and what to do about it.
+pub fn Fault.text(f: Fault) -> str {
+    let place: str = "${f.pos.x} ${f.pos.y} ${f.pos.z}"
+    let what: str = kind_label_of(f.block)
+    match f.kind {
+        .HeartSplit => "Two Controllers share this network. Join their blocks into one or separate them.",
+        .HeartTooLarge => "The Controller is too large: at most ${HEART_SPAN_MAX} blocks long, wide and high.",
+        .HeartCrossed => "A Controller block may have Controller blocks on both sides along one axis only. Take away a crossing.",
+        .NoPower => "No energy. Give this network an Energy Acceptor, a Generator or a charged Energy Cell.",
+        .LowPower => "Energy runs out in about ${f.value} seconds: this network uses more than it gets.",
+        .NoStorage => "No storage cells, so this network holds nothing. Put cells in a Drive.",
+        .NearlyFull => "The cells are nearly full: ${group(f.value)} of ${group(f.extra)} bytes.",
+        .Overfull => "The cells hold more than they are made for: ${group(f.value)} of ${group(f.extra)} bytes. Nothing is lost, but nothing more goes in.",
+        .NoChannel => "${what} at ${place} has no channel: its way to the Controller already carries all ${f.value}. Give it another cable, or use Dense Cable where it is full.",
+        .Crowded => "${f.value} devices and no Controller. A network without one runs at most ${f.extra}, so all of them stopped. Add a Controller or take some away.",
+        .OutletUnset => "Export Bus at ${place} has no item chosen. Right-click it and pick one.",
+        .ValveAlone => "${what} at ${place} touches no chest or other container. Place one against it.",
+        .ShuntAlone => "Network Bridge at ${place} has no Network Bridge of another network next to it.",
+        .TunnelLoose => "P2P Tunnel at ${place} is not linked. Sneak and right-click the input with a Memory Card, then right-click the outputs.",
+        .TunnelAlone => "P2P Tunnel at ${place} has no other side on this network that carries the same. Link both ends again with a Memory Card.",
+        .TunnelNested => "P2P Tunnel at ${place} has no channel: a channel tunnel cannot run through another channel tunnel. Connect it to a cable on this side.",
+        .TunnelStuck => "P2P Tunnel at ${place} holds something that none of its outputs takes. Place something against an output that has room for it.",
+        .LineLacks => "The fabrication line at ${place} has no ${what}. Place one in its row, facing the same way.",
+        .LineDoubled => "Two Lithography Machines stand in the row at ${place}, and a fabrication line has one. Take one away.",
+        .LineTooLong => "The row at ${place} has more than ${LINE_MAX} machines, too many for a fabrication line. Take some away.",
+        .LineNoMask => "The fabrication line at ${place} lacks a mask. Right-click it to put one in.",
+        .LineFull => "The fabrication line at ${place} is full of finished dies. Take them out.",
+        .LineCoarse => "The fabrication line at ${place} needs ${optics_label(f.value.to_u8())} for what it is to make.",
+        .NoCompute => "${f.value} Pattern Providers but no crafting CPU to run them. Place a Crafting Storage.",
+    }
+}
+
+/// A network at a glance.
+@derive(Copy)
+pub struct Summary {
+    pub online: bool
+    /// Controller blocks; a network without one is ad-hoc.
+    pub hearts: u64
+    pub blocks: u64
+    pub cables: u64
+    pub devices: u64
+    /// Storage cells, their size and what is in use of it, in bytes.
+    pub cells: u64
+    pub capacity: u64
+    pub used: u64
+    /// Items in storage, and how many different ones.
+    pub stored: u64
+    pub types: u64
+    /// Longest route to the root, in hops.
+    pub max_depth: u32
+    /// Items moved over the last second.
+    pub flow: u64
+    /// Channels in use, channels its devices need, and the most there are in a network without a
+    /// Controller, 0 for no limit.
+    pub channels: u64
+    pub wanted: u64
+    pub ad_hoc: u64
+    pub faults: u64
+    /// Energy stored, what there is room for, and what came in and went out in the last tick.
+    pub energy: u64
+    pub energy_cap: u64
+    pub made: u64
+    pub spent: u64
+    pub endless: bool
+}
+
+/// The fluid in network `state`, in thousandths of a bucket.
+pub fn Grid.fluid_in(g: Grid, state: u64) -> u64 {
+    let fluid: u64 = 0u64
+    g.fluids.for_each { item, _ => fluid = fluid + g.states[state].ledger.count(item) }
+    fluid
+}
+
+/// What network `state` stores, in words, with fluids in buckets.
+pub fn Grid.stored_text(g: Grid, state: u64) -> str {
+    let fluid: u64 = g.fluid_in(state)
+    let items: u64 = minus(g.states[state].ledger.total, fluid)
+    if fluid == 0u64 {
+        return amount_text(Stuff.Items, items)
+    }
+    if items == 0u64 { amount_text(Stuff.Fluids, fluid) } else { "${amount_text(Stuff.Items, items)}, ${amount_text(Stuff.Fluids, fluid)}" }
+}
+
+/// The summary of network `net`.
+pub fn Grid.summary(g: Grid, net: u64) -> Summary {
+    let cables: u64 = 0u64
+    let devices: u64 = 0u64
+    for i in 0u64..g.graph.nodes.len() {
+        if g.graph.nodes[i].net != net {
+            continue
+        }
+        let kind: Kind = g.graph.nodes[i].kind
+        if kind.is_cable() {
+            cables = cables + 1u64
+        } else if !(kind is .Heart | .Hub) {
+            devices = devices + 1u64
+        }
+    }
+    let at: u64 = g.graph.nets[net].state
+    Summary {
+        online: g.graph.running(net)
+        hearts: g.graph.nets[net].hearts
+        blocks: g.graph.nets[net].size
+        cables
+        devices
+        cells: g.states[at].ledger.cells
+        capacity: g.states[at].ledger.capacity
+        used: g.states[at].ledger.used
+        stored: g.states[at].ledger.total
+        types: g.states[at].ledger.stacks.len()
+        max_depth: g.graph.nets[net].max_depth
+        flow: g.states[at].meter.flow.last()
+        channels: g.graph.nets[net].channels
+        wanted: g.graph.nets[net].wanted
+        ad_hoc: g.graph.tuning.ad_hoc()
+        faults: g.faults(net).len()
+        energy: g.energy_of(at)
+        energy_cap: g.energy_of(at) + g.energy_room(at)
+        made: g.states[at].made
+        spent: g.states[at].spent
+        endless: g.endless(at)
+    }
+}

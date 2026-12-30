@@ -1,0 +1,120 @@
+namespace bloodnet
+
+// A cable or a Hub with parts is one of the stand-in blocks in the world, and bloodnet's own data
+// says what is on it. When that data is lost, or a stand-in got there by a command, only the blank
+// block is left. It is then turned into what can still be told from it.
+
+/// Layers of 16 blocks that are searched, and the lowest block of the first.
+priv const MEND_LAYERS: i32 = 24i32
+priv const MEND_BOTTOM: i32 = -64i32
+/// Ticks between two looks for chunks that were loaded in the meantime.
+priv const MEND_EVERY: u64 = 40u64
+/// Most chunks that are looked at in one go.
+priv const MEND_CHUNKS: u64 = 2048u64
+
+/// The search for stand-ins that bloodnet knows nothing about.
+pub struct Mending {
+    /// True in a world that bloodnet has no data for.
+    pub on: bool
+    /// Chunks still to search, as positions of their corner, and those that were searched.
+    pub todo: Vec<Pos>
+    pub seen: Map<Pos, bool>
+}
+
+pub fn Mending.new() -> Mending {
+    Mending { on: false, todo: Vec.new<Pos>(), seen: Map.new<Pos, bool>() }
+}
+
+/// How far `p` is from `(x, z)`, squared.
+priv fn Pos.apart(p: Pos, x: i32, z: i32) -> i64 {
+    let dx: i64 = p.x.to_i64() - x.to_i64()
+    let dz: i64 = p.z.to_i64() - z.to_i64()
+    dx * dx + dz * dz
+}
+
+/// Whether the block with the state number `state` stands in for a cable with parts, `true`, or for
+/// a Hub, `false`. `.None` for any other block.
+pub fn Shapes.stands_for(s: Shapes, state: u32) -> Option<bool> {
+    if state >= s.covered && state < s.covered + CARAPACE_STATES {
+        return .Some(true)
+    }
+    for parts in 1u8..=PARTS_ALL {
+        let sides: u8 = sides_of(parts)
+        if (ShapeBase { first: s.cabled[parts.to_u64()], sides }).holds(state) {
+            return .Some(true)
+        }
+        if (ShapeBase { first: s.held[parts.to_u64()], sides }).holds(state) {
+            return .Some(false)
+        }
+    }
+    .None
+}
+
+/// Puts right the block at `pos`, which has the state number `state`, if it is a stand-in without
+/// a cable or Hub behind it: the first becomes a Glass Cable, the second air. Returns whether it was.
+pub fn Live.mend(mut live: Live, pos: Pos, state: u32) -> bool {
+    if live.shapes.off || live.grid.graph.index.contains(pos) {
+        return false
+    }
+    let .Some(cable) = live.shapes.stands_for(state) else { return false }
+    if !cable {
+        live.hung.push(Reshape { pos, state: 0u32 })
+        return true
+    }
+    let _: bool = live.grid.place(pos, Kind.Capillary)
+    if live.grid.graph.find(pos) is .Some(at) {
+        live.grid.graph.nodes[at].shown = state
+    }
+    live.dirty = true
+    live.touched.push(pos)
+    true
+}
+
+/// Searches one loaded chunk a tick for blank stand-ins, in a world that bloodnet has no data for.
+pub fn Live.run_mending(mut live: Live) needs { marrow.Core, marrow.WorldRead } {
+    if !live.mending.on || live.shapes.off {
+        return
+    }
+    if live.mending.todo.is_empty() {
+        if live.grid.tick % MEND_EVERY != 0u64 {
+            return
+        }
+        let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+        let loaded: Vec<marrow.ChunkCoord> = Vec.filled<marrow.ChunkCoord>(MEND_CHUNKS, marrow.chunk_coord_empty())
+        let n: u32 = marrow.WorldRead.loaded_chunks(dim, 0u32, mut loaded.view_of_mut())
+        for i in 0u64..n.to_u64() {
+            let corner: Pos = Pos.at(dim, loaded[i].cx * 16i32, 0i32, loaded[i].cz * 16i32)
+            if !live.mending.seen.contains(corner) {
+                live.mending.seen.insert(corner, true)
+                live.mending.todo.push(corner)
+            }
+        }
+        // The last one is searched first: what the player stands next to must not wait for the horizon.
+        let at: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+        let (x, z): (i32, i32) = (at.x.floor().to_i32() - 8i32, at.z.floor().to_i32() - 8i32)
+        live.mending.todo.sort_by { (a: Pos, b: Pos) -> std.Ordering => b.apart(x, z).cmp(a.apart(x, z)) }
+        return
+    }
+    let last: u64 = live.mending.todo.len() - 1u64
+    let corner: Pos = live.mending.todo[last]
+    live.mending.todo.truncate(last)
+    let states: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    let mended: u64 = 0u64
+    for layer in 0i32..MEND_LAYERS {
+        let y: i32 = MEND_BOTTOM + layer * 16i32
+        let _: u32 = marrow.WorldRead.get_blocks(corner.dim, corner.x, y, corner.z, 16u32, 16u32, 16u32, mut states.view_of_mut())
+        for i in 0u64..4096u64 {
+            // Vanilla blocks have the low numbers, and an unloaded place the highest.
+            if states[i] < live.shapes.first || states[i] == marrow.BLOCK_UNLOADED {
+                continue
+            }
+            let k: i32 = i.to_i32()
+            if live.mend(Pos.at(corner.dim, corner.x + k % 16i32, y + k / 256i32, corner.z + k / 16i32 % 16i32), states[i]) {
+                mended += 1u64
+            }
+        }
+    }
+    if mended > 0u64 {
+        marrow.Core.log(marrow.LogLevel.Warn, "bloodnet: put ${mended} blocks right whose parts are not in the world's save")
+    }
+}

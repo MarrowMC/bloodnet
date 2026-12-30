@@ -1,0 +1,1605 @@
+namespace bloodnet
+
+// A small stand-in for the game, to run moves against: blocks, animals, chunks that load, unload
+// and are written to disk at their own time, and a power cut at any tick, and in the middle of a
+// save between any two chunks.
+
+priv const PYLON: u32 = 0xFFFF_0001u32
+priv const BARRIER: u32 = 0xFFFF_0002u32
+
+/// One change to a block, to take back at a power cut if it was not on disk yet.
+@derive(Copy)
+priv struct Change {
+    tick: u64
+    pos: Pos
+    old: u32
+}
+
+@derive(Copy)
+priv struct Beast {
+    id: u32
+    pos: Pos
+}
+
+@derive(Copy)
+priv struct Later {
+    tick: u64
+    chunk: Pos
+    load: bool
+}
+
+/// What a save wrote, in the order it did, and what was on disk before. First comes the list of
+/// the chunks that are kept loaded, then the chunks with blocks, then those with animals. The
+/// mod's data are the last, or at some time in between if the game does not wait for its files.
+priv struct Written {
+    order: Vec<Pos>
+    /// How many of `order` are blocks.
+    blocks: u64
+    waited: bool
+    sure: Map<Pos, u64>
+    disk: Vec<Beast>
+    save: Vec<u8>
+    forced: Vec<Pos>
+}
+
+/// Whether the mod is told when it has the game save everything at once.
+@derive(Copy, Eq)
+priv enum Hears {
+    Always,
+    Never,
+    Sometimes,
+    /// Never, but the game saves by itself right after, and does not wait for its files.
+    Fooled,
+}
+
+priv struct Toy {
+    tick: u64
+    blocks: Map<Pos, u32>
+    log: Vec<Change>
+    /// Since when each chunk is surely on disk.
+    sure: Map<Pos, u64>
+    beasts: Vec<Beast>
+    /// Animals on disk, chunk by chunk.
+    disk: Vec<Beast>
+    strip: Map<Pos, bool>
+    /// Chunks of the strip that are asked for.
+    asked: Map<Pos, bool>
+    /// Those that the game will load by itself after a stop, as of its last save.
+    forced: Vec<Pos>
+    later: Vec<Later>
+    frozen: bool
+    /// From a stop until the mod stops time again. What the game loads by itself in the strip is
+    /// alive for these one or two ticks; the tests leave that out.
+    waking: bool
+    /// Ticks that the stopped world goes on for, and when a chunk was let go of last.
+    steps: u64
+    let_go: u64
+    next_save: u64
+    save: Vec<u8>
+    /// The mod hands its data over every five seconds, and the host writes them a little later.
+    own: Option<Vec<u8>>
+    phase: u64
+    hears: Hears
+    /// The game was asked to save everything in this tick, and the answers given after that.
+    flush: bool
+    yes: Vec<Pos>
+    late: Vec<Pos>
+    /// The save that was made in this tick.
+    written: Option<Written>
+    /// The save was cut while an animal was on disk neither where it was nor where it went.
+    gap: bool
+    picture: Vec<(Pos, u32)>
+    herd: Vec<Beast>
+    seed: u64
+    /// Blocks a player put down on the way: what, and when.
+    placed: Vec<(u32, u64)>
+    busy_player: bool
+    /// The game cannot write to disk: what it lets go of is lost.
+    no_disk: bool
+    /// It says of all boxes that they are not the same.
+    mistrust: bool
+    /// Why the last move was called off.
+    why: str
+    note: str
+    /// The player stands in the box until then.
+    inside_until: u64
+}
+
+priv fn Toy.new(seed: u64) -> Toy {
+    Toy {
+        tick: 1000u64
+        blocks: Map.new<Pos, u32>()
+        log: Vec.new<Change>()
+        sure: Map.new<Pos, u64>()
+        beasts: Vec.new<Beast>()
+        disk: Vec.new<Beast>()
+        strip: Map.new<Pos, bool>()
+        asked: Map.new<Pos, bool>()
+        forced: Vec.new<Pos>()
+        later: Vec.new<Later>()
+        frozen: false
+        waking: false
+        steps: 0u64
+        let_go: 0u64
+        next_save: 7000u64
+        save: Vec.new<u8>()
+        own: .None
+        phase: seed % 100u64
+        hears: Hears.Always
+        flush: false
+        yes: Vec.new<Pos>()
+        late: Vec.new<Pos>()
+        written: .None
+        gap: false
+        picture: Vec.new<(Pos, u32)>()
+        herd: Vec.new<Beast>()
+        seed
+        placed: Vec.new<(u32, u64)>()
+        busy_player: false
+        no_disk: false
+        mistrust: false
+        why: ""
+        note: ""
+        inside_until: 0u64
+    }
+}
+
+priv fn Toy.roll(mut w: Toy, n: u64) -> u64 {
+    w.seed = (w.seed * 1103515245u64 + 12345u64) & 0x7FFF_FFFFu64
+    (w.seed >> 8u64) % n
+}
+
+priv fn chunk_of(p: Pos) -> Pos {
+    Pos.at(p.dim, p.x >> 4i32, 0i32, p.z >> 4i32)
+}
+
+priv fn Toy.get(w: Toy, p: Pos) -> u32 {
+    w.blocks.lookup(p) ?? 0u32
+}
+
+priv fn Toy.set(mut w: Toy, p: Pos, v: u32) {
+    let old: u32 = w.get(p)
+    if old == v {
+        return
+    }
+    w.log.push(Change { tick: w.tick, pos: p, old })
+    if v == 0u32 {
+        let _: Option<u32> = w.blocks.remove(p)
+    } else {
+        w.blocks.insert(p, v)
+    }
+}
+
+/// The world near the player is always there. The strip has to be asked for.
+priv fn Toy.has(w: Toy, p: Pos) -> bool {
+    !in_strip(p) || w.strip.contains(chunk_of(p))
+}
+
+priv fn Toy.ready(w: Toy, s: Bounds) -> bool {
+    for c in chunk_list(s) {
+        if !w.has(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn spots(s: Bounds) -> Vec<Pos> {
+    let out: Vec<Pos> = Vec.with_capacity<Pos>(s.volume())
+    for i in 0u64..s.volume() {
+        let (x, y, z): (i32, i32, i32) = s.spot(i)
+        out.push(Pos.at(s.dim, s.x + x, s.y + y, s.z + z))
+    }
+    out
+}
+
+priv fn Toy.fill(mut w: Toy, s: Bounds, only: Option<u32>, v: u32) {
+    if !w.ready(s) {
+        return
+    }
+    for p in spots(s) {
+        if only is .Some(o) {
+            if w.get(p) != o {
+                continue
+            }
+        }
+        w.set(p, v)
+    }
+}
+
+priv fn Toy.paste(mut w: Toy, from: Bounds, to: Bounds) {
+    if !w.ready(from) || !w.ready(to) {
+        return
+    }
+    let a: Vec<Pos> = spots(from)
+    let b: Vec<Pos> = spots(to)
+    for i in 0u64..a.len() {
+        w.set(b[i], w.get(a[i]))
+    }
+}
+
+/// True when every block of `a` is the same in `b`; with `masked`, air in `a` does not count.
+priv fn Toy.same(w: Toy, a: Bounds, b: Bounds, masked: bool) -> bool {
+    if !w.ready(a) || !w.ready(b) {
+        return false
+    }
+    let p: Vec<Pos> = spots(a)
+    let q: Vec<Pos> = spots(b)
+    for i in 0u64..p.len() {
+        let v: u32 = w.get(p[i])
+        if v != w.get(q[i]) && !(masked && v == 0u32) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn Toy.empty(w: Toy, s: Bounds) -> bool {
+    for p in spots(s) {
+        if w.get(p) != 0u32 {
+            return false
+        }
+    }
+    w.ready(s)
+}
+
+/// Writes the animals of the loaded chunks, or of one chunk, to disk.
+priv fn Toy.save_beasts(mut w: Toy, only: Option<Pos>) {
+    let keep: Vec<Beast> = Vec.new<Beast>()
+    for b in w.disk {
+        let written: bool = if only is .Some(c) { chunk_of(b.pos) == c } else { w.has(b.pos) }
+        if !written {
+            keep.push(b)
+        }
+    }
+    for b in w.beasts {
+        if only is .Some(c) {
+            if chunk_of(b.pos) != c {
+                continue
+            }
+        }
+        keep.push(b)
+    }
+    w.disk = move keep
+}
+
+priv fn Toy.order(mut w: Toy, o: Order) {
+    // Else it is not known whether that save has it.
+    assert !w.flush
+    match o {
+        .Freeze { on } => {
+            w.waking = false
+            w.frozen = on
+            w.steps = 0u64
+        }
+        .Tick => {
+            // Else the strip would move for a moment.
+            assert w.frozen && w.tick > w.let_go
+            w.steps = 4u64
+        }
+        .Save => { w.next_save = least(w.next_save, w.tick + 300u64) }
+        .Flush => { w.flush = true }
+        .Force { at, on } => {
+            if !in_strip(Pos.at(at.dim, at.x, at.y, at.z)) {
+                return
+            }
+            if !on {
+                w.let_go = w.tick
+            }
+            for c in chunk_list(at) {
+                if !on && !(w.asked.lookup(chunk_of(c)) ?? false) {
+                    continue
+                }
+                w.asked.insert(chunk_of(c), on)
+                w.later.push(Later { tick: w.tick + 2u64 + w.roll(6u64), chunk: chunk_of(c), load: on })
+            }
+        }
+        .Clone { from, to } => w.paste(from, to),
+        .Wall { at } => w.fill(at, .None, BARRIER),
+        .Unwall { at } => w.fill(at, .Some(BARRIER), 0u32),
+        .Bar { at, clear_of } => {
+            if w.tick >= w.inside_until {
+                w.fill(at, .Some(0u32), BARRIER)
+            }
+        }
+        .Put { from, to } => {
+            w.fill(to, .Some(BARRIER), 0u32)
+            if w.empty(to) {
+                w.paste(from, to)
+            }
+        }
+        .Gulp { from, to, gently } => {
+            if !w.empty(from) && (!gently || w.empty(to)) {
+                w.paste(from, to)
+            }
+            w.fill(from, .None, BARRIER)
+        }
+        .Calm { at } => {}
+        .Herd { from, to } => {
+            if !w.ready(from) || !w.ready(to) {
+                return
+            }
+            for i in 0u64..w.beasts.len() {
+                let p: Pos = w.beasts[i].pos
+                if from.has(p) {
+                    w.beasts[i].pos = Pos.at(to.dim, p.x - from.x + to.x, p.y - from.y + to.y, p.z - from.z + to.z)
+                }
+            }
+        }
+        .Seal { at, on } => {
+            if w.has(at) {
+                w.set(at, if on { PYLON } else { 0u32 })
+            }
+        }
+        .Shoot { from, desk, beasts } => {
+            if !w.ready(from) {
+                return
+            }
+            w.picture.clear()
+            w.herd.clear()
+            for p in spots(from) {
+                w.picture.push((Pos.at(0i32, p.x - from.x, p.y - from.y, p.z - from.z), w.get(p)))
+            }
+            if beasts {
+                for b in w.beasts {
+                    if from.has(b.pos) {
+                        w.herd.push(Beast { id: b.id, pos: Pos.at(0i32, b.pos.x - from.x, b.pos.y - from.y, b.pos.z - from.z) })
+                    }
+                }
+            }
+        }
+        .Print { to, turn } => {
+            if !w.ready(to) {
+                return
+            }
+            let old: Bounds = to.turned(turn)
+            let list: Vec<(Pos, u32)> = w.picture.clone()
+            for (p, v) in list {
+                let (x, z): (i32, i32) = old.turn_spot(turn, p.x, p.z)
+                w.set(Pos.at(to.dim, to.x + x, to.y + p.y, to.z + z), v)
+            }
+            for b in w.herd {
+                let (x, z): (i32, i32) = old.turn_spot(turn, b.pos.x, b.pos.z)
+                // Each is a new animal to the game, also the second time it is made from the same one.
+                w.beasts.push(Beast { id: b.id % 1000u32 + w.tick.to_u32() * 1000u32, pos: Pos.at(to.dim, to.x + x, to.y + b.pos.y, to.z + z) })
+            }
+        }
+    }
+}
+
+priv fn Toy.count(w: Toy, s: Bounds) -> u64 {
+    let n: u64 = 0u64
+    for b in w.beasts {
+        if s.has(b.pos) {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+priv fn Toy.answer(mut w: Toy, q: Question) -> bool {
+    match q {
+        .Same { a, b } => !w.mistrust && w.same(a, b, false),
+        .Swallow { at, like } => {
+            w.fill(at, .Some(BARRIER), 0u32)
+            let yes: bool = w.same(at, like, true)
+            w.fill(at, if yes { .None } else { .Some(0u32) }, BARRIER)
+            yes
+        }
+        .Empty { at } => w.empty(at),
+        .Loaded { at } => w.has(at),
+        .Kept { at } => false,
+        .Players { at } => w.tick < w.inside_until && !in_strip(Pos.at(at.dim, at.x, at.y, at.z)),
+        .Beasts { at } => w.count(at) > 0u64,
+        .Riders { at } => false,
+        .SameCount { a, b } => w.count(a) == w.count(b),
+        .Sealed { at } => w.has(at) && w.get(at) == PYLON,
+        .Always => true,
+    }
+}
+
+/// Saves the mod's data and the animals, as the game does now and then, or when it is paused.
+/// It does not wait until all of it is on disk.
+priv fn Toy.write(mut w: Toy, mut g: Grid) {
+    w.note_save(false)
+    w.save_beasts(.None)
+    w.save_forced()
+    w.save_own(mut g)
+}
+
+/// Saves everything at once and waits until it is on disk. Now and then the mod is not told.
+priv fn Toy.write_all(mut w: Toy, mut g: Grid) {
+    let told: bool = w.hears == Hears.Always || (w.hears == Hears.Sometimes && w.roll(3u64) != 0u64)
+    if !told && w.roll(2u64) == 0u64 {
+        return
+    }
+    w.note_save(true)
+    if w.written is .Some(s) {
+        for i in 0u64..s.blocks {
+            w.sure.insert(s.order[i], w.tick)
+        }
+    }
+    w.save_beasts(.None)
+    w.save_forced()
+    if told {
+        w.save_own(mut g)
+    }
+}
+
+priv fn Toy.save_own(mut w: Toy, mut g: Grid) {
+    g.hear_save(w.tick)
+    w.save = g.encode()
+    w.own = .None
+}
+
+priv fn Toy.save_forced(mut w: Toy) {
+    w.forced.clear()
+    for chunk in w.asked.keys() {
+        if w.asked.lookup(chunk) ?? false {
+            w.forced.push(chunk)
+        }
+    }
+}
+
+/// Notes in which order the save that comes now writes its chunks, and what was there before.
+/// Without `waits` the blocks are not in it: the game wrote each chunk at some time of its own.
+priv fn Toy.note_save(mut w: Toy, waits: bool) {
+    let first: Vec<Pos> = Vec.new<Pos>()
+    let seen: Map<Pos, bool> = Map.new<Pos, bool>()
+    if waits {
+        for c in w.log {
+            let chunk: Pos = chunk_of(c.pos)
+            if !seen.contains(chunk) && c.tick > (w.sure.lookup(chunk) ?? 0u64) {
+                seen.insert(chunk, true)
+                first.push(chunk)
+            }
+        }
+    }
+    let second: Vec<Pos> = Vec.new<Pos>()
+    seen = Map.new<Pos, bool>()
+    for list in [w.disk.clone(), w.beasts.clone()] {
+        for b in list {
+            if w.has(b.pos) && !seen.contains(chunk_of(b.pos)) {
+                seen.insert(chunk_of(b.pos), true)
+                second.push(chunk_of(b.pos))
+            }
+        }
+    }
+    let n: u64 = first.len()
+    w.shuffle(mut first)
+    w.shuffle(mut second)
+    for c in second {
+        first.push(c)
+    }
+    w.written = .Some(Written {
+        order: move first
+        blocks: n
+        waited: waits
+        sure: w.sure.clone()
+        disk: w.disk.clone()
+        save: w.save.clone()
+        forced: w.forced.clone()
+    })
+}
+
+priv fn Toy.shuffle(mut w: Toy, mut list: Vec<Pos>) {
+    for i in 1u64..list.len() {
+        let other: u64 = w.roll(i + 1u64)
+        if other != i {
+            list.swap(i, other)
+        }
+    }
+}
+
+/// In how many places the save of this tick can be cut: before its first write, and after each
+/// but the last.
+priv fn Toy.cuts(w: Toy) -> u64 {
+    if w.written is .Some(s) { s.order.len() + 2u64 } else { 0u64 }
+}
+
+/// The world as it is when the save of this tick is cut after `n` writes.
+priv fn Toy.cut(w: Toy, n: u64, seed: u64) -> Toy {
+    let t: Toy = w.twin(seed)
+    let .Some(s) = w.written else { return t }
+    t.sure = s.sure.clone()
+    t.disk = s.disk.clone()
+    if n == 0u64 {
+        t.forced = s.forced.clone()
+    }
+    if s.waited || t.roll(2u64) == 0u64 {
+        t.save = s.save.clone()
+    } else if t.roll(2u64) == 0u64 {
+        t.forced = s.forced.clone()
+    }
+    for i in 0u64..least(most(n, 1u64) - 1u64, s.order.len()) {
+        if i < s.blocks {
+            t.sure.insert(s.order[i], w.tick)
+        } else {
+            t.save_beasts(.Some(s.order[i]))
+        }
+    }
+    // Of what was on disk before, is something nowhere now?
+    for b in s.disk {
+        let there: bool = false
+        for d in t.disk {
+            there = there || d.id == b.id
+        }
+        t.gap = t.gap || !there
+    }
+    move t
+}
+
+/// Tells the move of the marks that went away, as the game does right when it happens.
+priv fn Toy.deliver(mut w: Toy, mut g: Grid) {
+    let haul: Option<Haul> = std.mem.replace<Option<Haul>>(mut g.reach.spatial.haul, .None)
+    if haul is .Some(j) {
+        for p in w.yes {
+            j.hear_mark(p)
+        }
+        g.reach.spatial.haul = .Some(move j)
+    }
+    w.yes = std.mem.replace<Vec<Pos>>(mut w.late, Vec.new<Pos>())
+}
+
+priv fn Toy.is_forced(w: Toy, chunk: Pos) -> bool {
+    for f in w.forced {
+        if f == chunk {
+            return true
+        }
+    }
+    false
+}
+
+/// The game does not let go of a chunk while one that is asked for lies within 13 chunks of it.
+priv fn Toy.is_kept(w: Toy, chunk: Pos) -> bool {
+    for c in w.asked.keys() {
+        let (x, z): (i32, i32) = (c.x - chunk.x, c.z - chunk.z)
+        if (w.asked.lookup(c) ?? false) && c.dim == chunk.dim && x >= -13i32 && x <= 13i32 && z >= -13i32 && z <= 13i32 {
+            return true
+        }
+    }
+    false
+}
+
+/// Is the animal `id` somewhere in the loaded world?
+priv fn Toy.lives(w: Toy, id: u32) -> bool {
+    for b in w.beasts {
+        if b.id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// One tick of the game and of the move.
+priv fn Toy.step(mut w: Toy, mut g: Grid) {
+    w.tick = w.tick + 1u64
+    w.written = .None
+    for o in g.reach.spatial.wake(w.tick) {
+        w.order(o)
+    }
+    let haul: Option<Haul> = std.mem.replace<Option<Haul>>(mut g.reach.spatial.haul, .None)
+    let rest: Vec<Later> = Vec.new<Later>()
+    let gone: Vec<Pos> = Vec.new<Pos>()
+    let list: Vec<Later> = std.mem.replace<Vec<Later>>(mut w.later, Vec.new<Later>())
+    let running: bool = !w.frozen || w.steps > 0u64
+    let alive: bool = running && !w.waking
+    if w.steps > 0u64 {
+        w.steps = w.steps - 1u64
+    }
+    if running && (w.frozen || w.tick % 32u64 == 0u64) {
+        w.run_clock()
+    }
+    for l in list {
+        // A chunk goes only while time passes.
+        if l.tick > w.tick || (!l.load && !running) {
+            rest.push(l)
+        } else if l.load != (w.asked.lookup(l.chunk) ?? false) {
+            // It was asked for or let go again meanwhile.
+        } else if l.load {
+            if !w.strip.contains(l.chunk) {
+                w.strip.insert(l.chunk, true)
+                for b in w.disk {
+                    if chunk_of(b.pos) == l.chunk && !w.lives(b.id) {
+                        w.beasts.push(b)
+                    }
+                }
+            }
+        } else if w.is_kept(l.chunk) {
+            rest.push(l)
+        } else if w.strip.contains(l.chunk) {
+            w.save_beasts(.Some(l.chunk))
+            let _: Option<bool> = w.strip.remove(l.chunk)
+            w.sure.insert(l.chunk, w.tick)
+            if w.no_disk {
+                for c in w.log {
+                    if chunk_of(c.pos) == l.chunk {
+                        let _: Option<u32> = w.blocks.remove(c.pos)
+                    }
+                }
+            }
+            w.beasts = [b for b in w.beasts if chunk_of(b.pos) != l.chunk]
+            gone.push(Pos.at(l.chunk.dim, l.chunk.x * 16i32, 0i32, l.chunk.z * 16i32))
+        }
+    }
+    w.later = move rest
+    if haul is .Some(j) {
+        // What lies in the strip must not come to life. The world has its turn before the mod, and a
+        // chunk that was let go of may still have one or two.
+        if alive {
+            for p in g.reach.spatial.pieces {
+                let chunk: Pos = chunk_of(Pos.at(p.dim, p.home().x, 0i32, p.home().z))
+                if p.plot != PLOT_NONE && w.strip.contains(chunk) && ((w.asked.lookup(chunk) ?? false) || w.tick <= w.let_go + 2u64) {
+                    w.age(p.home())
+                }
+            }
+        }
+        for p in gone {
+            j.hear_unload(p)
+        }
+        let acts: Vec<Act> = Vec.new<Act>()
+        let over: bool = g.run_haul(mut j, w.tick, mut acts)
+        for a in acts {
+            match a {
+                .Do { order } => w.order(order),
+                .Ask { mark, q } => {
+                    // Else it is not known whether that save has the answer. No save has where the
+                    // players stand.
+                    assert !w.flush || q is .Always | .Players
+                    if w.has(mark) && w.answer(q.clone()) {
+                        if w.flush {
+                            w.late.push(mark)
+                        } else {
+                            w.yes.push(mark)
+                        }
+                    }
+                }
+                .Unwire { pos } => {}
+                .Note { piece } => {}
+                .Paint { pos, face } => {}
+            }
+        }
+        if j.halt is .Some(h) {
+            w.why = h.text()
+        }
+        if !over {
+            g.reach.spatial.haul = .Some(move j)
+        }
+    }
+    // The mod lets nobody build in the box while the world stands still. While time passes something
+    // may get in at any moment, and be it water that the mod does not hear of.
+    let still: bool = if g.reach.spatial.haul is .Some(j) { j.frozen } else { false }
+    if w.busy_player && !still && w.roll(25u64) == 0u64 {
+        w.meddle()
+    }
+    if (w.tick + w.phase) % 100u64 == 0u64 {
+        w.own = .Some(g.encode())
+    } else if (w.tick + w.phase) % 100u64 == 30u64 {
+        if w.own is .Some(data) {
+            w.save = data.clone()
+            w.own = .None
+        }
+    }
+    // The commands run after the mod had its turn, and the game saves by itself before the next.
+    w.deliver(mut g)
+    if w.flush {
+        w.flush = false
+        if w.hears == Hears.Fooled {
+            w.next_save = w.tick
+        } else {
+            w.write_all(mut g)
+        }
+    }
+    w.deliver(mut g)
+    if w.tick >= w.next_save {
+        w.next_save = w.tick + 6000u64
+        w.write(mut g)
+    } else if w.busy_player && w.roll(300u64) == 0u64 {
+        w.write(mut g)
+    }
+}
+
+/// The first block of a build is a clock: its low bits count while time passes in the box.
+priv fn Toy.run_clock(mut w: Toy) {
+    let p: Pos = Pos.at(BOX.dim, BOX.x, BOX.y, BOX.z)
+    let v: u32 = w.get(p)
+    let q: Pos = Pos.at(BOX.dim, BOX.x + BOX.w - 1i32, BOX.y + BOX.h - 1i32, BOX.z + BOX.d - 1i32)
+    let u: u32 = w.get(q)
+    // A hopper takes one thing from the last block and puts it into the first, in another chunk.
+    if (v >> 8u32 == OLD || v >> 8u32 == NEW) && u >> 8u32 == (v >> 8u32) + LAST.to_u32() && u & 0x7Fu32 > 0u32 {
+        w.set(p, v + 1u32)
+        w.set(q, u - 1u32)
+    }
+}
+
+/// Is it block `i` of a build, whatever the clock says?
+priv fn is_block(have: u32, want: u32, i: u64) -> bool {
+    have == want || ((i == 0u64 || i == LAST) && have >> 8u32 == want >> 8u32)
+}
+
+/// The last block of a build, and how many things are in it at first.
+priv const LAST: u64 = 719u64
+priv const THINGS: u32 = 100u32
+
+/// How many things the two blocks of the hopper hold together in the piece `id`.
+priv fn Toy.things(w: Toy, g: Grid, id: u64) -> u32 {
+    let home: Bounds = g.reach.spatial.pieces[g.reach.spatial.piece_at(id)].home()
+    let first: u32 = w.get(Pos.at(home.dim, home.x, home.y, home.z))
+    let last: u32 = w.get(Pos.at(home.dim, home.x + home.w - 1i32, home.y + home.h - 1i32, home.z + home.d - 1i32))
+    (first & 0x7Fu32) + (last & 0x7Fu32)
+}
+
+/// Time goes on for a piece in the strip: something in it changes.
+priv fn Toy.age(mut w: Toy, s: Bounds) {
+    for p in spots(s) {
+        let v: u32 = w.get(p)
+        if v != 0u32 && v < BARRIER - 8u32 && w.roll(200u64) == 0u64 {
+            w.set(p, v ^ 0x80u32)
+            return
+        }
+    }
+}
+
+priv const BOX: Bounds = Bounds { dim: 0i32, x: 12i32, y: 64i32, z: 27i32, w: 20i32, h: 2i32, d: 18i32 }
+priv const PORT: Pos = Pos { dim: 0i32, x: 5i32, y: 64i32, z: 5i32, side: 6u8 }
+
+/// A player puts a block down somewhere in the box, if there is room.
+priv fn Toy.meddle(mut w: Toy) {
+    let p: Pos = Pos.at(BOX.dim, BOX.x + w.roll(20u64).to_i32(), BOX.y + w.roll(2u64).to_i32(), BOX.z + w.roll(18u64).to_i32())
+    if w.get(p) == 0u32 {
+        let v: u32 = (9000u32 + w.tick.to_u32()) << 8u32
+        w.set(p, v)
+        w.placed.push((v, w.tick))
+    }
+}
+
+/// Cuts the power: every chunk goes back to some moment of the last ten seconds, and the mod to
+/// its last save.
+priv fn Toy.crash(mut w: Toy) -> Grid {
+    let back: Map<Pos, u64> = Map.new<Pos, u64>()
+    let mood: u64 = w.roll(3u64)
+    let i: u64 = w.log.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let c: Change = w.log[i]
+        let chunk: Pos = chunk_of(c.pos)
+        if !back.contains(chunk) {
+            let age: u64 = if mood == 0u64 { 0u64 } else if mood == 1u64 { 200u64 } else { w.roll(200u64) }
+            back.insert(chunk, most(w.tick - age, w.sure.lookup(chunk) ?? 0u64))
+        }
+        if c.tick > (back.lookup(chunk) ?? 0u64) {
+            if c.old == 0u32 {
+                let _: Option<u32> = w.blocks.remove(c.pos)
+            } else {
+                w.blocks.insert(c.pos, c.old)
+            }
+        }
+    }
+    w.log.clear()
+    w.strip = Map.new<Pos, bool>()
+    w.asked = Map.new<Pos, bool>()
+    w.sure = Map.new<Pos, u64>()
+    w.later.clear()
+    w.yes.clear()
+    w.late.clear()
+    w.picture.clear()
+    w.herd.clear()
+    w.own = .None
+    w.flush = false
+    w.written = .None
+    w.frozen = false
+    w.waking = true
+    w.steps = 0u64
+    w.next_save = w.tick + 6000u64
+    w.beasts.clear()
+    // The game loads the chunks that are kept loaded before those around the player, or after
+    // them. Of an animal that is on disk twice, only the first comes to life.
+    let strip_first: bool = w.roll(2u64) == 0u64
+    for pass in 0u64..2u64 {
+        let strip: bool = (pass == 0u64) == strip_first
+        for b in w.disk {
+            if in_strip(b.pos) == strip && (!strip || w.is_forced(chunk_of(b.pos))) && !w.lives(b.id) {
+                w.beasts.push(b)
+            }
+        }
+    }
+    for chunk in w.forced {
+        w.strip.insert(chunk, true)
+        w.asked.insert(chunk, true)
+    }
+    let when: u64 = w.tick
+    w.placed = [p for p in w.placed if p.1 + 220u64 < when]
+    let g: Option<Grid> = Grid.decode(w.save.view_of())
+    // Else the save cannot be read.
+    assert g is .Some
+    g ?? Grid.new()
+}
+
+/// The same world once more, as it is on disk and in memory.
+priv fn Toy.twin(w: Toy, seed: u64) -> Toy {
+    let t: Toy = Toy.new(seed)
+    t.tick = w.tick
+    t.blocks = w.blocks.clone()
+    t.log = w.log.clone()
+    t.sure = w.sure.clone()
+    t.beasts = w.beasts.clone()
+    t.disk = w.disk.clone()
+    t.strip = w.strip.clone()
+    t.asked = w.asked.clone()
+    t.forced = w.forced.clone()
+    t.save = w.save.clone()
+    t.own = w.own.clone()
+    t.hears = w.hears
+    t.placed = w.placed.clone()
+    t.busy_player = w.busy_player
+    t.inside_until = w.inside_until
+    move t
+}
+
+/// What the box holds in the tests: `base` tells one build from the other.
+priv fn build_value(base: u32, i: u64) -> u32 {
+    if i % 3u64 == 1u64 { 0u32 } else { (base + i.to_u32()) << 8u32 | (if i == LAST { THINGS } else { 0u32 }) }
+}
+
+priv fn Toy.build(mut w: Toy, at: Bounds, base: u32, animals: u32) {
+    let all: Vec<Pos> = spots(at)
+    for i in 0u64..all.len() {
+        w.set(all[i], build_value(base, i))
+    }
+    for n in 0u32..animals {
+        w.beasts.push(Beast { id: base + n, pos: Pos.at(at.dim, at.x + 1i32 + n.to_i32() * 5i32, at.y, at.z + 2i32) })
+    }
+}
+
+/// A network with a port, enough energy, and a Drive in the box.
+priv fn toy_grid(drive: bool) -> Grid {
+    let g: Grid = Grid.new()
+    assert g.place(PORT, Kind.SpatialPort) && g.place(PORT.step(FACE_UP), Kind.EnergyCell)
+    if drive {
+        assert g.place(Pos.at(0i32, BOX.x + 1i32, BOX.y, BOX.z), Kind.Drive)
+    }
+    let net: u64 = g.graph.nets[g.graph.nodes[g.graph.find(PORT) ?? NONE].net].state
+    let _: u64 = g.charge(net, 150000u64 * MILLI)
+    g.settle_power()
+    let at: u64 = g.reach.spatial.berth(PORT)
+    g.reach.spatial.berths[at].tier = 3u8
+    move g
+}
+
+priv fn toy_energy(g: Grid) -> u64 {
+    g.energy_of(g.graph.nets[g.graph.nodes[g.graph.find(PORT) ?? NONE].net].state)
+}
+
+priv const NEED: u64 = 1000000u64
+
+priv fn toy_piece(mut g: Grid, size: Bounds) -> u64 {
+    let id: u64 = g.reach.spatial.next_piece
+    g.reach.spatial.next_piece = id + 1u64
+    g.reach.spatial.pieces.push(Piece {
+        id
+        size: size.bare()
+        dim: size.dim
+        plot: PLOT_NONE
+        turned: 0u8
+        solid: 1u64
+        beasts: false
+        hung: Vec.new<(Pos, u8)>()
+        mini: Mini.none()
+        crew: Crew.none()
+    })
+    id
+}
+
+/// Puts a piece straight into the strip, as if it had been lifted long ago.
+priv fn Toy.shelve(mut w: Toy, mut g: Grid, size: Bounds, base: u32, animals: u32) -> u64 {
+    let id: u64 = toy_piece(mut g, size)
+    let at: u64 = g.reach.spatial.piece_at(id)
+    g.reach.spatial.pieces[at].plot = g.reach.spatial.new_plot(size.dim)
+    g.reach.spatial.pieces[at].beasts = animals > 0u32
+    w.build(g.reach.spatial.pieces[at].home(), base, animals)
+    w.save_beasts(.None)
+    w.disk.clear()
+    for b in w.beasts {
+        w.disk.push(b)
+    }
+    w.beasts = [b for b in w.beasts if !in_strip(b.pos)]
+    let berth: u64 = g.reach.spatial.berth(PORT)
+    g.reach.spatial.berths[berth].piece = id
+    let node: Node = Node.new(Pos.at(0i32, 2i32, 0i32, 0i32), Kind.Heart)
+    g.reach.spatial.pieces[at].crew.nodes.push(move node)
+    id
+}
+
+/// Where each block and animal of a build is in the end.
+priv struct Found {
+    world: u64
+    jar: u64
+}
+
+/// Counts the blocks of build `base` in the world and in the piece `id`, and checks that each is
+/// where it belongs and there only once.
+priv fn Toy.tally(w: Toy, g: Grid, base: u32, animals: u32, id: u64, turn: u8) -> Found needs { std.test.Asserts } {
+    let t: Found = Found { world: 0u64, jar: 0u64 }
+    let at: u64 = g.reach.spatial.piece_at(id)
+    let size: Bounds = if turn & 1u8 == 1u8 { BOX.turned(1u8) } else { BOX }
+    let home: Bounds = if at == NONE { Bounds.none() } else { g.reach.spatial.pieces[at].home() }
+    let total: u64 = 0u64
+    for i in 0u64..size.volume() {
+        let v: u32 = build_value(base, i)
+        if v == 0u32 {
+            continue
+        }
+        total = total + 1u64
+        let (x, y, z): (i32, i32, i32) = size.spot(i)
+        let (tx, tz): (i32, i32) = size.turn_spot(turn, x, z)
+        if is_block(w.get(Pos.at(BOX.dim, BOX.x + tx, BOX.y + y, BOX.z + tz)), v, i) {
+            t.world = t.world + 1u64
+        }
+        if at != NONE && home.volume() > 0u64 {
+            let turned: u8 = g.reach.spatial.pieces[at].turned
+            let (hx, hz): (i32, i32) = size.turn_spot(turned, x, z)
+            if is_block(w.get(Pos.at(home.dim, home.x + hx, home.y + y, home.z + hz)), v, i) {
+                t.jar = t.jar + 1u64
+            }
+        }
+    }
+    if t.world != total && t.world != 0u64 {
+        std.test.assert_eq("part of the build is missing in the world: ${t.world} of ${total} from ${base}, piece ${id} ${if at == NONE { "gone" } else { "there" }}. ${w.note} ${w.why}", t.world, total)
+    }
+    if at != NONE && t.world == 0u64 {
+        // Else part of the build is missing in the cell.
+        assert t.jar == total
+    }
+    // Else the build is gone.
+    assert t.world == total || at != NONE
+    // Else the build is there twice.
+    assert !(t.world == total && at != NONE)
+    let here: Vec<u32> = Vec.filled<u32>(animals.to_u64(), 0u32)
+    for b in w.beasts {
+        let n: u32 = b.id % 1000u32
+        if b.id % 1000u32 >= base % 1000u32 && b.id % 1000u32 < base % 1000u32 + animals && !in_strip(b.pos) {
+            // Else an animal stayed behind.
+            assert t.world == total && BOX.has(b.pos)
+            here[(n - base % 1000u32).to_u64()] += 1u32
+        }
+    }
+    if at != NONE {
+        for b in w.disk {
+            let n: u32 = b.id % 1000u32
+            if n >= base % 1000u32 && n < base % 1000u32 + animals && home.has(b.pos) {
+                here[(n - base % 1000u32).to_u64()] += 1u32
+            }
+        }
+        if animals > 0u32 {
+            // Else nobody remembers the animals.
+            assert g.reach.spatial.pieces[at].beasts
+        }
+    }
+    for n in here {
+        if n != 1u32 && !(n == 0u32 && w.gap) {
+            std.test.assert_eq("an animal of ${base} is there ${n} times, piece ${id} ${if at == NONE { "gone" } else { "there" }}. ${w.note} ${w.why} disk ${beast_text(w.disk)} live ${beast_text(w.beasts)}", n, 1u32)
+        }
+    }
+    move t
+}
+
+/// Runs until the move is over and everything is quiet.
+priv fn Toy.finish(mut w: Toy, mut g: Grid) {
+    w.finish_move(mut g)
+    // Else chunks stay loaded.
+    assert w.strip.len() == 0u64
+}
+
+priv fn Toy.finish_move(mut w: Toy, mut g: Grid) {
+    let end: u64 = w.tick + 9000u64
+    while g.reach.spatial.haul is .Some {
+        w.step(mut g)
+        // Else the move does not end.
+        assert w.tick < end
+    }
+    w.busy_player = false
+    for _ in 0u64..12u64 {
+        w.step(mut g)
+    }
+    assert !w.frozen
+    for p in spots(BOX) {
+        // Else a barrier stays behind.
+        assert w.get(p) != BARRIER
+    }
+}
+
+/// Checks that what a player put down on the way is still somewhere, once.
+priv fn Toy.check_placed(w: Toy, g: Grid) needs { std.test.Asserts } {
+    for (v, when) in w.placed {
+        let n: u64 = 0u64
+        for p in spots(BOX) {
+            if w.get(p) == v {
+                n = n + 1u64
+            }
+        }
+        for piece in g.reach.spatial.pieces {
+            if piece.plot == PLOT_NONE {
+                continue
+            }
+            for p in spots(piece.home()) {
+                if w.get(p) == v {
+                    n = n + 1u64
+                }
+            }
+        }
+        std.test.assert_eq("player's block ${v >> 8u32} from ${when}, now ${w.tick}, ${w.why}, there ${n} times, ${w.note}", n, 1u64)
+    }
+}
+
+/// What to try: lift a build, set one down, or both.
+@derive(Copy)
+priv struct Trial {
+    lift: bool
+    lay: bool
+    turn: u8
+    animals: u32
+    player: bool
+}
+
+priv const OLD: u32 = 1000u32
+priv const NEW: u32 = 5500u32
+
+priv fn Trial.start(t: Trial, mut w: Toy) -> Grid {
+    let g: Grid = toy_grid(t.lift)
+    if t.lift {
+        w.build(BOX, OLD, t.animals)
+    }
+    let laid: u64 = 0u64
+    if t.lay {
+        laid = w.shelve(mut g, if t.turn & 1u8 == 1u8 { BOX.turned(1u8) } else { BOX }, NEW, t.animals)
+    }
+    w.busy_player = t.player
+    w.log.clear()
+    w.write(mut g)
+    let j: Haul = Haul.new(PORT, BOX, NEED)
+    j.pace = 300u64
+    j.laid = laid
+    j.turn = t.turn
+    if t.lift {
+        j.lifted = toy_piece(mut g, BOX)
+        j.after = j.lifted
+    }
+    j.start(g.reach.spatial)
+    g.reach.spatial.haul = .Some(move j)
+    move g
+}
+
+/// Looks at how it ended: all of it, or as if nothing had happened.
+priv fn Trial.check(t: Trial, w: Toy, g: Grid) -> bool needs { std.test.Asserts } {
+    let lifted: u64 = if t.lay { 2u64 } else { 1u64 }
+    let done: bool = false
+    let berth: Berth = g.reach.spatial.berths[g.reach.spatial.berth_at(PORT)]
+    if t.lift {
+        let old: Found = w.tally(g, OLD, t.animals, lifted, 0u8)
+        done = old.world == 0u64
+        let drive: Pos = Pos.at(0i32, BOX.x + 1i32, BOX.y, BOX.z)
+        // Else the Drive is not where its block is.
+        assert g.graph.index.contains(drive) == !done
+        let at: u64 = g.reach.spatial.piece_at(lifted)
+        assert (berth.piece == lifted) == done
+        if done {
+            assert g.reach.spatial.pieces[at].crew.nodes.len() == 1u64
+        }
+    }
+    if t.lay {
+        let new: Found = w.tally(g, NEW, t.animals, 1u64, t.turn)
+        if t.lift {
+            // Else only half of the swap was done.
+            assert (new.world != 0u64) == done
+        }
+        done = new.world != 0u64
+        assert (berth.piece == 1u64) == !done
+        let hearts: u64 = 0u64
+        for n in g.graph.nodes {
+            if n.kind == Kind.Heart {
+                hearts = hearts + 1u64
+                assert BOX.has(n.pos)
+            }
+        }
+        // Else the Controller is not where its block is.
+        assert hearts == (if done { 1u64 } else { 0u64 })
+    }
+    let left: u64 = toy_energy(g)
+    let full: u64 = toy_energy(toy_grid(t.lift))
+    if done {
+        assert left <= full - NEED
+    } else {
+        // Else nothing was moved, but it was paid for.
+        assert left == full
+    }
+    w.check_placed(g)
+    done
+}
+
+priv fn beast_text(all: Vec<Beast>) -> str {
+    let out: str = ""
+    for b in all {
+        out = "${out} ${b.id}@${b.pos.x},${b.pos.z}"
+    }
+    out
+}
+
+/// How far the move is, for a message.
+priv fn stage_of(g: Grid) -> str {
+    let .Some(j) = g.reach.spatial.haul else { return "no move" }
+    match j.stage {
+        .Work => "at work",
+        .Walled => "walled",
+        .Cleared => "cleared",
+        .Settle => "settling",
+        .Done => "done",
+    }
+}
+
+/// Runs a trial through, and then again with the power cut in every save, once between any two
+/// writes of it. Says how many saves could be cut so that an animal was nowhere on disk.
+priv fn Trial.cut_saves(t: Trial, seed: u64, hears: Hears) -> u64 needs { std.test.Asserts } {
+    let w: Toy = Toy.new(seed)
+    let g: Grid = t.start(mut w)
+    w.hears = hears
+    let gaps: u64 = 0u64
+    let after: u64 = 0u64
+    let end: u64 = w.tick + 9000u64
+    while after < 700u64 {
+        w.step(mut g)
+        if g.reach.spatial.haul is .None {
+            after = after + 1u64
+        }
+        // Else the move does not end.
+        assert w.tick < end
+        let gap: bool = false
+        for n in 0u64..w.cuts() {
+            let v: Toy = w.cut(n, seed + n * 31u64 + w.tick)
+            let h: Grid = v.crash()
+            v.note = "seed ${seed} tick ${w.tick} cut ${n} of ${w.cuts()}"
+            gap = gap || v.gap
+            v.finish(mut h)
+            if t.check(v, h) && t.lift && hears == Hears.Always {
+                // Else the piece in the cell is not from one moment.
+                std.test.assert_eq("things. ${v.note}", v.things(h, if t.lay { 2u64 } else { 1u64 }), THINGS)
+            }
+        }
+        if gap {
+            gaps = gaps + 1u64
+        }
+    }
+    assert t.check(w, g)
+    gaps
+}
+
+/// Runs a trial through, and then again with the power cut at every `every`th tick, also some
+/// time after the move is over, and once more after that for every other one.
+priv fn Trial.torture(t: Trial, every: u64, seed: u64) needs { std.test.Asserts } {
+    t.torture_with(every, seed, Hears.Always)
+}
+
+priv fn Trial.torture_with(t: Trial, every: u64, seed: u64, hears: Hears) needs { std.test.Asserts } {
+    let w: Toy = Toy.new(seed)
+    let g: Grid = t.start(mut w)
+    w.hears = hears
+    let n: u64 = 0u64
+    let after: u64 = 0u64
+    while after < 700u64 {
+        w.step(mut g)
+        n = n + 1u64
+        if g.reach.spatial.haul is .None {
+            after = after + 1u64
+        }
+        // Else the move does not end.
+        if n >= 9000u64 {
+            std.test.assert_eq("dbg", 1u64, 0u64)
+        }
+        if n % every != 0u64 {
+            continue
+        }
+        let v: Toy = w.twin(n * 31u64 + 5u64)
+        let fresh: bool = v.roll(3u64) == 0u64
+        if fresh {
+            // The mod's data were written just now, and are newer than all the rest.
+            v.save = g.encode()
+        }
+        let h: Grid = v.crash()
+        v.note = "${t.lift} ${t.lay} turn ${t.turn} seed ${seed} tick ${w.tick}, step ${n}, ${if fresh { "fresh, " } else { "" }}${stage_of(h)}"
+        if (n / every) % 2u64 == 0u64 {
+            for _ in 0u64..v.roll(700u64) {
+                v.step(mut h)
+            }
+            v.note = "${v.note} and ${v.tick}"
+            h = v.crash()
+            v.note = "${v.note} ${stage_of(h)}"
+        }
+        if n % 5u64 == 0u64 {
+            // The player stood in the box when the game stopped, and does so now.
+            v.inside_until = v.tick + 100u64
+        }
+        v.finish(mut h)
+        let _: bool = t.check(v, h)
+    }
+    w.finish(mut g)
+    let done: bool = t.check(w, g)
+    if !t.player {
+        std.test.assert_eq("called off ${t.turn}: ${w.why}", w.why, "")
+    }
+    assert done || t.player
+}
+
+test "a piece is lifted whole, whenever the power goes" {
+    Trial { lift: true, lay: false, turn: 0u8, animals: 0u32, player: false }.torture(1u64, 77u64)
+    Trial { lift: true, lay: false, turn: 0u8, animals: 3u32, player: false }.torture(3u64, 77u64)
+}
+
+test "animals are there once, whenever the power goes and the mod saves" {
+    for seed in 1u64..6u64 {
+        Trial { lift: true, lay: false, turn: 0u8, animals: 3u32, player: false }.torture(9u64, seed * 119u64)
+        Trial { lift: false, lay: true, turn: 0u8, animals: 3u32, player: false }.torture(9u64, seed * 121u64)
+    }
+}
+
+test "a piece is lifted whole, wherever a save of it is cut" {
+    for seed in 1u64..9u64 {
+        for animals in [0u32, 3u32] {
+            // The animals are on disk in the strip before they are gone from the box.
+            assert Trial { lift: true, lay: false, turn: 0u8, animals, player: false }.cut_saves(seed * 47u64, Hears.Always) == 0u64
+        }
+    }
+}
+
+test "a piece is lifted whole when the game does not save at once" {
+    for hears in [Hears.Never, Hears.Sometimes, Hears.Fooled] {
+        for animals in [0u32, 3u32] {
+            let t: Trial = Trial { lift: true, lay: false, turn: 0u8, animals, player: false }
+            t.torture_with(11u64, 401u64, hears)
+            for seed in 1u64..4u64 {
+                assert t.cut_saves(seed * 53u64, hears) == 0u64
+            }
+        }
+    }
+}
+
+test "a piece is set down whole, whenever the power goes" {
+    Trial { lift: false, lay: true, turn: 0u8, animals: 0u32, player: false }.torture(1u64, 77u64)
+    Trial { lift: false, lay: true, turn: 0u8, animals: 3u32, player: false }.torture(3u64, 77u64)
+}
+
+test "a piece is set down whole, wherever a save of it is cut" {
+    for seed in 1u64..7u64 {
+        for turn in [0u8, 1u8] {
+            let _: u64 = Trial { lift: false, lay: true, turn, animals: 0u32, player: false }.cut_saves(seed * 37u64, Hears.Always)
+            // Animals go from one file to another in one save, and that one alone.
+            assert Trial { lift: false, lay: true, turn, animals: 3u32, player: false }.cut_saves(seed * 41u64, Hears.Always) <= 1u64
+        }
+    }
+}
+
+test "a piece is set down whole when the game does not save at once" {
+    for hears in [Hears.Never, Hears.Sometimes, Hears.Fooled] {
+        for animals in [0u32, 3u32] {
+            let t: Trial = Trial { lift: false, lay: true, turn: 0u8, animals, player: false }
+            t.torture_with(11u64, 301u64, hears)
+            Trial { turn: 1u8, ..t }.torture_with(17u64, 302u64, hears)
+            for seed in 1u64..4u64 {
+                assert t.cut_saves(seed * 43u64, hears) <= 1u64
+            }
+        }
+    }
+}
+
+test "a move lets the game's own save go by before it stops the world" {
+    let waited: u64 = 0u64
+    for soon in 1u64..150u64 {
+        let t: Trial = Trial { lift: false, lay: true, turn: 0u8, animals: 2u32, player: false }
+        let w: Toy = Toy.new(soon)
+        let g: Grid = t.start(mut w)
+        w.next_save = w.tick + soon
+        g.reach.spatial.due = w.next_save
+        let stood: bool = false
+        while g.reach.spatial.haul is .Some {
+            w.step(mut g)
+            stood = stood || w.frozen
+            if w.written is .Some(s) {
+                if !s.waited {
+                    // Else the animals are on their way while the game saves.
+                    assert !w.frozen
+                    waited = waited + (if stood { 0u64 } else { 1u64 })
+                }
+            }
+        }
+        assert t.check(w, g)
+    }
+    assert waited > 90u64
+}
+
+/// Runs what is left of a move that is called off, and then again with the power cut at every tick
+/// and in every save, also a while after. False if the move was too far to be called off.
+priv fn Trial.cut_undoing(t: Trial, mut w: Toy, mut g: Grid) -> bool needs { std.test.Asserts } {
+    let after: u64 = 0u64
+    let end: u64 = w.tick + 9000u64
+    while after < 150u64 {
+        w.step(mut g)
+        assert w.tick < end
+        if g.reach.spatial.haul is .None {
+            after = after + 1u64
+        }
+        let cuts: u64 = w.cuts()
+        for n in 0u64..cuts + (if after == 0u64 || after % 10u64 == 0u64 { 1u64 } else { 0u64 }) {
+            let v: Toy = if n < cuts { w.cut(n, w.tick * 7u64 + n) } else { w.twin(w.tick * 7u64) }
+            v.inside_until = 0u64
+            if n == cuts && w.tick % 2u64 == 0u64 {
+                v.save = g.encode()
+            }
+            let h: Grid = v.crash()
+            v.note = "undoing at ${w.tick}, cut ${n} of ${cuts}, ${stage_of(h)}"
+            v.finish(mut h)
+            let _: bool = t.check(v, h)
+        }
+    }
+    !t.check(w, g)
+}
+
+test "a move that is called off can be cut as well" {
+    for t in [
+        Trial { lift: true, lay: false, turn: 0u8, animals: 2u32, player: false },
+        Trial { lift: false, lay: true, turn: 0u8, animals: 2u32, player: false },
+    ] {
+        for hears in [Hears.Always, Hears.Never] {
+            let undone: u64 = 0u64
+            for wait in [28u64, 36u64, 44u64, 60u64] {
+                let w: Toy = Toy.new(wait + 7u64)
+                w.hears = hears
+                let g: Grid = t.start(mut w)
+                while g.reach.spatial.haul is .Some && (w.tick < 1000u64 + wait || !w.frozen) {
+                    w.step(mut g)
+                }
+                w.inside_until = w.tick + 100000u64
+                undone = undone + (if t.cut_undoing(mut w, mut g) { 1u64 } else { 0u64 })
+            }
+            assert undone > 0u64
+        }
+    }
+}
+
+test "a piece that was half put down is taken back, whenever the power goes" {
+    for hears in [Hears.Always, Hears.Never] {
+        for animals in [0u32, 2u32] {
+            let t: Trial = Trial { lift: false, lay: true, turn: 0u8, animals, player: false }
+            let w: Toy = Toy.new(83u64)
+            w.hears = hears
+            let g: Grid = t.start(mut w)
+            let p: Pos = Pos.at(BOX.dim, BOX.x + 2i32, BOX.y, BOX.z)
+            while w.get(p) == 0u32 || w.get(p) == BARRIER {
+                w.step(mut g)
+            }
+            // The copy turns out not to be the same.
+            w.mistrust = true
+            assert t.cut_undoing(mut w, mut g)
+        }
+    }
+}
+
+/// Someone steps into the box at every tick of a move and stays.
+test "a set-down that a player steps into is called off, and nothing changed" {
+    for turn in [0u8, 1u8] {
+        for hears in [Hears.Always, Hears.Never] {
+            let t: Trial = Trial { lift: false, lay: true, turn, animals: 2u32, player: false }
+            let called: u64 = 0u64
+            for wait in 0u64..60u64 {
+                let w: Toy = Toy.new(wait + 7u64)
+                w.hears = hears
+                let g: Grid = t.start(mut w)
+                for _ in 0u64..wait {
+                    w.step(mut g)
+                }
+                w.inside_until = w.tick + 100000u64
+                w.finish(mut g)
+                // The energy, the cell and the piece in it are looked at here.
+                let done: bool = t.check(w, g)
+                assert done == (w.why == "")
+                if !done {
+                    called = called + 1u64
+                    assert w.why == Halt.Players.text()
+                    let b: Berth = g.reach.spatial.berths[g.reach.spatial.berth_at(PORT)]
+                    assert b.tier == 3u8 && b.piece == 1u64
+                    for p in spots(BOX) {
+                        assert w.get(p) == 0u32
+                    }
+                }
+            }
+            assert called > 3u64
+        }
+    }
+}
+
+test "a lift that a player steps into is called off, and nothing changed" {
+    for hears in [Hears.Always, Hears.Never] {
+        let t: Trial = Trial { lift: true, lay: false, turn: 0u8, animals: 2u32, player: false }
+        let called: u64 = 0u64
+        for wait in 0u64..80u64 {
+            let w: Toy = Toy.new(wait + 7u64)
+            w.hears = hears
+            let g: Grid = t.start(mut w)
+            for _ in 0u64..wait {
+                w.step(mut g)
+            }
+            w.inside_until = w.tick + 100000u64
+            w.finish(mut g)
+            let done: bool = t.check(w, g)
+            assert done == (w.why == "")
+            if !done {
+                called = called + 1u64
+                assert w.why == Halt.Players.text()
+                let b: Berth = g.reach.spatial.berths[g.reach.spatial.berth_at(PORT)]
+                assert b.tier == 3u8 && b.piece == 0u64 && g.reach.spatial.pieces.is_empty()
+            }
+        }
+        assert called > 5u64
+    }
+}
+
+/// The way the version before this one wrote spatial storage: nothing after the move.
+priv fn old_spatial(s: Spatial) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    s.put(mut out, Map.new<u64, bool>())
+    assert s.loose.len() < 128u64
+    out.truncate(out.len() - 1u64 - s.loose.len() * 28u64)
+    out
+}
+
+/// That version did what is done now when the game does not save at once.
+test "a move that the last version began goes on or goes back" {
+    for t in [
+        Trial { lift: true, lay: false, turn: 0u8, animals: 2u32, player: false },
+        Trial { lift: false, lay: true, turn: 0u8, animals: 2u32, player: false },
+        Trial { lift: true, lay: true, turn: 1u8, animals: 0u32, player: false },
+    ] {
+        let w: Toy = Toy.new(601u64)
+        let g: Grid = t.start(mut w)
+        w.hears = Hears.Never
+        let n: u64 = 0u64
+        while g.reach.spatial.haul is .Some {
+            w.step(mut g)
+            n = n + 1u64
+            if n % 13u64 != 0u64 {
+                continue
+            }
+            let v: Toy = w.twin(n)
+            v.save = g.encode()
+            let h: Grid = v.crash()
+            v.note = "${t.lift} ${t.lay} step ${n} ${stage_of(h)}"
+            let s: Spatial = Spatial.new()
+            let fluids: Map<u64, bool> = Map.new<u64, bool>()
+            assert s.get(old_spatial(g.reach.spatial), mut fluids) is .Some
+            h.reach.spatial = move s
+            v.hears = Hears.Always
+            // It did not note what it let go of, so some chunks may stay loaded.
+            v.finish_move(mut h)
+            let _: bool = t.check(v, h)
+        }
+    }
+}
+
+test "a piece is turned and set down whole, whenever the power goes" {
+    Trial { lift: false, lay: true, turn: 1u8, animals: 2u32, player: false }.torture(2u64, 77u64)
+    Trial { lift: false, lay: true, turn: 2u8, animals: 0u32, player: false }.torture(7u64, 77u64)
+}
+
+test "two pieces change places whole, wherever a save of it is cut" {
+    for seed in 1u64..4u64 {
+        for turn in [0u8, 3u8] {
+            let _: u64 = Trial { lift: true, lay: true, turn, animals: 0u32, player: false }.cut_saves(seed * 59u64, Hears.Always)
+            assert Trial { lift: true, lay: true, turn, animals: 2u32, player: false }.cut_saves(seed * 61u64, Hears.Always) <= 1u64
+        }
+    }
+}
+
+test "two pieces change places whole when the game does not save at once" {
+    for hears in [Hears.Never, Hears.Sometimes] {
+        let t: Trial = Trial { lift: true, lay: true, turn: 0u8, animals: 2u32, player: false }
+        t.torture_with(29u64, 501u64, hears)
+        assert t.cut_saves(503u64, hears) <= 1u64
+        Trial { turn: 1u8, ..t }.torture_with(31u64, 502u64, hears)
+    }
+}
+
+test "two pieces change places whole, whenever the power goes" {
+    Trial { lift: true, lay: true, turn: 0u8, animals: 0u32, player: false }.torture(1u64, 77u64)
+    Trial { lift: true, lay: true, turn: 3u8, animals: 2u32, player: false }.torture(5u64, 77u64)
+}
+
+test "what a player builds during a move is not lost" {
+    for seed in 1u64..6u64 {
+        Trial { lift: true, lay: false, turn: 0u8, animals: 0u32, player: true }.torture(7u64, seed * 101u64)
+        Trial { lift: false, lay: true, turn: 1u8, animals: 0u32, player: true }.torture(11u64, seed * 103u64)
+        Trial { lift: true, lay: true, turn: 0u8, animals: 1u32, player: true }.torture(11u64, seed * 107u64)
+    }
+}
+
+test "a turned piece that did not go in is not turned twice the next time" {
+    let t: Trial = Trial { lift: false, lay: true, turn: 1u8, animals: 0u32, player: false }
+    let w: Toy = Toy.new(77u64)
+    let g: Grid = t.start(mut w)
+    let berth: u64 = g.reach.spatial.berth_at(PORT)
+    g.reach.spatial.berths[berth].turn = 1u8
+    while g.reach.spatial.pieces[0u64].turned == 0u8 {
+        w.step(mut g)
+    }
+    // Someone steps into the box and stays there.
+    w.inside_until = w.tick + 5000u64
+    w.finish(mut g)
+    assert w.why == Halt.Players.text() && !t.check(w, g)
+    w.inside_until = 0u64
+    let j: Haul = Haul.new(PORT, BOX, NEED)
+    j.laid = 1u64
+    j.turn = g.reach.spatial.turn_left(g.reach.spatial.berths[berth])
+    j.start(g.reach.spatial)
+    g.reach.spatial.haul = .Some(move j)
+    w.finish(mut g)
+    assert t.check(w, g)
+}
+
+test "nothing is moved when the game cannot save the copy" {
+    let t: Trial = Trial { lift: true, lay: false, turn: 0u8, animals: 0u32, player: false }
+    let w: Toy = Toy.new(77u64)
+    let g: Grid = t.start(mut w)
+    w.no_disk = true
+    w.finish(mut g)
+    assert !t.check(w, g)
+    assert w.why == Halt.Unsaved.text()
+}
+
+/// A save that is cut anywhere leaves a beginning of what it writes, in the order of the game.
+test "the test world can be cut between any two writes of a save" {
+    for seed in 1u64..20u64 {
+        let w: Toy = Toy.new(seed)
+        let g: Grid = toy_grid(false)
+        w.build(BOX, OLD, 3u32)
+        w.write(mut g)
+        w.log.clear()
+        w.tick = w.tick + 500u64
+        let before: Vec<u8> = w.save.clone()
+        let next: Pos = Pos.at(0i32, BOX.x + 40i32, BOX.y, BOX.z)
+        w.set(Pos.at(0i32, BOX.x, BOX.y, BOX.z), 77u32)
+        w.set(next, 78u32)
+        w.beasts[0u64].pos = next
+        let _: bool = g.reach.spatial.new_plot(0i32) == 0u64
+        w.order(Order.Flush)
+        w.flush = false
+        w.write_all(mut g)
+        let chunks: u64 = w.cuts() - 2u64
+        assert w.written is .Some
+        let .Some(s) = w.written else { continue }
+        assert s.blocks == 2u64 && chunks > 3u64
+        for n in 0u64..w.cuts() {
+            let t: Toy = w.cut(n, seed + n)
+            // The mod's data come last of all.
+            assert t.save.view_of() == before.view_of()
+            let there: u64 = 0u64
+            for i in 0u64..s.blocks {
+                if (t.sure.lookup(s.order[i]) ?? 0u64) == w.tick {
+                    there = there + 1u64
+                }
+            }
+            // No animal is written before all blocks are.
+            assert there == least(most(n, 1u64) - 1u64, 2u64)
+            let home: u64 = 0u64
+            let away: u64 = 0u64
+            for b in t.disk {
+                if b.id == w.beasts[0u64].id {
+                    if b.pos == next { away = away + 1u64 } else { home = home + 1u64 }
+                }
+            }
+            assert t.gap == (home + away == 0u64)
+            if n <= 3u64 {
+                assert home == 1u64 && away == 0u64
+            }
+            if n == w.cuts() - 1u64 {
+                assert home == 0u64 && away == 1u64
+            }
+        }
+        assert !(w.save.view_of() == before.view_of())
+    }
+}

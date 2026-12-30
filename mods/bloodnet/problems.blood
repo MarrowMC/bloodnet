@@ -1,0 +1,148 @@
+namespace bloodnet
+
+// Faults in the words of the analyser: a short name, what it means, and what to do about it.
+
+/// Every fault kind there is.
+pub fn all_faults() -> Vec<FaultKind> {
+    [
+        FaultKind.HeartSplit, FaultKind.HeartTooLarge, FaultKind.HeartCrossed, FaultKind.NoPower, FaultKind.LowPower,
+        FaultKind.NoStorage, FaultKind.NearlyFull, FaultKind.Overfull, FaultKind.NoChannel, FaultKind.Crowded,
+        FaultKind.OutletUnset, FaultKind.ValveAlone, FaultKind.ShuntAlone, FaultKind.NoCompute,
+        FaultKind.TunnelLoose, FaultKind.TunnelAlone, FaultKind.TunnelNested, FaultKind.TunnelStuck,
+        FaultKind.LineLacks, FaultKind.LineDoubled, FaultKind.LineTooLong, FaultKind.LineNoMask, FaultKind.LineFull, FaultKind.LineCoarse,
+    ]
+}
+
+/// The fault logged as `code`, if there is one.
+pub fn FaultKind.from_code(code: u64) -> Option<FaultKind> {
+    for k in all_faults() {
+        if k.code() == code {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+/// The fault in a few words. `block` is the save code of the block it is about.
+pub fn FaultKind.title(k: FaultKind, block: u8) -> str {
+    let what: str = if Kind.from_code(block) is .Some(b) { b.label() } else { "Block" }
+    match k {
+        .HeartSplit => "Two Controllers",
+        .HeartTooLarge => "Controller too large",
+        .HeartCrossed => "Controller crosses itself",
+        .NoPower => "Out of energy",
+        .LowPower => "Energy is running out",
+        .NoStorage => "Nowhere to store items",
+        .NearlyFull => "Storage nearly full",
+        .Overfull => "Storage overfull",
+        .NoChannel => "${what} has no channel",
+        .Crowded => "Too many devices, no Controller",
+        .OutletUnset => "Export Bus has no item set",
+        .ValveAlone => "${what} touches no container",
+        .ShuntAlone => "Network Bridge stands alone",
+        .NoCompute => "No crafting CPU",
+        .TunnelLoose => "P2P Tunnel is not linked",
+        .TunnelAlone => "P2P Tunnel has no other end",
+        .TunnelNested => "Channel tunnel inside another",
+        .TunnelStuck => "P2P Tunnel is blocked",
+        .LineLacks => "Line needs ${with_article(what)}",
+        .LineDoubled => "Two lines in one row",
+        .LineTooLong => "Row too long for a line",
+        .LineNoMask => "Line lacks a mask",
+        .LineFull => "Line is full of dies",
+        .LineCoarse => "Line needs better optics",
+    }
+}
+
+/// The title without the name of the block, for where that is written already.
+pub fn FaultKind.state(k: FaultKind) -> str {
+    match k {
+        .NoChannel => "Has no channel",
+        .OutletUnset => "Has no item set",
+        .ValveAlone => "Touches no container",
+        .ShuntAlone => "Stands alone",
+        .TunnelLoose => "Is not linked",
+        .TunnelAlone => "Has no other end",
+        .TunnelNested => "Runs through another tunnel",
+        .TunnelStuck => "Is blocked",
+        .LineLacks => "Its line lacks a machine",
+        .LineNoMask => "Lacks a mask",
+        .LineFull => "Is full of dies",
+        .LineCoarse => "Needs better optics",
+        _ => k.title(0u8),
+    }
+}
+
+/// What is going on, with the numbers.
+pub fn Fault.reason(f: Fault) -> str {
+    match f.kind {
+        .HeartSplit => "A network can have one Controller, and this one has blocks of two that do not touch.",
+        .HeartTooLarge => "A Controller can be at most ${HEART_SPAN_MAX} blocks long, wide and high.",
+        .HeartCrossed => "One of its blocks has Controller blocks on both sides along more than one axis.",
+        .NoPower => "The network needs ${bu_rate(f.extra)} BU a tick and has ${group(f.value)} BU left, so everything has stopped.",
+        .LowPower => "The network uses more than it gets. At this rate it stops in ${duration(f.value)}.",
+        .NoStorage => "There is no storage cell in any Drive, so the network holds nothing.",
+        .NearlyFull => "${group(f.value)} of ${group(f.extra)} bytes are in use.",
+        .Overfull => "${group(f.value)} bytes in cells made for ${group(f.extra)}. Nothing is lost, but nothing more goes in.",
+        .NoChannel => "The way to its Controller is full: a block there already carries all ${f.value} channels it can.",
+        .Crowded => "It has ${f.value} devices. A network without a Controller runs at most ${f.extra}, so all of them stopped.",
+        .OutletUnset => "It does not know what to send, so it does nothing.",
+        .ValveAlone => "There is nothing on its side to take items from or put them in.",
+        .ShuntAlone => "It has no Network Bridge of another network beside it.",
+        .NoCompute => if f.value == 1u64 { "There is a Pattern Provider and no crafting CPU to run its patterns." } else { "${group(f.value)} Pattern Providers have no crafting CPU to run their patterns." },
+        .TunnelLoose => "It has no link yet, so it carries nothing.",
+        .TunnelAlone => "No other end on this network has the same link and carries the same.",
+        .TunnelNested => "A channel tunnel cannot run through another channel tunnel, so this one has no channel.",
+        .TunnelStuck => "It holds something that none of its outputs takes.",
+        .LineLacks => "A fabrication line is a Lithography Machine, an Etcher and a Deposition Chamber side by side, facing the same way.",
+        .LineDoubled => "A fabrication line has one Lithography Machine, and here are two in one row. None of the row works.",
+        .LineTooLong => "A fabrication line has at most ${LINE_MAX} machines. None of the row works.",
+        .LineNoMask => "Wafers are exposed through masks, and the one it needs is not in it.",
+        .LineFull => "Nothing takes the dies it made, so it starts no more wafers.",
+        .LineCoarse => "What it is to make is too fine for its optics. It takes ${optics_label(f.value.to_u8())}.",
+    }
+}
+
+/// What to do about it.
+pub fn Fault.advice(f: Fault) -> str {
+    match f.kind {
+        .HeartSplit => "Join the Controller blocks into one, or take one of them away.",
+        .HeartTooLarge => "Take blocks off its longest side.",
+        .HeartCrossed => "Take away a block where two lines of it cross.",
+        .NoPower => "Add an Energy Acceptor, a Generator or a charged Energy Cell.",
+        .LowPower => "Add a source of energy, or take away blocks that use it.",
+        .NoStorage => "Place a Drive and put storage cells in it, or a Storage Bus against a chest.",
+        .NearlyFull => "Add storage cells, or move something out.",
+        .Overfull => "Add storage cells, or move something out.",
+        .NoChannel => "Give it another way, or put Dense Cable where it is full.",
+        .Crowded => "Add a Controller, or take some devices away.",
+        .OutletUnset => "Right-click it and pick an item.",
+        .ValveAlone => "Place a chest or a machine against it.",
+        .ShuntAlone => "Place a Network Bridge of the other network next to it.",
+        .NoCompute => "Add a Crafting Storage to the network.",
+        .TunnelLoose => "Sneak and right-click the input with a Memory Card, then right-click the outputs.",
+        .TunnelAlone => "Link both ends again with a Memory Card.",
+        .TunnelNested => "Connect it to a cable on this side.",
+        .TunnelStuck => "Place something against an output that has room for it.",
+        .LineLacks => "Place ${with_article(if Kind.from_code(f.block) is .Some(b) { b.label() } else { "machine" })} in its row.",
+        .LineDoubled => "Take one Lithography Machine away, or leave a gap between the two lines.",
+        .LineTooLong => "Take some of its machines away.",
+        .LineNoMask => "Right-click it and put a mask in. A Mask Writer makes them.",
+        .LineFull => "Take them out, or put a hopper or an Import Bus against it.",
+        .LineCoarse => "Right-click it with better optics in hand, or let it make something else.",
+    }
+}
+
+/// A length of time in words: 45 seconds, 3 minutes, 2 hours.
+pub fn duration(secs: u64) -> str {
+    if secs == 1u64 {
+        return "1 second"
+    }
+    if secs < 120u64 {
+        return "${secs} seconds"
+    }
+    if secs < 7200u64 {
+        return "${secs / 60u64} minutes"
+    }
+    "${secs / 3600u64} hours"
+}

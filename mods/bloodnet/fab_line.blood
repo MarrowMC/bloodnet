@@ -1,0 +1,599 @@
+namespace bloodnet
+
+// What is in a line and in a Mask Writer, and which blocks make one. fab_run.blood has them work.
+
+/// Works out the lines and Mask Writers again after blocks changed. What a machine that is gone still
+/// held, because nobody asked `fab_spill` for it, is dropped where it stood.
+pub fn Grid.refit_fabs(mut g: Grid) {
+    let lithos: Vec<Pos> = Vec.new<Pos>()
+    let writers: Vec<Pos> = Vec.new<Pos>()
+    for i in 0u64..g.graph.nodes.len() {
+        if g.graph.nodes[i].kind == Kind.Litho {
+            lithos.push(g.graph.nodes[i].pos)
+        } else if g.graph.nodes[i].kind == Kind.MaskWriter {
+            writers.push(g.graph.nodes[i].pos)
+        }
+    }
+    if !lithos.is_empty() || !g.fabs.lines.is_empty() {
+        g.refit_lines(lithos)
+    }
+    if !writers.is_empty() || !g.fabs.desks.is_empty() {
+        g.refit_desks(writers)
+    }
+}
+
+priv fn Grid.refit_lines(mut g: Grid, lithos: Vec<Pos>) {
+    let old: Vec<FabLine> = std.mem.replace<Vec<FabLine>>(mut g.fabs.lines, Vec.new<FabLine>())
+    g.fabs.line_of.clear()
+    for l in move old {
+        let pos: Pos = l.pos
+        if g.kind_at(pos) == .Some(Kind.Litho) && !g.fabs.line_of.contains(pos) {
+            g.fabs.line_of.insert(pos, g.fabs.lines.len())
+            g.fabs.lines.push(move l)
+        } else {
+            for st in g.fabs.book.all_in(l) {
+                g.crafts.spill.push(Spill { pos, item: st.item, count: st.count })
+            }
+        }
+    }
+    for pos in lithos {
+        if !g.fabs.line_of.contains(pos) {
+            g.fabs.line_of.insert(pos, g.fabs.lines.len())
+            g.fabs.lines.push(FabLine.new(pos))
+        }
+    }
+    for l in 0u64..g.fabs.lines.len() {
+        g.fit_line(l)
+    }
+}
+
+/// The row of machines that the Lithography Machine at node `at` stands in, from left to right as seen from
+/// the front.
+///
+/// A row is a line only with a single Lithography Machine in it and at most `LINE_MAX` machines. Otherwise
+/// none of it works: each Lithography Machine then stands alone and keeps what it holds, and the other
+/// machines are in no line, until the row is put right.
+pub fn Graph.line_row(g: Graph, at: u64) -> (Vec<u64>, RowFault) {
+    let sides: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    for left in [true, false] {
+        let side: Vec<u64> = Vec.new<u64>()
+        let next: u64 = g.line_beside(at, left)
+        while next != NONE && side.len() < LINE_MAX {
+            if g.nodes[next].kind == Kind.Litho {
+                return ([at], RowFault.Doubled)
+            }
+            side.push(next)
+            next = g.line_beside(next, left)
+        }
+        sides.push(move side)
+    }
+    let (left, right): (u64, u64) = (sides[0u64].len(), sides[1u64].len())
+    if left + 1u64 + right > LINE_MAX {
+        return ([at], RowFault.TooLong)
+    }
+    let row: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..left {
+        row.push(sides[0u64][left - 1u64 - i])
+    }
+    row.push(at)
+    for i in 0u64..right {
+        row.push(sides[1u64][i])
+    }
+    (move row, RowFault.None)
+}
+
+/// Finds the blocks of line `l` again. A wafer stays with its machine wherever that now is in the row; one
+/// whose machine is gone waits for another of that kind.
+priv fn Grid.fit_line(mut g: Grid, l: u64) {
+    let .Some(at) = g.graph.find(g.fabs.lines[l].pos) else { return }
+    let (row, fault): (Vec<u64>, RowFault) = g.graph.line_row(at)
+    let was: Vec<Pos> = std.mem.replace<Vec<Pos>>(mut g.fabs.lines[l].blocks, Vec.new<Pos>())
+    g.fabs.lines[l].kinds.clear()
+    g.fabs.lines[l].fault = fault
+    g.fabs.lines[l].front = g.graph.nodes[at].front
+    for node in row {
+        let pos: Pos = g.graph.nodes[node].pos
+        g.fabs.line_of.insert(pos, l)
+        g.fabs.lines[l].blocks.push(pos)
+        g.fabs.lines[l].kinds.push(g.graph.nodes[node].kind)
+    }
+    g.fabs.lines[l].missing.clear()
+    for kind in [Kind.Etcher, Kind.Deposition] {
+        if fault == RowFault.None && !g.fabs.lines[l].kinds.contains(kind) {
+            g.fabs.lines[l].missing.push(kind)
+        }
+    }
+    let used: Vec<bool> = Vec.filled<bool>(row.len(), false)
+    for w in 0u64..g.fabs.lines[l].wafers.len() {
+        let x: Wafer = g.fabs.lines[l].wafers[w]
+        let to: u64 = if x.at < was.len() { g.fabs.lines[l].place_of(was[x.at]) } else { NONE }
+        if to == NONE || used[to] || g.fabs.lines[l].kinds[to] != x.stage.kind() {
+            g.fabs.lines[l].wafers[w] = x.unseated()
+            continue
+        }
+        used[to] = true
+        let from: u64 = if x.from < was.len() { g.fabs.lines[l].place_of(was[x.from]) } else { NONE }
+        g.fabs.lines[l].wafers[w].at = to
+        g.fabs.lines[l].wafers[w].from = if from == NONE { g.fabs.lines[l].place_of(g.fabs.lines[l].pos) } else { from }
+    }
+    g.fabs.lines[l].rest = 0u64
+}
+
+/// Where the block at `pos` is in the line, or `NONE`.
+pub fn FabLine.place_of(l: FabLine, pos: Pos) -> u64 {
+    for i in 0u64..l.blocks.len() {
+        if l.blocks[i] == pos {
+            return i
+        }
+    }
+    NONE
+}
+
+/// The layer and the stage that follow this one.
+pub fn Wafer.next(w: Wafer) -> (u64, FabStage) {
+    match w.stage {
+        .Expose => (w.layer, FabStage.Etch),
+        .Etch => (w.layer, FabStage.Deposit),
+        .Deposit => (w.layer + 1u64, FabStage.Expose),
+    }
+}
+
+/// The wafer once its machine is gone. A stage that was not done is begun again.
+pub fn Wafer.unseated(w: Wafer) -> Wafer {
+    let (layer, stage): (u64, FabStage) = if w.at != NONE && w.work >= w.stage.ticks() { w.next() } else { (w.layer, w.stage) }
+    Wafer { layer, stage, from: NONE, at: NONE, work: 0u64, ..w }
+}
+
+priv fn Grid.refit_desks(mut g: Grid, writers: Vec<Pos>) {
+    let old: Vec<MaskDesk> = std.mem.replace<Vec<MaskDesk>>(mut g.fabs.desks, Vec.new<MaskDesk>())
+    g.fabs.desk_of.clear()
+    for d in move old {
+        let pos: Pos = d.pos
+        if g.kind_at(pos) == .Some(Kind.MaskWriter) && !g.fabs.desk_of.contains(pos) {
+            g.fabs.desk_of.insert(pos, g.fabs.desks.len())
+            g.fabs.desks.push(move d)
+        } else {
+            for st in d.all_in() {
+                g.crafts.spill.push(Spill { pos, item: st.item, count: st.count })
+            }
+        }
+    }
+    for pos in writers {
+        if !g.fabs.desk_of.contains(pos) {
+            g.fabs.desk_of.insert(pos, g.fabs.desks.len())
+            g.fabs.desks.push(MaskDesk.new(pos))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- what a line can make
+
+/// The designs whose masks are in the line.
+pub fn FabBook.designs_in(b: FabBook, l: FabLine) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for m in b.masks {
+        if m.fits == 0u8 && l.masks.contains(m.mask) && !out.contains(m.design) {
+            out.push(m.design)
+        }
+    }
+    out
+}
+
+/// True when circuit `i` can be made at all. Of two circuits with the same die only the first can, because a
+/// wafer is known by its die.
+pub fn FabBook.sound(b: FabBook, i: u64) -> bool {
+    let layers: u64 = b.recipes[i].layers.len()
+    layers > 0u64 && layers <= FAB_LAYERS && b.recipes[i].gives.count > 0u64 && b.recipe_of(b.recipes[i].gives.item) == .Some(i)
+}
+
+/// True when all masks of circuit `i` are among `designs` and the optics `optics` are good enough for it.
+priv fn FabBook.suits(b: FabBook, i: u64, designs: Vec<u64>, optics: u8) -> bool {
+    if b.recipes[i].optics > optics || !b.sound(i) {
+        return false
+    }
+    for design in b.recipes[i].layers {
+        if !designs.contains(design) {
+            return false
+        }
+    }
+    true
+}
+
+/// The circuits line `l` can make with the masks and the optics it has, as places in `FabBook.recipes`,
+/// whatever `only` says.
+pub fn Grid.line_makes(g: Grid, l: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let designs: Vec<u64> = g.fabs.book.designs_in(g.fabs.lines[l])
+    if designs.is_empty() {
+        return out
+    }
+    for i in 0u64..g.fabs.book.recipes.len() {
+        if g.fabs.book.suits(i, designs, g.fabs.lines[l].optics) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// The same, but only the one that `only` names if it does.
+pub fn Grid.line_may(g: Grid, l: u64) -> Vec<u64> {
+    let all: Vec<u64> = g.line_makes(l)
+    let only: u64 = g.fabs.lines[l].only
+    if only == 0u64 {
+        return all
+    }
+    let out: Vec<u64> = Vec.new<u64>()
+    for i in all {
+        if g.fabs.book.recipes[i].gives.item == only {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// True when a circuit that line `l` is to make takes `item`.
+priv fn Grid.line_needs(g: Grid, l: u64, item: u64) -> bool {
+    for i in g.line_may(l) {
+        if count_in(g.fabs.book.takes(i), item) > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- in and out
+
+/// Puts up to `amount` of `item` into line `l`, and returns how many went in, or with `dry` how many
+/// would. A line takes what one of the circuits it can make is made of, `LINE_STOCK` of each item whatever
+/// else is in it, so what is said of one item stays true while others go in.
+pub fn Grid.line_put(mut g: Grid, l: u64, item: u64, amount: u64, dry: bool) -> u64 {
+    let fits: u64 = least(amount, minus(LINE_STOCK, count_in(g.fabs.lines[l].stock, item)))
+    if item == 0u64 || fits == 0u64 || !g.line_needs(l, item) {
+        return 0u64
+    }
+    if !dry {
+        add_to(mut g.fabs.lines[l].stock, item, fits)
+        g.fabs.lines[l].rest = 0u64
+    }
+    fits
+}
+
+/// Puts all of `batch` into line `l`, or nothing. Returns whether it fits, with `dry` without doing it. The
+/// same item may be in it more than once.
+pub fn Grid.line_put_all(mut g: Grid, l: u64, batch: Vec<Stack>, dry: bool) -> bool {
+    let sum: Vec<Stack> = Vec.new<Stack>()
+    for st in batch {
+        add_to(mut sum, st.item, st.count)
+    }
+    for st in sum {
+        if g.line_put(l, st.item, st.count, true) < st.count {
+            return false
+        }
+    }
+    if !dry {
+        for st in sum {
+            let _: u64 = g.line_put(l, st.item, st.count, false)
+        }
+    }
+    true
+}
+
+/// Takes up to `amount` of the finished dies `item` out of line `l`.
+pub fn Grid.line_pull(mut g: Grid, l: u64, item: u64, amount: u64, dry: bool) -> u64 {
+    if dry {
+        return least(amount, count_in(g.fabs.lines[l].out, item))
+    }
+    g.fabs.lines[l].rest = 0u64
+    take_from(mut g.fabs.lines[l].out, item, amount)
+}
+
+/// Takes up to `amount` of the ingredient `item`, which waits in line `l`, out again.
+pub fn Grid.line_unload(mut g: Grid, l: u64, item: u64, amount: u64, dry: bool) -> u64 {
+    if dry { least(amount, count_in(g.fabs.lines[l].stock, item)) } else { take_from(mut g.fabs.lines[l].stock, item, amount) }
+}
+
+/// Makes `die` the only one line `l` makes, or 0 for whatever its ingredients are for.
+pub fn Grid.line_only(mut g: Grid, l: u64, die: u64) {
+    g.fabs.lines[l].only = die
+    g.fabs.lines[l].rest = 0u64
+}
+
+/// Puts the mask `mask` into slot `slot` of line `l`, or takes out what is there with 0. Returns what was in
+/// the slot, or nothing when that cannot be done now: `mask` is no mask, or a wafer under way still needs
+/// the one that is there.
+pub fn Grid.line_mask(mut g: Grid, l: u64, slot: u64, mask: u64) -> Option<u64> {
+    if slot >= g.fabs.lines[l].masks.len() || (mask != 0u64 && !g.fabs.book.is_mask(mask)) {
+        return .None
+    }
+    let was: u64 = g.fabs.lines[l].masks[slot]
+    let before: Vec<u64> = g.fabs.book.designs_in(g.fabs.lines[l])
+    g.fabs.lines[l].masks[slot] = mask
+    let after: Vec<u64> = g.fabs.book.designs_in(g.fabs.lines[l])
+    // Until the recipes are read nobody knows what a wafer needs.
+    let stuck: bool = was != 0u64 && !g.fabs.book.ready && !g.fabs.lines[l].wafers.is_empty()
+    for design in g.wafers_need(l) {
+        stuck = stuck || (before.contains(design) && !after.contains(design))
+    }
+    if stuck {
+        g.fabs.lines[l].masks[slot] = was
+        return .None
+    }
+    g.fabs.lines[l].rest = 0u64
+    .Some(was)
+}
+
+/// Fits the optics `item` into line `l`, or takes out those that are there with 0, which leaves its Contact optics.
+/// Returns the item that was in it, 0 for Contact, or nothing when that cannot be done now: `item` is no optics, the
+/// same ones are in it already, or a wafer under way needs the ones that are there.
+pub fn Grid.line_optics(mut g: Grid, l: u64, item: u64) -> Option<u64> {
+    let (was, tier): (u8, u8) = (g.fabs.lines[l].optics, optics_tier(item))
+    if tier == was || (item != 0u64 && tier == 0u8) {
+        return .None
+    }
+    if tier < was {
+        for w in g.fabs.lines[l].wafers {
+            // Until the recipes are read nobody knows what a wafer needs.
+            let needs: u8 = if g.fabs.book.recipe_of(w.die) is .Some(r) { g.fabs.book.recipes[r].optics } else if g.fabs.book.ready { 0u8 } else { was }
+            if needs > tier {
+                return .None
+            }
+        }
+    }
+    g.fabs.lines[l].optics = tier
+    g.fabs.lines[l].rest = 0u64
+    .Some(optics_item(was))
+}
+
+/// The Power Circuits it takes until all its machines work.
+pub fn FabLine.wants_parts(l: FabLine) -> u64 {
+    let (etch, lay): (u64, u64) = (0u64, 0u64)
+    for k in l.kinds {
+        etch = etch + (if k == Kind.Etcher { 1u64 } else { 0u64 })
+        lay = lay + (if k == Kind.Deposition { 1u64 } else { 0u64 })
+    }
+    (minus(etch, 1u64) + minus(lay, 1u64)) * MACHINE_COST
+}
+
+/// Which of its machines work, by their places in `blocks`: the Lithography Machine, the first Etcher and the first
+/// Deposition Chamber from the left, and one more for every `MACHINE_COST` Power Circuits. Those go to the stage that
+/// holds the line up most, so that they always help as much as they can.
+pub fn FabLine.fitted(l: FabLine) -> Vec<bool> {
+    let out: Vec<bool> = [k == Kind.Litho for k in l.kinds]
+    let have: [u64; 2] = [0u64, 0u64]
+    let stages: [FabStage; 2] = [FabStage.Etch, FabStage.Deposit]
+    let left: u64 = l.parts / MACHINE_COST
+    loop {
+        // The place of the next one of each kind.
+        let next: [u64; 2] = [NONE, NONE]
+        for i in 0u64..l.kinds.len() {
+            for s in 0u64..2u64 {
+                if next[s] == NONE && !out[i] && l.kinds[i] == stages[s].kind() {
+                    next[s] = i
+                }
+            }
+        }
+        let s: u64 = if have[0u64] == 0u64 && next[0u64] != NONE {
+            0u64
+        } else if have[1u64] == 0u64 && next[1u64] != NONE {
+            1u64
+        } else if next[0u64] == NONE || (next[1u64] != NONE && have[1u64] * FabStage.Etch.ticks() <= have[0u64] * FabStage.Deposit.ticks()) {
+            1u64
+        } else {
+            0u64
+        }
+        if next[s] == NONE || (have[s] > 0u64 && left == 0u64) {
+            return out
+        }
+        if have[s] > 0u64 {
+            left = left - 1u64
+        }
+        have[s] = have[s] + 1u64
+        out[next[s]] = true
+    }
+}
+
+/// True when its machine at place `i` works, or still has a wafer in it. One that lost its circuits ends what it began.
+pub fn FabLine.runs(l: FabLine, i: u64) -> bool {
+    for w in l.wafers {
+        if w.at == i {
+            return true
+        }
+    }
+    let all: Vec<bool> = l.fitted()
+    i < all.len() && all[i]
+}
+
+/// Puts up to `amount` Power Circuits into line `l`, as many as its machines still take. Returns how many went in, or
+/// with `dry` how many would.
+pub fn Grid.line_fit(mut g: Grid, l: u64, amount: u64, dry: bool) -> u64 {
+    let went: u64 = least(amount, minus(g.fabs.lines[l].wants_parts(), g.fabs.lines[l].parts))
+    if !dry {
+        g.fabs.lines[l].parts = g.fabs.lines[l].parts + went
+    }
+    went
+}
+
+/// Takes up to `amount` of them out again. Returns how many came.
+pub fn Grid.line_unfit(mut g: Grid, l: u64, amount: u64) -> u64 {
+    let got: u64 = least(amount, g.fabs.lines[l].parts)
+    g.fabs.lines[l].parts = g.fabs.lines[l].parts - got
+    got
+}
+
+/// The designs the wafers under way in line `l` are still to be exposed with.
+priv fn Grid.wafers_need(g: Grid, l: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for w in g.fabs.lines[l].wafers {
+        let .Some(r) = g.fabs.book.recipe_of(w.die) else { continue }
+        let first: u64 = if w.stage == FabStage.Expose && w.work < w.stage.ticks() { w.layer } else { w.layer + 1u64 }
+        for i in first..most(first, g.fabs.book.recipes[r].layers.len()) {
+            if !out.contains(g.fabs.book.recipes[r].layers[i]) {
+                out.push(g.fabs.book.recipes[r].layers[i])
+            }
+        }
+    }
+    out
+}
+
+/// What `w` was made of when it started. Of a circuit that no recipe file has any more, only the wafer is known.
+pub fn FabBook.made_of(b: FabBook, w: Wafer) -> Vec<Stack> {
+    if b.recipe_of(w.die) is .Some(i) { b.takes(i) } else { [Stack { item: w.wafer, count: 1u64 }] }
+}
+
+/// Everything in `l`. A half-made wafer never leaves a line, so it counts as what it was made of.
+pub fn FabBook.all_in(b: FabBook, l: FabLine) -> Vec<Stack> {
+    let out: Vec<Stack> = Vec.new<Stack>()
+    for mask in l.masks {
+        add_to(mut out, mask, 1u64)
+    }
+    if optics_item(l.optics) != 0u64 {
+        add_to(mut out, optics_item(l.optics), 1u64)
+    }
+    if l.parts > 0u64 {
+        add_to(mut out, machine_part(), l.parts)
+    }
+    for list in [l.stock.clone(), l.out.clone()] {
+        for st in list {
+            add_to(mut out, st.item, st.count)
+        }
+    }
+    for w in l.wafers {
+        for st in b.made_of(w) {
+            add_to(mut out, st.item, st.count)
+        }
+    }
+    out
+}
+
+/// Everything in it. The blank it is writing on counts as a blank until the mask is done, and so do the circuits.
+pub fn MaskDesk.all_in(d: MaskDesk) -> Vec<Stack> {
+    let out: Vec<Stack> = d.out.clone()
+    for st in d.parts {
+        add_to(mut out, st.item, st.count)
+    }
+    add_to(mut out, d.blank.item, d.blank.count)
+    out
+}
+
+/// Everything the machine at `pos` holds, taken out of it because it is broken. Call this before the block is
+/// removed. All of a line is in its Lithography Machine, so its other machines hold nothing.
+pub fn Grid.fab_spill(mut g: Grid, pos: Pos) -> Vec<Stack> {
+    let out: Vec<Stack> = Vec.new<Stack>()
+    if g.fabs.line_of.lookup(pos) is .Some(l) {
+        if g.fabs.lines[l].pos == pos {
+            out = g.fabs.book.all_in(g.fabs.lines[l])
+            g.fabs.lines[l].masks = Vec.filled<u64>(FAB_MASKS, 0u64)
+            g.fabs.lines[l].optics = 0u8
+            g.fabs.lines[l].parts = 0u64
+            g.fabs.lines[l].stock.clear()
+            g.fabs.lines[l].out.clear()
+            g.fabs.lines[l].wafers.clear()
+        }
+    }
+    if g.fabs.desk_of.lookup(pos) is .Some(d) {
+        out = g.fabs.desks[d].all_in()
+        g.fabs.desks[d].out.clear()
+        g.fabs.desks[d].blank = Stack { item: 0u64, count: 0u64 }
+        g.fabs.desks[d].parts.clear()
+        g.fabs.desks[d].work = 0u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------- the Mask Writer
+
+/// What a Mask Writer needs to make the item `mask`: a mask or a set of optics.
+pub fn FabBook.mask_item(b: FabBook, mask: u64) -> Option<FabMask> {
+    for m in b.masks {
+        if m.mask == mask {
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+/// True when `item` is a mask that goes into a line.
+pub fn FabBook.is_mask(b: FabBook, item: u64) -> bool {
+    if b.mask_item(item) is .Some(m) { m.fits == 0u8 } else { false }
+}
+
+/// The first circuit that Mask Writer `d` has not enough of for what it is to write, and how many are missing.
+pub fn Grid.desk_lacks(g: Grid, d: u64) -> Option<Stack> {
+    let m: FabMask = g.fabs.book.mask_item(g.fabs.desks[d].want)?
+    for c in m.costs {
+        let have: u64 = count_in(g.fabs.desks[d].parts, c.item)
+        if have < c.count {
+            return .Some(Stack { item: c.item, count: c.count - have })
+        }
+    }
+    .None
+}
+
+/// Puts up to `amount` of `item` into Mask Writer `d`. It takes the blank that its design is written on, or any
+/// while none is chosen, and only one kind at a time. Circuits it takes only for the design that is chosen.
+pub fn Grid.desk_put(mut g: Grid, d: u64, item: u64, amount: u64, dry: bool) -> u64 {
+    if g.fabs.book.mask_item(g.fabs.desks[d].want) is .Some(m) {
+        if item != 0u64 && m.cost_of(item) > 0u64 {
+            let fits: u64 = least(amount, minus(DESK_PARTS, count_in(g.fabs.desks[d].parts, item)))
+            if !dry && fits > 0u64 {
+                add_to(mut g.fabs.desks[d].parts, item, fits)
+            }
+            return fits
+        }
+    }
+    let have: Stack = g.fabs.desks[d].blank
+    if item == 0u64 || (have.count > 0u64 && have.item != item) {
+        return 0u64
+    }
+    let want: u64 = g.fabs.desks[d].want
+    let known: bool = false
+    for m in g.fabs.book.masks {
+        known = known || (m.blank == item && (want == 0u64 || m.mask == want))
+    }
+    let fits: u64 = if known { least(amount, minus(DESK_BLANKS, have.count)) } else { 0u64 }
+    if !dry && fits > 0u64 {
+        g.fabs.desks[d].blank = Stack { item, count: have.count + fits }
+    }
+    fits
+}
+
+/// Takes up to `amount` of the finished masks `item` out of Mask Writer `d`.
+pub fn Grid.desk_pull(mut g: Grid, d: u64, item: u64, amount: u64, dry: bool) -> u64 {
+    if dry { least(amount, count_in(g.fabs.desks[d].out, item)) } else { take_from(mut g.fabs.desks[d].out, item, amount) }
+}
+
+/// Takes up to `amount` of the blanks or circuits `item` out of Mask Writer `d` again.
+pub fn Grid.desk_unload(mut g: Grid, d: u64, item: u64, amount: u64, dry: bool) -> u64 {
+    let have: Stack = g.fabs.desks[d].blank
+    if have.count == 0u64 || have.item != item {
+        return if dry { least(amount, count_in(g.fabs.desks[d].parts, item)) } else { take_from(mut g.fabs.desks[d].parts, item, amount) }
+    }
+    let got: u64 = least(amount, have.count)
+    if !dry && got > 0u64 {
+        g.fabs.desks[d].blank = Stack { item: if got == have.count { 0u64 } else { item }, count: have.count - got }
+    }
+    got
+}
+
+/// Sets what Mask Writer `d` writes: the item of a mask or of optics, or 0. Work begun on another one is lost, its
+/// blank and its circuits are not. `Grid.desk_spare` names the circuits that are of no use any more.
+pub fn Grid.desk_want(mut g: Grid, d: u64, mask: u64) {
+    if g.fabs.desks[d].want == mask || (mask != 0u64 && g.fabs.book.mask_item(mask) is .None) {
+        return
+    }
+    g.fabs.desks[d].want = mask
+    g.fabs.desks[d].work = 0u64
+}
+
+/// The circuits in Mask Writer `d` that what it is to write does not cost.
+pub fn Grid.desk_spare(g: Grid, d: u64) -> Vec<Stack> {
+    let out: Vec<Stack> = Vec.new<Stack>()
+    let made: Option<FabMask> = g.fabs.book.mask_item(g.fabs.desks[d].want)
+    for st in g.fabs.desks[d].parts {
+        let used: bool = if made is .Some(m) { m.cost_of(st.item) > 0u64 } else { false }
+        if !used {
+            out.push(st)
+        }
+    }
+    out
+}

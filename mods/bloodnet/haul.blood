@@ -1,0 +1,1927 @@
+namespace bloodnet
+
+// Moving a piece of the world. These are people's builds, so the order of things is strict.
+//
+// Lifting: 1. pay, write down in the save what is about to happen, and wait until the game has
+// saved. 2. Stop the world, copy, compare the copy block by block, let the game write it to
+// disk, load it again and compare it once more. The game unloads only while time passes, so the
+// world goes on for four ticks here; what changed in the box in these is copied again, and that is
+// written before anything else. 3. Seal: put a block next to the copy that says it is good, and
+// wait until that is on disk too. 4. Only now clear the box: with barriers, so that nobody can use
+// it yet, and each part only while it is still the same as the copy. Let the world go on. 5. When
+// the game has saved the cleared box, write down that it is clear. 6. Take the barriers away.
+//
+// Setting down: 1. as above. 2. Stop the world, look again that the box is empty and seal that.
+// 3. Copy each part of the piece into it, but only where there still is nothing. Compare. 4. When
+// the game has saved all of it, write down that it is done, and let the world go on.
+//
+// Waiting for a save would take long, so the game is asked to write everything at once. It writes
+// the blocks first, then the animals, and tells us before it writes the mod's own data. By then all
+// the rest is on disk, so what that means for the move is noted in the same save. Within the
+// blocks, and within the animals, the order is not known: what must not be on disk before
+// something else takes a save of its own. A game that does not save when it is asked to gets the
+// time it needs: 10 seconds for blocks, and its next save for animals.
+//
+// If the game stops at any point, the next load looks at the save and at the seal, and knows
+// whether to go on or to go back. Going on repeats a step, so each step must do no harm the
+// second time, also when people already used the box. The piece itself is never cleared from the
+// strip: its last copy stays there for good.
+//
+// A move is a list of steps. The steps give orders and ask questions (see orders.blood) and know
+// nothing of the game itself, so the tests run them against a small world of their own and cut
+// the power at every single tick.
+
+/// How far a move is, as far as the save must know.
+@derive(Copy, Eq)
+pub enum HaulStage {
+    /// Paid. Whether the box was touched is for the seal to say.
+    Work,
+    /// The blocks belong to the lifted piece. The box is being cleared.
+    Walled,
+    /// The game has saved the cleared box, or will before it saves this.
+    Cleared,
+    /// The piece is in the world again.
+    Settle,
+    /// All of it is on disk.
+    Done,
+}
+
+/// What a move is doing, for the player.
+@derive(Copy, Eq)
+pub enum Phase {
+    Looking,
+    Writing,
+    Turning,
+    Copying,
+    Comparing,
+    Storing,
+    /// Waits for a player to step out of the box.
+    Waiting,
+    Clearing,
+    Settling,
+    Undoing,
+}
+
+/// Why a move was called off.
+@derive(Copy)
+pub enum Halt {
+    /// The network does not hold this much energy.
+    NoEnergy { need: u64 },
+    /// A player is in the box.
+    Players,
+    /// Something alive or loose is where the piece would land.
+    Beasts,
+    /// Something in the piece rides on something else, which a turn would take apart.
+    Riders,
+    /// This place is not empty.
+    Blocked { at: Pos },
+    /// This place was not the same in the copy.
+    Changed { at: Pos },
+    /// Turned and turned back, the piece was not the same.
+    NoTurn,
+    /// The strip did not load or save in time.
+    Stuck,
+    /// What was written to disk was not there afterwards.
+    Unsaved,
+    /// The port is gone.
+    NoPort,
+}
+
+/// What to tell the player about a move that was called off.
+pub fn Halt.text(h: Halt) -> str {
+    match h {
+        .NoEnergy { need } => "This takes ${bu(need)} BU at once, and the network does not have that much.",
+        .Players => "Someone is standing in the box.",
+        .Beasts => "Something alive or loose is where the piece would land.",
+        .Riders => "Something in the cell rides on something else. It cannot be turned like that.",
+        .Blocked { at } => "There is a block in the way at ${at.x} ${at.y} ${at.z}.",
+        .Changed { at } => "The copy was not the same at ${at.x} ${at.y} ${at.z}. Nothing was moved.",
+        .NoTurn => "The piece does not turn without a change. Nothing was moved.",
+        .Stuck => "The place for it in the strip did not load or save in time. Nothing was moved.",
+        .Unsaved => "The game did not save the copy. Nothing was moved.",
+        .NoPort => "The Spatial IO Port is gone.",
+    }
+}
+
+/// The boxes a move works with.
+@derive(Copy, Eq)
+pub enum Side {
+    /// The box in the world.
+    Place,
+    /// Where the piece that is lifted goes.
+    Lifted,
+    /// Where the piece that is set down lies.
+    Laid,
+    /// Where it lay when the move began. The seal for setting down goes here.
+    Origin,
+    /// A new plot for that piece, turned, and one to turn it back in for comparison.
+    Fresh,
+    Back,
+}
+
+/// What a seal says.
+@derive(Copy, Eq)
+priv enum Seal {
+    /// This copy of the box is good. The box may be cleared.
+    Good,
+    /// The box this piece goes into was empty. What is in it now is ours.
+    Vacant,
+    /// No more than a block to look for once the game has read the copy back from disk.
+    Proof,
+}
+
+/// What a step does to the networks and the save.
+@derive(Copy, Eq)
+priv enum Deed {
+    /// Takes the energy.
+    Pay,
+    /// The blocks in the box belong to the lifted piece from here on.
+    Pack,
+    /// The cleared box is on disk.
+    Cleared,
+    /// The piece that is set down lies in its new, turned plot from here on.
+    Moved,
+    /// The blocks of the piece belong to the world again.
+    Unpack,
+    /// The piece is on disk in the world.
+    Settled,
+    /// The other piece does not go in, so the lifted one is set down again where it was.
+    GiveUp,
+    /// Forgets the piece that was set down.
+    Finish,
+    /// Gives the energy back and forgets the piece that was not lifted.
+    Cancel,
+}
+
+/// What a save of everything at once is for. That also says what to do instead when the game does
+/// not make it.
+@derive(Copy, Eq)
+priv enum Goal {
+    /// The save knows of the move.
+    Begun,
+    /// The turned piece is on disk in its new plot.
+    Turned,
+    /// What was unloaded in the strip is on disk.
+    Stored,
+    /// What was copied again is on disk.
+    Renewed,
+    /// The seal is on disk that says the copy is good.
+    Good,
+    /// The cleared box is on disk.
+    Cleared,
+    /// The animals are on disk in the box again.
+    Returned,
+    /// The box is cleared again, because the other piece did not go in.
+    GivenUp,
+    /// The seal is on disk that says the box was empty.
+    Vacant,
+    /// The piece is on disk in the world, with its animals.
+    Laid,
+    /// The box is empty on disk again.
+    Emptied,
+    /// The seal is gone from the disk.
+    Unsealed,
+    /// The box has no barriers any more on disk.
+    Opened,
+}
+
+/// What is noted together with the save.
+priv fn Goal.deed(g: Goal) -> Option<Deed> {
+    match g {
+        .Turned => .Some(Deed.Moved),
+        .Cleared => .Some(Deed.Cleared),
+        .Laid => .Some(Deed.Settled),
+        .GivenUp => .Some(Deed.GiveUp),
+        _ => .None,
+    }
+}
+
+/// The lists of steps a move can go on with.
+@derive(Copy, Eq)
+priv enum Script {
+    /// After a stop: the copy is good, so clear the box.
+    LiftAgain,
+    /// Nothing was cleared. Undo the rest.
+    UndoLift,
+    /// After a stop: the box was empty, so put into it what is still missing.
+    LayAgain,
+    /// Undo setting down.
+    UndoLay,
+    /// Call it off.
+    Leave,
+    /// The other half of a swap failed: put the lifted piece back where it came from.
+    PutBack,
+}
+
+@derive(Copy)
+priv enum Step {
+    Now { phase: Phase },
+    /// Lets a save go by that the game is about to make by itself. It must not fall between two
+    /// saves of ours.
+    Quiet,
+    /// Has the game write everything to disk at once, and goes on when it is there.
+    Flush { goal: Goal },
+    /// Has the game save within 15 seconds.
+    Nudge,
+    /// Waits until the game has saved.
+    Await,
+    Freeze { on: bool },
+    /// Finds a plot that is empty, and holds it.
+    Scout { side: Side },
+    /// Keeps a box loaded and waits until it is.
+    Hold { side: Side },
+    /// Lets go of every box in the strip and waits until the game has unloaded them. They are on
+    /// disk a moment later.
+    Release,
+    /// Lets go of every box in the strip and does not wait. The world may go on `STRIP_REST` later.
+    Loosen,
+    /// Lets go of everything.
+    LetGo,
+    /// Goes on only if the box has nothing but air.
+    Vacant,
+    /// Goes on only if no player is in the box, or waits a while for that.
+    NoPlayers { wait: bool },
+    NoBeasts,
+    NoRiders,
+    /// Notes whether anything alive or loose came along.
+    Beasts { side: Side },
+    Copy { from: Side, to: Side },
+    /// Goes on only if the two are the same. With `beasts` it also notes, with the first questions
+    /// and so in the same tick, whether anything alive or loose is in `a`.
+    Same { a: Side, b: Side, beasts: bool },
+    /// Goes on only if the seal `Proof` came back from the disk with the copy. With the same
+    /// questions it compares the copy with the box, and copies again what changed there, if that is
+    /// little. When the game does not save at once, the copy has to be unloaded again to get it on
+    /// disk: goes back to the `Release` before this, but not for ever, since the world goes on for
+    /// a moment each time and a machine in the box may never rest.
+    Renew,
+    SameCount { a: Side, b: Side },
+    Herd { from: Side, to: Side },
+    /// Clears the box where it is the same as `side`. Something that changed meanwhile is copied
+    /// there first when `keep` is set, and else left standing.
+    Clear { side: Side, keep: bool },
+    /// Clears the box, whatever is in it.
+    Wall,
+    /// Puts barriers where the box has air, unless a player is in it.
+    Bar,
+    /// Takes the barriers away.
+    Open,
+    /// Copies the piece into the box, each part only where there is nothing yet.
+    Put,
+    Mark { side: Side, seal: Seal, on: bool },
+    Shoot { side: Side, beasts: bool },
+    Print { side: Side, turn: u8 },
+    Pause { ticks: u64 },
+    Do { deed: Deed },
+    /// Goes on with one list or the other.
+    IfSealed { side: Side, seal: Seal, yes: Script, no: Script },
+}
+
+priv enum Go {
+    Wait,
+    Next,
+    /// The list of steps changed here: go on with what is there now.
+    Again,
+    Jump { to: Script },
+    Stop { why: Halt },
+}
+
+/// Something a move wants done in the world this tick.
+pub enum Act {
+    Do { order: Order },
+    Ask { mark: Pos, q: Question },
+    /// The block of ours at `pos` was taken away and needs its power port closed.
+    Unwire { pos: Pos },
+    /// The blocks of ours at `pos` in the lifted copy belong to the piece from now on. Those that
+    /// hang on a face are to be noted in `Piece.hung`.
+    Note { piece: u64 },
+    /// A block of ours came back at `pos` and has to be drawn for its new surroundings. `face` is
+    /// where it looks to if it hangs on a face, else `SIDE_WHOLE`.
+    Paint { pos: Pos, face: u8 },
+}
+
+/// One move, from the click to the last save.
+pub struct Haul {
+    // Saved.
+    pub port: Pos
+    /// The box in the world.
+    pub place: Bounds
+    pub stage: HaulStage
+    /// The piece that is lifted, and the piece that is set down; 0 for none. Both in a swap.
+    pub lifted: u64
+    pub laid: u64
+    /// The piece the port's cell will hold in the end.
+    pub after: u64
+    /// Quarter turns to give the piece that is set down.
+    pub turn: u8
+    /// Where the piece that is set down lay when the move began.
+    pub origin: Bounds
+    pub need: u64
+    pub paid: u64
+    /// Boxes in the strip that are kept loaded.
+    pub held: Vec<Bounds>
+    /// Chunks of the box that someone else keeps loaded.
+    pub kept: Vec<Pos>
+    pub kept_known: bool
+
+    // Not saved.
+    pub phase: Phase
+    pub halt: Option<Halt>
+    /// True while the world stands still.
+    pub frozen: bool
+    /// Blocks to copy or clear in one tick.
+    pub pace: u64
+    steps: Vec<Step>
+    at: u64
+    sub: u64
+    since: u64
+    /// True when what is done now is itself the way back.
+    undoing: bool
+    /// The lifted piece has a plot of its own.
+    has_plot: bool
+    /// The air in the box may be barriers, from the start after a stop.
+    barred: bool
+    /// The seal that was put down last.
+    seal: Option<Seal>
+    /// How often turning was started over, and how often a changed copy was written again.
+    again: u64
+    rounds: u64
+    renewed: u64
+    tries: u64
+    trying: u64
+    fresh: u64
+    back: u64
+    todo: Vec<Bounds>
+    chunks: Vec<Pos>
+    unloaded: Vec<Pos>
+    // The questions that were asked, and what was heard.
+    asks: Vec<Question>
+    asked: u64
+    bank: i32
+    yes: Vec<bool>
+    ended: bool
+    /// The tick in which was heard, together with a save, that no player is in the box.
+    alone: u64
+    saves: u64
+    /// The save that was asked for is made, and what it is for is noted in it.
+    flushed: bool
+    /// The game does not save when it is asked to. What is left is done without that.
+    slow: bool
+}
+
+/// `Piece.plot` before the piece has one.
+pub const PLOT_NONE: u64 = 0xFFFF_FFFFu64
+/// Questions in one batch, at most. The commands of one tick must fit on the way to the game.
+priv const BATCH: u64 = 24u64
+/// Orders with several commands each that are given in one tick.
+priv const ORDERS: u64 = 48u64
+/// Blocks compared in one tick.
+priv const COMPARE_BLOCKS: u64 = 36864u64
+/// Ticks before a question is asked again.
+priv const ASK_AGAIN: u64 = 20u64
+/// Ticks for a plot to load or to be written.
+priv const STRIP_PATIENCE: u64 = 1200u64
+/// Ticks for a plot to be let go of when the game saves at once.
+priv const UNLOAD_PATIENCE: u64 = 200u64
+/// Ticks a player has to step out of the box while the world stands still.
+priv const PLAYER_PATIENCE: u64 = 40u64
+/// Ticks after which nothing moves any more in a chunk that was let go of.
+priv const STRIP_REST: u64 = 2u64
+/// Ticks that another thread of the game takes at most to write a chunk that was unloaded.
+priv const WRITE_TICKS: u64 = 20u64
+/// Ticks to wait for the marks to load before a save.
+priv const FLUSH_PATIENCE: u64 = 100u64
+/// Ticks between two saves that the game makes by itself, and how close the next may be.
+priv const GAME_SAVES: u64 = 6000u64
+priv const SAVE_NEAR: u64 = 100u64
+/// Ticks between two times that the stopped world goes on for a moment.
+priv const TICK_AGAIN: u64 = 20u64
+/// Blocks that are copied again as a whole when one of them changed, how many such lots may have
+/// changed, and how often the copy is written again for that.
+priv const RENEW_BLOCKS: u64 = 256u64
+priv const RENEW_LOTS: u64 = 128u64
+priv const RENEW_ROUNDS: u64 = 3u64
+/// Ticks after which the game has written a chunk that changed: it waits up to 10 seconds
+/// between two writes of the same one.
+priv const SETTLE_TICKS: u64 = 220u64
+/// Ticks to wait for the save that was asked for, before asking again.
+priv const SAVE_PATIENCE: u64 = 400u64
+/// Plots one move takes, but for those it finds in use.
+priv const PLOTS_AT_ONCE: u64 = 3u64
+/// Plots tried before giving up on finding an empty one.
+priv const SCOUT_TRIES: u64 = 64u64
+/// Layers of marks. Each batch uses the next, so that a late answer is not taken for a new one.
+priv const BANKS: i32 = 4i32
+
+/// A move that has not started.
+pub fn Haul.new(port: Pos, place: Bounds, need: u64) -> Haul {
+    Haul {
+        port
+        place
+        stage: HaulStage.Work
+        lifted: 0u64
+        laid: 0u64
+        after: 0u64
+        turn: 0u8
+        origin: Bounds.none()
+        need
+        paid: 0u64
+        held: Vec.new<Bounds>()
+        kept: Vec.new<Pos>()
+        kept_known: false
+        phase: Phase.Looking
+        halt: .None
+        frozen: false
+        pace: CUT_BLOCKS
+        steps: Vec.new<Step>()
+        at: 0u64
+        sub: 0u64
+        since: 0u64
+        undoing: false
+        has_plot: false
+        barred: false
+        seal: .None
+        again: 0u64
+        rounds: 0u64
+        renewed: 0u64
+        tries: 0u64
+        trying: 0u64
+        fresh: 0u64
+        back: 0u64
+        todo: Vec.new<Bounds>()
+        chunks: Vec.new<Pos>()
+        unloaded: Vec.new<Pos>()
+        asks: Vec.new<Question>()
+        asked: 0u64
+        bank: 0i32
+        yes: Vec.new<bool>()
+        ended: false
+        alone: 0u64
+        saves: 0u64
+        flushed: false
+        slow: false
+    }
+}
+
+// ---------------------------------------------------------------- the lists of steps
+
+priv fn add_all(mut to: Vec<Step>, from: Vec<Step>) {
+    for s in from {
+        to.push(s)
+    }
+}
+
+/// Lets the game save everything so far, notes that, and waits until the note is saved. The mod's
+/// own data are written every few seconds, but animals only when the game saves. So the note may
+/// not be made before that.
+priv fn settle_steps(deed: Deed) -> Vec<Step> {
+    [
+        Step.Now { phase: Phase.Settling },
+        Step.Nudge,
+        Step.Pause { ticks: SETTLE_TICKS },
+        Step.Await,
+        Step.Do { deed },
+        Step.Nudge,
+        Step.Await,
+    ]
+}
+
+/// What to do instead of a save of everything at once.
+priv fn Haul.slow_steps(j: Haul, s: Spatial, goal: Goal) -> Vec<Step> {
+    let out: Vec<Step> = Vec.new<Step>()
+    match goal {
+        .Begun | .Returned => add_all(mut out, [Step.Nudge, Step.Await]),
+        .Stored => out.push(Step.Pause { ticks: WRITE_TICKS }),
+        .Renewed => {
+            if j.rounds < RENEW_ROUNDS {
+                add_all(mut out, [
+                    Step.Release,
+                    Step.Pause { ticks: WRITE_TICKS },
+                    Step.Hold { side: Side.Lifted },
+                    Step.Renew,
+                ])
+            }
+        }
+        .Good => add_all(mut out, [Step.Release, Step.Pause { ticks: WRITE_TICKS }, Step.Hold { side: Side.Lifted }]),
+        .Cleared => add_all(mut out, settle_steps(Deed.Cleared)),
+        .GivenUp => add_all(mut out, settle_steps(Deed.GiveUp)),
+        .Turned => add_all(mut out, [Step.Release, Step.Pause { ticks: WRITE_TICKS }, Step.Do { deed: Deed.Moved }]),
+        .Vacant | .Unsealed => add_all(mut out, [Step.Release, Step.Pause { ticks: WRITE_TICKS }]),
+        .Laid => {
+            // The game writes animals only when it saves. Until then the strip has to stay as it is
+            // on disk, so the world stands still.
+            if !has_beasts(s, j.laid) {
+                add_all(mut out, [Step.Release, Step.Freeze { on: false }])
+            }
+            add_all(mut out, settle_steps(Deed.Settled))
+        }
+        .Emptied => add_all(mut out, [
+            Step.Release,
+            Step.Freeze { on: false },
+            Step.Pause { ticks: SETTLE_TICKS },
+            Step.Freeze { on: true },
+        ]),
+        .Opened => out.push(Step.Pause { ticks: SETTLE_TICKS }),
+    }
+    out
+}
+
+/// Takes our barriers out of the box and ends the move.
+priv fn open_steps(end: Deed) -> Vec<Step> {
+    [
+        Step.Open,
+        Step.Freeze { on: false },
+        Step.Flush { goal: Goal.Opened },
+        Step.LetGo,
+        Step.Do { deed: end },
+    ]
+}
+
+/// Gives the piece to be set down a new plot, turned and in the dimension it is needed in.
+/// Turning it back and comparing shows that nothing was lost on the way. With `scouted`, the two
+/// plots for that are there already.
+priv fn turn_steps(turn: u8, beasts: bool, scouted: bool) -> Vec<Step> {
+    let s: Vec<Step> = [Step.Now { phase: Phase.Turning }, Step.Hold { side: Side.Laid }]
+    if beasts {
+        s.push(Step.NoRiders)
+    }
+    if !scouted {
+        add_all(mut s, [Step.Scout { side: Side.Fresh }, Step.Scout { side: Side.Back }])
+    }
+    add_all(mut s, [
+        Step.Shoot { side: Side.Laid, beasts },
+        Step.Print { side: Side.Fresh, turn },
+        Step.Shoot { side: Side.Fresh, beasts: false },
+        Step.Print { side: Side.Back, turn: (4u8 - turn) & 3u8 },
+        Step.Same { a: Side.Laid, b: Side.Back, beasts: false },
+    ])
+    if beasts {
+        s.push(Step.SameCount { a: Side.Laid, b: Side.Fresh })
+    }
+    s.push(Step.Flush { goal: Goal.Turned })
+    s
+}
+
+/// True when the piece that is set down has to be turned or carried to another dimension first.
+priv fn Haul.turns(j: Haul, s: Spatial) -> bool {
+    let at: u64 = s.piece_at(j.laid)
+    at != NONE && (j.turn != 0u8 || s.pieces[at].dim != j.place.dim)
+}
+
+priv fn has_beasts(s: Spatial, piece: u64) -> bool {
+    let at: u64 = s.piece_at(piece)
+    at != NONE && s.pieces[at].beasts
+}
+
+/// Copies the piece into the box, which is ours and has air or barriers wherever nothing of the
+/// piece is yet, and ends the move. `check` compares the outcome.
+priv fn Haul.lay_steps(j: Haul, s: Spatial, check: bool) -> Vec<Step> {
+    let beasts: bool = has_beasts(s, j.laid)
+    let out: Vec<Step> = [
+        Step.Hold { side: Side.Laid },
+        Step.Now { phase: Phase.Copying },
+        Step.Put,
+    ]
+    if check {
+        add_all(mut out, [Step.Now { phase: Phase.Comparing }, Step.Same { a: Side.Laid, b: Side.Place, beasts: false }])
+    }
+    if beasts {
+        out.push(Step.Herd { from: Side.Laid, to: Side.Place })
+    }
+    add_all(mut out, [
+        Step.Do { deed: Deed.Unpack },
+        Step.Now { phase: Phase.Settling },
+        // Until this is on disk the strip has to stay as it is there, so the world stands still.
+        Step.Flush { goal: Goal.Laid },
+        Step.LetGo,
+        Step.Freeze { on: false },
+        Step.Do { deed: Deed.Finish },
+    ])
+    out
+}
+
+/// What follows once the box is cleared: the other piece of a swap, or the end. `turns` says that
+/// the other piece has to be turned first.
+priv fn Haul.cleared_steps(j: Haul, s: Spatial, turns: bool, check: bool) -> Vec<Step> {
+    if j.laid == 0u64 {
+        let end: Vec<Step> = [Step.Now { phase: Phase.Settling }]
+        add_all(mut end, open_steps(Deed.Finish))
+        return end
+    }
+    let out: Vec<Step> = [Step.Quiet, Step.Freeze { on: true }]
+    if turns {
+        add_all(mut out, turn_steps(j.turn, has_beasts(s, j.laid), false))
+    }
+    add_all(mut out, j.lay_steps(s, check))
+    out
+}
+
+/// The whole of a move that was just asked for.
+priv fn Haul.first_steps(j: Haul, s: Spatial) -> Vec<Step> {
+    let out: Vec<Step> = [Step.Now { phase: Phase.Looking }]
+    if j.lifted != 0u64 {
+        out.push(Step.Scout { side: Side.Lifted })
+    }
+    out.push(Step.Hold { side: Side.Place })
+    let checks: Vec<Step> = if j.lifted == 0u64 {
+        [Step.Vacant, Step.NoPlayers { wait: false }, Step.NoBeasts]
+    } else {
+        [Step.NoPlayers { wait: false }]
+    }
+    add_all(mut out, checks)
+    if j.turns(s) {
+        // These are empty, so they can be found while the world goes on.
+        add_all(mut out, [Step.Scout { side: Side.Fresh }, Step.Scout { side: Side.Back }])
+    }
+    add_all(mut out, [
+        Step.Quiet,
+        Step.Do { deed: Deed.Pay },
+        Step.Now { phase: Phase.Writing },
+        Step.Flush { goal: Goal.Begun },
+        Step.Freeze { on: true },
+        Step.Pause { ticks: 2u64 },
+    ])
+    if j.turns(s) {
+        add_all(mut out, turn_steps(j.turn, has_beasts(s, j.laid), true))
+    }
+    if j.lifted == 0u64 {
+        add_all(mut out, checks)
+        add_all(mut out, [
+            Step.Now { phase: Phase.Storing },
+            Step.Hold { side: Side.Origin },
+            Step.Mark { side: Side.Origin, seal: Seal.Vacant, on: true },
+            Step.Flush { goal: Goal.Vacant },
+            Step.Now { phase: Phase.Waiting },
+            Step.NoPlayers { wait: true },
+            Step.Bar,
+        ])
+        add_all(mut out, j.lay_steps(s, true))
+        return out
+    }
+    add_all(mut out, [
+        Step.Hold { side: Side.Lifted },
+        Step.Now { phase: Phase.Copying },
+        Step.Copy { from: Side.Place, to: Side.Lifted },
+        Step.Now { phase: Phase.Comparing },
+        Step.Same { a: Side.Place, b: Side.Lifted, beasts: true },
+        Step.Herd { from: Side.Place, to: Side.Lifted },
+        Step.Mark { side: Side.Lifted, seal: Seal.Proof, on: true },
+        Step.Pause { ticks: 2u64 },
+        Step.Now { phase: Phase.Storing },
+        Step.Release,
+        Step.Flush { goal: Goal.Stored },
+        Step.Hold { side: Side.Lifted },
+        Step.Now { phase: Phase.Comparing },
+        Step.Renew,
+        Step.Now { phase: Phase.Storing },
+        // The copy has to be on disk before the seal is, so each has a save of its own.
+        Step.Flush { goal: Goal.Renewed },
+        Step.Mark { side: Side.Lifted, seal: Seal.Good, on: true },
+        Step.Flush { goal: Goal.Good },
+        Step.Now { phase: Phase.Waiting },
+        Step.NoPlayers { wait: true },
+        Step.Do { deed: Deed.Pack },
+        Step.Now { phase: Phase.Clearing },
+        Step.Clear { side: Side.Lifted, keep: true },
+        Step.Loosen,
+        Step.Pause { ticks: STRIP_REST },
+        Step.Freeze { on: false },
+        Step.Now { phase: Phase.Settling },
+        Step.Flush { goal: Goal.Cleared },
+    ])
+    // The other piece was turned above.
+    add_all(mut out, j.cleared_steps(s, false, true))
+    out
+}
+
+/// After a stop, with a good copy in the strip: takes the box out of the world, again if need be.
+/// What was alive in it may be there still.
+priv fn Haul.wall_again(j: Haul, s: Spatial) -> Vec<Step> {
+    let out: Vec<Step> = [
+        Step.Hold { side: Side.Lifted },
+        Step.Hold { side: Side.Place },
+        Step.Herd { from: Side.Place, to: Side.Lifted },
+        Step.Pause { ticks: 2u64 },
+        Step.Beasts { side: Side.Lifted },
+        Step.Now { phase: Phase.Waiting },
+        Step.NoPlayers { wait: true },
+    ]
+    out.push(Step.Bar)
+    if j.stage == HaulStage.Work {
+        out.push(Step.Do { deed: Deed.Pack })
+    }
+    add_all(mut out, [
+        Step.Now { phase: Phase.Clearing },
+        // What a player built there since the stop goes into the piece as well.
+        Step.Clear { side: Side.Lifted, keep: true },
+        Step.Wall,
+        // Unloaded, so that the animals are on disk in the strip before they are gone from the box.
+        Step.Release,
+        Step.Flush { goal: Goal.Stored },
+        Step.Freeze { on: false },
+        Step.Now { phase: Phase.Settling },
+        Step.Flush { goal: Goal.Cleared },
+    ])
+    add_all(mut out, j.cleared_steps(s, j.turns(s), true))
+    out
+}
+
+/// Calls the move off. Nothing of it is left in the box, but for our barriers after a stop.
+priv fn Haul.leave_steps(j: Haul) -> Vec<Step> {
+    if j.barred {
+        let out: Vec<Step> = [Step.Loosen, Step.Pause { ticks: STRIP_REST }]
+        add_all(mut out, open_steps(Deed.Cancel))
+        return out
+    }
+    [Step.LetGo, Step.Pause { ticks: STRIP_REST }, Step.Freeze { on: false }, Step.Do { deed: Deed.Cancel }]
+}
+
+priv fn Haul.script(j: Haul, s: Spatial, which: Script) -> Vec<Step> {
+    let out: Vec<Step> = Vec.new<Step>()
+    match which {
+        .LiftAgain => add_all(mut out, j.wall_again(s)),
+        .UndoLift => {
+            out.push(Step.Now { phase: Phase.Undoing })
+            if j.has_plot {
+                if j.seal is .Some {
+                    // Nobody may touch the box again before the seal is gone from the disk.
+                    add_all(mut out, [Step.Hold { side: Side.Lifted }, Step.Mark { side: Side.Lifted, seal: Seal.Good, on: false }, Step.Flush { goal: Goal.Unsealed }])
+                }
+                // After a stop the save does not know yet whether anything alive came along. And of
+                // what is both here and there on disk, the game may have loaded only what is there.
+                if j.barred || has_beasts(s, j.lifted) {
+                    add_all(mut out, [
+                        Step.Hold { side: Side.Lifted },
+                        Step.Hold { side: Side.Place },
+                        Step.Herd { from: Side.Lifted, to: Side.Place },
+                        Step.Flush { goal: Goal.Returned },
+                    ])
+                }
+            }
+            add_all(mut out, j.leave_steps())
+        }
+        .LayAgain => {
+            add_all(mut out, [Step.Now { phase: Phase.Waiting }, Step.NoPlayers { wait: true }])
+            if j.turns(s) {
+                add_all(mut out, turn_steps(j.turn, has_beasts(s, j.laid), false))
+            }
+            add_all(mut out, j.lay_steps(s, false))
+        }
+        .UndoLay => {
+            out.push(Step.Now { phase: Phase.Undoing })
+            if j.seal is .Some {
+                add_all(mut out, [
+                    Step.Hold { side: Side.Laid },
+                    Step.Clear { side: Side.Laid, keep: false },
+                    Step.Bar,
+                    // The game must have saved the empty box before the seal goes.
+                    Step.Flush { goal: Goal.Emptied },
+                    Step.Hold { side: Side.Origin },
+                    Step.Mark { side: Side.Origin, seal: Seal.Vacant, on: false },
+                    Step.Flush { goal: Goal.Unsealed },
+                    Step.Loosen,
+                    Step.Pause { ticks: STRIP_REST },
+                ])
+                add_all(mut out, open_steps(Deed.Cancel))
+            } else {
+                add_all(mut out, j.leave_steps())
+            }
+        }
+        .Leave => add_all(mut out, j.leave_steps()),
+        .PutBack => {
+            add_all(mut out, [
+                Step.Now { phase: Phase.Undoing },
+                Step.Wall,
+                Step.Loosen,
+                Step.Pause { ticks: STRIP_REST },
+                Step.Freeze { on: false },
+                Step.Flush { goal: Goal.GivenUp },
+            ])
+            // From here on it goes as after a stop.
+            let back: Haul = Haul.new(j.port, j.place, 0u64)
+            back.laid = j.lifted
+            add_all(mut out, back.cleared_steps(s, false, false))
+        }
+    }
+    out
+}
+
+/// Gets a move that was just made ready to run.
+pub fn Haul.start(mut j: Haul, s: Spatial) {
+    let at: u64 = s.piece_at(j.laid)
+    if at != NONE {
+        j.origin = s.pieces[at].home()
+    }
+    j.steps = j.first_steps(s)
+    j.at = 0u64
+    j.sub = 0u64
+}
+
+/// Gets a move ready that was read from the save: the game stopped in the middle of it.
+pub fn Haul.resume(mut j: Haul, s: Spatial) {
+    j.at = 0u64
+    j.sub = 0u64
+    j.undoing = true
+    let at: u64 = s.piece_at(j.lifted)
+    j.has_plot = at != NONE && s.pieces[at].plot != PLOT_NONE
+    // First of all, nobody may build in the box. Its air becomes barriers, unless a player is in
+    // it. Whatever comes next takes them away again.
+    j.barred = true
+    let steps: Vec<Step> = [Step.Now { phase: Phase.Looking }, Step.Freeze { on: true }, Step.Bar]
+    match j.stage {
+        .Work => {
+            if j.lifted == 0u64 {
+                add_all(mut steps, [
+                    Step.Hold { side: Side.Origin },
+                    Step.Hold { side: Side.Place },
+                    Step.IfSealed { side: Side.Origin, seal: Seal.Vacant, yes: Script.LayAgain, no: Script.Leave },
+                ])
+            } else if j.has_plot {
+                add_all(mut steps, [
+                    Step.Hold { side: Side.Lifted },
+                    Step.IfSealed { side: Side.Lifted, seal: Seal.Good, yes: Script.LiftAgain, no: Script.UndoLift },
+                ])
+            } else {
+                add_all(mut steps, j.leave_steps())
+            }
+        }
+        .Walled => {
+            steps.push(Step.Hold { side: Side.Lifted })
+            add_all(mut steps, j.wall_again(s))
+        }
+        .Cleared => {
+            steps.push(Step.Hold { side: Side.Place })
+            add_all(mut steps, j.cleared_steps(s, j.turns(s), false))
+        }
+        .Settle => {
+            steps.push(Step.Hold { side: Side.Place })
+            add_all(mut steps, j.lay_steps(s, false))
+        }
+        .Done => { steps = [Step.LetGo, Step.Do { deed: Deed.Finish }] }
+    }
+    j.steps = move steps
+}
+
+/// How far the move is, in thousandths of its steps.
+pub fn Haul.progress(j: Haul) -> u64 {
+    permille(j.at, most(j.steps.len(), 1u64))
+}
+
+/// Goes on with another list of steps.
+priv fn Haul.jump(mut j: Haul, s: Spatial, to: Script) {
+    j.steps = j.script(s, to)
+    j.at = 0u64
+    j.sub = 0u64
+    j.hush()
+}
+
+/// Forgets the questions that were asked.
+priv fn Haul.hush(mut j: Haul) {
+    j.asks.clear()
+    j.asked = 0u64
+}
+
+/// Leaves what the move was doing and undoes it.
+priv fn Haul.stop(mut j: Haul, s: Spatial, why: Halt) {
+    j.halt = .Some(why)
+    j.undoing = true
+    j.jump(s, if j.stage != HaulStage.Work { Script.PutBack } else if j.lifted != 0u64 { Script.UndoLift } else { Script.UndoLay })
+}
+
+// ---------------------------------------------------------------- the boxes
+
+priv fn home_of(s: Spatial, piece: u64) -> Bounds {
+    let at: u64 = s.piece_at(piece)
+    if at == NONE { Bounds.none() } else { s.pieces[at].home() }
+}
+
+/// The box `side` stands for right now; an empty one if the move has no such box.
+priv fn Haul.span(j: Haul, s: Spatial, side: Side) -> Bounds {
+    match side {
+        .Place => j.place,
+        .Lifted => home_of(s, j.lifted),
+        .Laid => home_of(s, j.laid),
+        .Origin => j.origin,
+        .Fresh => {
+            let at: u64 = s.piece_at(j.laid)
+            plot_span(j.place.dim, j.fresh, s.pieces[at].size.turned(s.pieces[at].turned + j.turn))
+        }
+        .Back => {
+            let at: u64 = s.piece_at(j.laid)
+            plot_span(s.pieces[at].dim, j.back, s.pieces[at].size.turned(s.pieces[at].turned))
+        }
+    }
+}
+
+/// A piece and the margin next to it.
+priv fn with_margin(home: Bounds) -> Bounds {
+    Bounds { x: home.x - STRIP_MARGIN, z: home.z - STRIP_MARGIN, w: home.w + STRIP_MARGIN, d: home.d + STRIP_MARGIN, ..home }
+}
+
+/// Every box in the strip that may be kept loaded for a move that was just read from the save.
+pub fn Haul.may_hold(j: Haul, s: Spatial) -> Vec<Bounds> {
+    let out: Vec<Bounds> = j.held.clone()
+    for home in [home_of(s, j.lifted), home_of(s, j.laid), j.origin] {
+        if home.volume() > 0u64 && in_strip(Pos.at(home.dim, home.x, home.y, home.z)) {
+            out.push(with_margin(home))
+        }
+    }
+    out
+}
+
+/// The corner next to a piece where the marks, the seals and the Structure Block go.
+priv fn margin_of(home: Bounds) -> Bounds {
+    Bounds { x: home.x - STRIP_MARGIN, z: home.z - STRIP_MARGIN, w: STRIP_MARGIN, h: 16i32, d: STRIP_MARGIN, ..home }
+}
+
+/// Where a seal goes: in the margin of the piece it is about.
+priv fn seal_of(home: Bounds, seal: Seal) -> Pos {
+    let up: i32 = match seal {
+        .Good => 8i32,
+        .Vacant => 9i32,
+        .Proof => 10i32,
+    }
+    Pos.at(home.dim, home.x - 4i32, home.y + up, home.z - 4i32)
+}
+
+/// Where the mark for question `i` of a batch goes.
+priv fn Haul.mark(j: Haul, i: u64) -> Pos {
+    let desk: Pos = desk_corner()
+    Pos { x: desk.x + (i % 8u64).to_i32(), y: desk.y + j.bank, z: desk.z + (i / 8u64).to_i32(), ..desk }
+}
+
+/// The box to keep loaded for the marks.
+priv fn desk_span() -> Bounds {
+    let desk: Pos = desk_corner()
+    Bounds { dim: desk.dim, x: desk.x, y: desk.y, z: desk.z, w: 8i32, h: 1i32, d: 8i32 }
+}
+
+/// One block in every chunk that the box touches.
+pub fn chunk_list(s: Bounds) -> Vec<Pos> {
+    let out: Vec<Pos> = Vec.new<Pos>()
+    for cz in s.z >> 4i32..((s.z + s.d - 1i32) >> 4i32) + 1i32 {
+        for cx in s.x >> 4i32..((s.x + s.w - 1i32) >> 4i32) + 1i32 {
+            out.push(Pos.at(s.dim, cx * 16i32, s.y, cz * 16i32))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- questions and answers
+
+/// Asks what is in `asks` and returns true once all answers are in `yes`.
+priv fn Haul.heard(mut j: Haul, tick: u64, mut out: Vec<Act>) -> bool {
+    if j.asked != 0u64 && j.ended {
+        j.asked = 0u64
+        return true
+    }
+    if j.asked != 0u64 && tick < j.asked + ASK_AGAIN {
+        return false
+    }
+    j.bank = (j.bank + 1i32) % BANKS
+    out.push(Act.Do { order: Order.Force { at: desk_span(), on: true } })
+    j.asked = tick
+    j.ended = false
+    j.yes = Vec.filled<bool>(j.asks.len(), false)
+    for i in 0u64..j.asks.len() {
+        out.push(Act.Ask { mark: j.mark(i), q: j.asks[i].clone() })
+    }
+    out.push(Act.Ask { mark: j.mark(j.asks.len()), q: Question.Always })
+    false
+}
+
+/// Notes that the block of ours at `p` in the strip went away. That is how answers arrive.
+pub fn Haul.hear_mark(mut j: Haul, p: Pos) {
+    if j.asked == 0u64 {
+        return
+    }
+    for i in 0u64..j.asks.len() + 1u64 {
+        if j.mark(i) == p {
+            if i < j.yes.len() {
+                j.yes[i] = true
+            } else {
+                j.ended = true
+            }
+            return
+        }
+    }
+}
+
+/// Notes that the game wrote the chunk with the block `p` to disk and let go of it.
+pub fn Haul.hear_unload(mut j: Haul, p: Pos) {
+    j.unloaded.push(p)
+}
+
+/// After a load, lets go once more of what moves let go of before: gives the orders for that. Also
+/// notes when the game will save by itself, which it does for the first time some while later.
+pub fn Spatial.wake(mut s: Spatial, tick: u64) -> Vec<Order> {
+    let out: Vec<Order> = Vec.new<Order>()
+    if s.due == 0u64 {
+        s.due = tick + GAME_SAVES
+    }
+    if s.sweep {
+        s.sweep = false
+        for (at, _) in s.loose {
+            out.push(Order.Force { at, on: false })
+        }
+        // A save begins with the list of what is kept loaded and ends with our data. When it was
+        // cut in between, that list has plots of which we do not know: the next ones.
+        out.push(Order.Force { at: desk_span(), on: false })
+        for dim in [0i32, -1i32, 1i32] {
+            for plot in s.next_plots(dim, PLOTS_AT_ONCE) {
+                let c: Pos = plot_corner(dim, plot)
+                out.push(Order.Force { at: Bounds { dim, x: c.x, y: c.y, z: c.z, w: STRIP_PITCH, h: 1i32, d: STRIP_PITCH }, on: false })
+            }
+        }
+    }
+    out
+}
+
+/// Has the game write everything to disk at once. The two marks tell whether it was that save when
+/// one is heard: the first goes away right before it, and the last right after. Before the box is
+/// cleared a question goes with the save of the seal: is a player in the box?
+priv fn Haul.flush(mut j: Haul, tick: u64, mut out: Vec<Act>) {
+    j.bank = (j.bank + 1i32) % BANKS
+    j.asks = [Question.Always]
+    if j.steps[j.at] is .Flush { goal: .Good } {
+        j.asks.push(Question.Players { at: j.place })
+    }
+    j.asked = tick
+    j.ended = false
+    j.yes = Vec.filled<bool>(j.asks.len(), false)
+    out.push(Act.Do { order: Order.Force { at: desk_span(), on: true } })
+    out.push(Act.Ask { mark: j.mark(0u64), q: Question.Always })
+    out.push(Act.Do { order: Order.Flush })
+    for i in 1u64..j.asks.len() {
+        out.push(Act.Ask { mark: j.mark(i), q: j.asks[i].clone() })
+    }
+    out.push(Act.Ask { mark: j.mark(j.asks.len()), q: Question.Always })
+}
+
+/// Notes that the game saves, right before the mod's data is written. If a move asked for it, all
+/// the rest is on disk by now, so what the save was for is noted in this same save.
+pub fn Grid.hear_save(mut g: Grid, tick: u64) {
+    // The game may write its list of chunks a moment after our data, so a box in the strip is
+    // remembered until the save after this one. Others may keep a chunk elsewhere loaded.
+    g.reach.spatial.loose = [(at, true) for (at, seen) in g.reach.spatial.loose if !seen && in_strip(Pos.at(at.dim, at.x, at.y, at.z))]
+    let ours: bool = false
+    let haul: Option<Haul> = std.mem.replace<Option<Haul>>(mut g.reach.spatial.haul, .None)
+    if haul is .Some(j) {
+        j.saves = j.saves + 1u64
+        if j.at < j.steps.len() && j.sub == 1u64 && !j.flushed && !j.ended && !j.yes.is_empty() && j.yes[0u64] {
+            if j.steps[j.at] is .Flush { goal } {
+                ours = true
+                j.flushed = true
+                if goal.deed() is .Some(d) {
+                    let none: Vec<Act> = Vec.new<Act>()
+                    let _: Go = g.haul_deed(mut j, d, mut none)
+                }
+            }
+        }
+        g.reach.spatial.haul = .Some(move j)
+    }
+    if !ours && tick + SAVE_NEAR >= g.reach.spatial.due {
+        g.reach.spatial.due = tick + GAME_SAVES
+    }
+}
+
+// ---------------------------------------------------------------- running
+
+/// Does as much of the move as fits in one tick. Returns true when it is over.
+pub fn Grid.run_haul(mut g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>) -> bool {
+    let over: bool = g.run_steps(mut j, tick, mut out)
+    for a in out {
+        if a is .Do { order: .Force { at, on } } {
+            if !on {
+                g.reach.spatial.loose.push((at, false))
+            }
+        }
+    }
+    over
+}
+
+priv fn Grid.run_steps(mut g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>) -> bool {
+    let room: u64 = j.pace
+    for _ in 0u64..32u64 {
+        if j.at >= j.steps.len() {
+            return true
+        }
+        match g.haul_step(mut j, tick, mut out, mut room) {
+            .Wait => return false,
+            .Next => j.advance(),
+            .Again => {
+                j.sub = 0u64
+                j.hush()
+            }
+            .Jump { to } => j.jump(g.reach.spatial, to),
+            .Stop { why } => {
+                if !j.undoing {
+                    j.stop(g.reach.spatial, why)
+                } else if !j.turning() {
+                    // On the way back there is no further back: go on as well as possible.
+                    j.advance()
+                } else if j.again < 3u64 {
+                    // A piece may not go on half turned. Turn it once more, in other plots.
+                    j.again = j.again + 1u64
+                    while j.at > 0u64 && !(j.steps[j.at] is .Now { phase: .Turning }) {
+                        j.at = j.at - 1u64
+                    }
+                    j.sub = 0u64
+                    j.hush()
+                    return false
+                } else {
+                    j.seal = .Some(Seal.Vacant)
+                    j.stop(g.reach.spatial, why)
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True while the piece to be set down still has to get to its turned plot.
+priv fn Haul.turning(j: Haul) -> bool {
+    for i in j.at..j.steps.len() {
+        if j.steps[i] is .Do { deed: .Moved } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn Haul.advance(mut j: Haul) {
+    j.at = j.at + 1u64
+    j.sub = 0u64
+    j.hush()
+}
+
+/// Asks one question and waits for the answer.
+priv fn Haul.ask_one(mut j: Haul, move q: Question, tick: u64, mut out: Vec<Act>) -> Option<bool> {
+    if j.asks.is_empty() {
+        j.asks.push(q)
+    }
+    j.sub = 1u64
+    if j.heard(tick, mut out) { .Some(j.yes[0u64]) } else { .None }
+}
+
+priv fn Grid.haul_step(mut g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>, mut room: u64) -> Go {
+    if j.sub == 0u64 {
+        j.since = tick
+    }
+    let step: Step = j.steps[j.at]
+    match step {
+        .Now { phase } => {
+            j.phase = phase
+            .Next
+        }
+        .Quiet => {
+            // The time is not known for sure, for example after a pause.
+            let due: u64 = g.reach.spatial.due
+            j.sub = 1u64
+            if tick <= due + SAVE_NEAR / 5u64 && due <= tick + SAVE_NEAR && tick <= j.since + SAVE_NEAR * 2u64 { .Wait } else { .Next }
+        }
+        .Flush { goal } => {
+            if goal == Goal.Renewed && j.renewed == 0u64 {
+                // Nothing changed since the copy was written.
+                return .Next
+            }
+            if j.sub == 0u64 {
+                j.sub = 1u64
+                j.flushed = false
+                j.ended = false
+                if !j.slow {
+                    j.flush(tick, mut out)
+                    return .Wait
+                }
+            } else if j.flushed {
+                if j.ended && j.yes.len() == 2u64 && !j.yes[1u64] {
+                    j.alone = tick
+                }
+                return .Next
+            } else if !j.ended && tick < j.since + FLUSH_PATIENCE {
+                // The marks are not loaded yet.
+                if tick >= j.asked + ASK_AGAIN {
+                    j.flush(tick, mut out)
+                }
+                return .Wait
+            }
+            j.slow = true
+            let list: Vec<Step> = [j.steps[i] for i in 0u64..j.at]
+            add_all(mut list, j.slow_steps(g.reach.spatial, goal))
+            for i in j.at + 1u64..j.steps.len() {
+                list.push(j.steps[i])
+            }
+            j.steps = move list
+            .Again
+        }
+        .Nudge => {
+            out.push(Act.Do { order: Order.Save })
+            g.reach.spatial.due = least(g.reach.spatial.due, tick + 300u64)
+            .Next
+        }
+        .Await => {
+            if j.sub == 0u64 {
+                j.saves = 0u64
+                j.sub = 1u64
+                return .Wait
+            }
+            if j.sub == 1u64 {
+                if j.saves == 0u64 {
+                    if tick >= j.since + SAVE_PATIENCE {
+                        j.sub = 0u64
+                        out.push(Act.Do { order: Order.Save })
+                    }
+                    return .Wait
+                }
+                // A moment for the files themselves.
+                j.sub = 2u64
+                j.since = tick
+            }
+            if tick < j.since + 10u64 { .Wait } else { .Next }
+        }
+        .Freeze { on } => {
+            j.frozen = on
+            out.push(Act.Do { order: Order.Freeze { on } })
+            .Next
+        }
+        .Pause { ticks } => {
+            j.sub = 1u64
+            if tick < j.since + ticks { .Wait } else { .Next }
+        }
+        .Scout { side } => g.step_scout(mut j, side, tick, mut out),
+        .Hold { side } => g.step_hold(mut j, side, tick, mut out),
+        .Release => {
+            if j.sub == 0u64 {
+                j.chunks.clear()
+                for s in j.held {
+                    for c in chunk_list(s) {
+                        j.chunks.push(c)
+                    }
+                }
+            }
+            j.step_release(tick, mut out)
+        }
+        .Loosen => {
+            j.loosen(mut out)
+            .Next
+        }
+        .LetGo => {
+            j.let_go(mut out)
+            .Next
+        }
+        .Vacant => g.step_vacant(mut j, tick, mut out),
+        .NoPlayers { wait } => {
+            if j.sub == 0u64 && j.alone == tick {
+                // Asked right after the save, and heard just now.
+                return .Next
+            }
+            match j.ask_one(Question.Players { at: j.place }, tick, mut out) {
+                .None => .Wait,
+                .Some(yes) => {
+                    if !yes {
+                        .Next
+                    } else if wait && (j.undoing || tick < j.since + PLAYER_PATIENCE) {
+                        .Wait
+                    } else {
+                        .Stop { why: Halt.Players }
+                    }
+                }
+            }
+        }
+        .NoBeasts => {
+            match j.ask_one(Question.Beasts { at: j.place }, tick, mut out) {
+                .None => .Wait,
+                .Some(yes) => if yes { .Stop { why: Halt.Beasts } } else { .Next },
+            }
+        }
+        .Beasts { side } => {
+            match j.ask_one(Question.Beasts { at: j.span(g.reach.spatial, side) }, tick, mut out) {
+                .None => .Wait,
+                .Some(yes) => {
+                    let at: u64 = g.reach.spatial.piece_at(j.lifted)
+                    g.reach.spatial.pieces[at].beasts = g.reach.spatial.pieces[at].beasts || yes
+                    .Next
+                }
+            }
+        }
+        .NoRiders => {
+            match j.ask_one(Question.Riders { at: j.span(g.reach.spatial, Side.Laid) }, tick, mut out) {
+                .None => .Wait,
+                .Some(yes) => if yes { .Stop { why: Halt.Riders } } else { .Next },
+            }
+        }
+        .SameCount { a, b } => {
+            let q: Question = Question.SameCount { a: j.span(g.reach.spatial, a), b: j.span(g.reach.spatial, b) }
+            match j.ask_one(q, tick, mut out) {
+                .None => .Wait,
+                .Some(yes) => if yes { .Next } else { .Stop { why: Halt.NoTurn } },
+            }
+        }
+        .Copy { from, to } => {
+            let a: Bounds = j.span(g.reach.spatial, from)
+            let b: Bounds = j.span(g.reach.spatial, to)
+            let cuts: Vec<Bounds> = a.cuts()
+            while j.sub < cuts.len() {
+                let c: Bounds = cuts[j.sub]
+                if room < j.pace && room < c.volume() {
+                    return .Wait
+                }
+                room = room - least(room, c.volume())
+                out.push(Act.Do { order: Order.Clone { from: a.inner(c), to: b.inner(c) } })
+                j.sub = j.sub + 1u64
+            }
+            .Next
+        }
+        .Put => {
+            let a: Bounds = j.span(g.reach.spatial, Side.Laid)
+            let cuts: Vec<Bounds> = j.place.chunk_cuts()
+            let orders: u64 = 0u64
+            while j.sub < cuts.len() {
+                let c: Bounds = cuts[j.sub]
+                if (room < j.pace && room < c.volume()) || orders >= ORDERS {
+                    return .Wait
+                }
+                room = room - least(room, c.volume())
+                orders = orders + 1u64
+                out.push(Act.Do { order: Order.Put { from: a.inner(c), to: j.place.inner(c) } })
+                j.sub = j.sub + 1u64
+            }
+            .Next
+        }
+        .Same { a, b, beasts } => g.step_same(mut j, a, b, beasts, tick, mut out),
+        .Renew => g.step_renew(mut j, tick, mut out),
+        .Herd { from, to } => {
+            out.push(Act.Do { order: Order.Herd { from: j.span(g.reach.spatial, from), to: j.span(g.reach.spatial, to) } })
+            .Next
+        }
+        .Clear { side, keep } => g.step_clear(mut j, side, keep, tick, mut out),
+        .Wall | .Bar | .Open => {
+            let cuts: Vec<Bounds> = j.place.cuts()
+            while j.sub < cuts.len() {
+                // From the top down, so that nothing loses its footing before it is gone.
+                let c: Bounds = j.place.inner(cuts[cuts.len() - 1u64 - j.sub])
+                if room < j.pace && room < c.volume() {
+                    return .Wait
+                }
+                room = room - least(room, c.volume())
+                out.push(Act.Do { order: if step is .Wall { Order.Wall { at: c } } else if step is .Bar { Order.Bar { at: c, clear_of: j.place } } else { Order.Unwall { at: c } } })
+                j.sub = j.sub + 1u64
+            }
+            .Next
+        }
+        .Mark { side, seal, on } => {
+            if on && seal != Seal.Proof {
+                j.seal = .Some(seal)
+            } else if j.seal == .Some(seal) {
+                j.seal = .None
+            }
+            out.push(Act.Do { order: Order.Seal { at: seal_of(j.span(g.reach.spatial, side), seal), on } })
+            .Next
+        }
+        .IfSealed { side, seal, yes, no } => {
+            match j.ask_one(Question.Sealed { at: seal_of(j.span(g.reach.spatial, side), seal) }, tick, mut out) {
+                .None => .Wait,
+                .Some(sealed) => .Jump { to: if sealed { yes } else { no } },
+            }
+        }
+        .Shoot { side, beasts } => {
+            if j.sub == 0u64 {
+                let s: Bounds = j.span(g.reach.spatial, side)
+                j.sub = 1u64
+                out.push(Act.Do { order: Order.Shoot { from: s, desk: Pos.at(s.dim, s.x - 2i32, s.y + 12i32, s.z - 2i32), beasts } })
+            }
+            // A moment for the picture to be taken.
+            if tick < j.since + 2u64 { .Wait } else { .Next }
+        }
+        .Print { side, turn } => {
+            if j.sub == 0u64 {
+                j.sub = 1u64
+                out.push(Act.Do { order: Order.Print { to: j.span(g.reach.spatial, side), turn } })
+            }
+            if tick < j.since + 2u64 { .Wait } else { .Next }
+        }
+        .Do { deed } => g.haul_deed(mut j, deed, mut out),
+    }
+}
+
+/// Lets go of every box in the strip.
+priv fn Haul.loosen(mut j: Haul, mut out: Vec<Act>) {
+    for s in j.held {
+        out.push(Act.Do { order: Order.Force { at: s, on: false } })
+    }
+    j.held.clear()
+}
+
+/// Lets go of every chunk that is kept loaded for the move.
+priv fn Haul.let_go(mut j: Haul, mut out: Vec<Act>) {
+    j.loosen(mut out)
+    out.push(Act.Do { order: Order.Force { at: desk_span(), on: false } })
+    if !j.kept_known {
+        return
+    }
+    for p in chunk_list(j.place) {
+        let theirs: bool = false
+        for k in j.kept {
+            theirs = theirs || k == p
+        }
+        if !theirs {
+            out.push(Act.Do { order: Order.Force { at: Bounds { dim: p.dim, x: p.x, y: p.y, z: p.z, w: 1i32, h: 1i32, d: 1i32 }, on: false } })
+        }
+    }
+}
+
+priv fn Grid.step_scout(mut g: Grid, mut j: Haul, side: Side, tick: u64, mut out: Vec<Act>) -> Go {
+    if j.sub == 0u64 {
+        j.tries = 0u64
+    }
+    let lifted: bool = side == Side.Lifted
+    // 0 and 3: take a plot. 1: wait until it is loaded. 2: is it empty?
+    if j.sub == 0u64 || j.sub == 3u64 {
+        j.tries = j.tries + 1u64
+        let dim: i32 = if side == Side.Back { j.span(g.reach.spatial, Side.Laid).dim } else { j.place.dim }
+        if j.tries > SCOUT_TRIES || g.reach.spatial.plots_used(dim) >= STRIP_ROW * STRIP_ROWS {
+            return .Stop { why: Halt.Stuck }
+        }
+        let plot: u64 = g.reach.spatial.new_plot(dim)
+        match side {
+            .Lifted => { j.trying = plot }
+            .Fresh => { j.fresh = plot }
+            _ => { j.back = plot }
+        }
+        let at: Bounds = if lifted { plot_span(j.place.dim, plot, j.place) } else { j.span(g.reach.spatial, side) }
+        out.push(Act.Do { order: Order.Force { at: with_margin(at), on: true } })
+        j.held.push(with_margin(at))
+        j.sub = 1u64
+        j.since = tick
+        j.chunks.clear()
+        j.hush()
+    }
+    let home: Bounds = if lifted { plot_span(j.place.dim, j.trying, j.place) } else { j.span(g.reach.spatial, side) }
+    if j.sub == 1u64 {
+        if !j.wait_loaded(with_margin(home), tick, mut out) {
+            return if tick > j.since + STRIP_PATIENCE { .Stop { why: Halt.Stuck } } else { .Wait }
+        }
+        j.sub = 2u64
+        j.todo = [home.inner(c) for c in home.cuts()]
+        j.todo.push(margin_of(home))
+    }
+    while !j.todo.is_empty() {
+        let n: u64 = least(3u64, j.todo.len())
+        if j.asks.is_empty() {
+            for i in 0u64..n {
+                j.asks.push(Question.Empty { at: j.todo[j.todo.len() - 1u64 - i] })
+            }
+        }
+        if !j.heard(tick, mut out) {
+            return .Wait
+        }
+        j.hush()
+        j.todo.truncate(j.todo.len() - n)
+        for y in j.yes {
+            if !y {
+                // Something is here already, a mountain or an old piece: on to the next plot.
+                out.push(Act.Do { order: Order.Force { at: with_margin(home), on: false } })
+                j.sub = 3u64
+                return .Wait
+            }
+        }
+    }
+    if lifted {
+        // Only now: a plot with an old seal in it must never be taken for this piece's.
+        let at: u64 = g.reach.spatial.piece_at(j.lifted)
+        g.reach.spatial.pieces[at].plot = j.trying
+        j.has_plot = true
+    }
+    .Next
+}
+
+/// Asks after every chunk of a box until all are loaded.
+priv fn Haul.wait_loaded(mut j: Haul, at: Bounds, tick: u64, mut out: Vec<Act>) -> bool {
+    if j.chunks.is_empty() {
+        j.chunks = chunk_list(at)
+        j.hush()
+    }
+    if j.asks.is_empty() {
+        for i in 0u64..least(BATCH, j.chunks.len()) {
+            j.asks.push(Question.Loaded { at: j.chunks[j.chunks.len() - 1u64 - i] })
+        }
+    }
+    if !j.heard(tick, mut out) {
+        return false
+    }
+    j.hush()
+    for y in j.yes {
+        if !y {
+            return false
+        }
+        j.chunks.truncate(j.chunks.len() - 1u64)
+    }
+    j.chunks.is_empty()
+}
+
+priv fn Grid.step_hold(mut g: Grid, mut j: Haul, side: Side, tick: u64, mut out: Vec<Act>) -> Go {
+    let s: Bounds = j.span(g.reach.spatial, side)
+    if s.volume() == 0u64 {
+        return .Next
+    }
+    let at: Bounds = if side == Side.Place { s } else { with_margin(s) }
+    if j.sub == 0u64 {
+        for h in j.held {
+            if h == at {
+                // It was waited for before.
+                return .Next
+            }
+        }
+        j.sub = if side == Side.Place && !j.kept_known { 1u64 } else { 2u64 }
+        j.chunks = chunk_list(at)
+    }
+    if j.sub == 1u64 {
+        // Which chunks of the box does somebody else keep loaded? Those are left alone later.
+        while !j.chunks.is_empty() {
+            if j.asks.is_empty() {
+                for i in 0u64..least(BATCH, j.chunks.len()) {
+                    j.asks.push(Question.Kept { at: j.chunks[j.chunks.len() - 1u64 - i] })
+                }
+            }
+            if !j.heard(tick, mut out) {
+                return .Wait
+            }
+            j.hush()
+            for i in 0u64..j.yes.len() {
+                if j.yes[i] {
+                    j.kept.push(j.chunks[j.chunks.len() - 1u64])
+                }
+                j.chunks.truncate(j.chunks.len() - 1u64)
+            }
+        }
+        j.kept_known = true
+        j.sub = 2u64
+    }
+    if j.sub == 2u64 {
+        out.push(Act.Do { order: Order.Force { at, on: true } })
+        if side != Side.Place {
+            j.held.push(at)
+        }
+        j.sub = 3u64
+        j.since = tick
+        j.chunks.clear()
+    }
+    if j.wait_loaded(at, tick, mut out) {
+        return .Next
+    }
+    if tick > j.since + STRIP_PATIENCE { .Stop { why: Halt.Stuck } } else { .Wait }
+}
+
+/// Lets go of every box in the strip and waits until the game has written the chunks in
+/// `j.chunks`.
+priv fn Haul.step_release(mut j: Haul, tick: u64, mut out: Vec<Act>) -> Go {
+    if j.sub == 0u64 {
+        j.sub = 1u64
+        j.unloaded.clear()
+        j.loosen(mut out)
+    }
+    if j.sub == 1u64 {
+        for c in j.chunks {
+            let gone: bool = false
+            for u in j.unloaded {
+                gone = gone || (u.dim == c.dim && u.x >> 4i32 == c.x >> 4i32 && u.z >> 4i32 == c.z >> 4i32)
+            }
+            if !gone {
+                // Two ticks after letting go nothing in the strip moves any more, so time may
+                // pass.
+                if j.frozen && (tick - j.since) % TICK_AGAIN == 2u64 {
+                    out.push(Act.Do { order: Order.Tick })
+                }
+                return if tick > j.since + (if j.slow { STRIP_PATIENCE } else { UNLOAD_PATIENCE }) { .Stop { why: Halt.Stuck } } else { .Wait }
+            }
+        }
+    }
+    .Next
+}
+
+/// Looks for a block in the box. The first cut that is not empty is halved again and again, to
+/// name the place.
+priv fn Grid.step_vacant(mut g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>) -> Go {
+    if j.sub == 0u64 {
+        j.sub = 1u64
+        j.todo.clear()
+        for c in j.place.cuts() {
+            out.push(Act.Do { order: Order.Calm { at: j.place.inner(c) } })
+            j.todo.push(j.place.inner(c))
+        }
+    }
+    while !j.todo.is_empty() {
+        let n: u64 = least(3u64, j.todo.len())
+        if j.asks.is_empty() {
+            for i in 0u64..n {
+                j.asks.push(Question.Empty { at: j.todo[i] })
+            }
+        }
+        if !j.heard(tick, mut out) {
+            return .Wait
+        }
+        j.hush()
+        let bad: Option<Bounds> = .None
+        for i in 0u64..n {
+            if !j.yes[i] && bad is .None {
+                bad = .Some(j.todo[i])
+            }
+        }
+        if bad is .Some(b) {
+            if b.volume() == 1u64 {
+                return .Stop { why: Halt.Blocked { at: Pos.at(b.dim, b.x, b.y, b.z) } }
+            }
+            let (p, q): (Bounds, Bounds) = b.halves()
+            j.todo = [p, q]
+        } else {
+            j.todo = [j.todo[i] for i in n..j.todo.len()]
+        }
+    }
+    .Next
+}
+
+/// Compares two boxes. A cut that differs is halved until a block that differs is known.
+priv fn Grid.step_same(mut g: Grid, mut j: Haul, a: Side, b: Side, beasts: bool, tick: u64, mut out: Vec<Act>) -> Go {
+    let from: Bounds = j.span(g.reach.spatial, a)
+    let to: Bounds = j.span(g.reach.spatial, b)
+    if j.sub == 0u64 {
+        j.sub = 1u64
+        j.todo = from.cuts()
+    }
+    while !j.todo.is_empty() {
+        if j.asks.is_empty() {
+            let size: u64 = 0u64
+            for c in j.todo {
+                size = size + c.volume()
+                if j.asks.len() >= BATCH || (!j.asks.is_empty() && size > COMPARE_BLOCKS) {
+                    break
+                }
+                j.asks.push(Question.Same { a: from.inner(c), b: to.inner(c) })
+            }
+            if beasts && j.sub == 1u64 {
+                j.asks.push(Question.Beasts { at: from })
+            }
+        }
+        if !j.heard(tick, mut out) {
+            return .Wait
+        }
+        j.hush()
+        if beasts && j.sub == 1u64 {
+            let some: bool = j.yes.pop() ?? true
+            let at: u64 = g.reach.spatial.piece_at(j.lifted)
+            g.reach.spatial.pieces[at].beasts = g.reach.spatial.pieces[at].beasts || some
+        }
+        j.sub = 2u64
+        let bad: Option<Bounds> = .None
+        for i in 0u64..j.yes.len() {
+            if !j.yes[i] && bad is .None {
+                bad = .Some(j.todo[i])
+            }
+        }
+        if bad is .Some(c) {
+            if c.volume() == 1u64 {
+                if b == Side.Back {
+                    return .Stop { why: Halt.NoTurn }
+                }
+                let p: Bounds = j.place.inner(c)
+                return .Stop { why: Halt.Changed { at: Pos.at(p.dim, p.x, p.y, p.z) } }
+            }
+            let (p, q): (Bounds, Bounds) = c.halves()
+            j.todo = [p, q]
+        } else {
+            j.todo = [j.todo[i] for i in j.yes.len()..j.todo.len()]
+        }
+    }
+    .Next
+}
+
+/// Looks whether the copy of the box in the strip came back from the disk, compares it with the
+/// box, and copies again what changed.
+priv fn Grid.step_renew(g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>) -> Go {
+    let to: Bounds = j.span(g.reach.spatial, Side.Lifted)
+    if j.sub == 0u64 {
+        j.sub = 1u64
+        j.renewed = 0u64
+        j.todo = j.place.cuts()
+    }
+    while !j.todo.is_empty() {
+        if j.asks.is_empty() {
+            let size: u64 = 0u64
+            for c in j.todo {
+                size = size + c.volume()
+                if j.asks.len() >= BATCH || (!j.asks.is_empty() && size > COMPARE_BLOCKS) {
+                    break
+                }
+                j.asks.push(Question.Same { a: j.place.inner(c), b: to.inner(c) })
+            }
+            if j.sub == 1u64 {
+                j.asks.push(Question.Sealed { at: seal_of(to, Seal.Proof) })
+            }
+        }
+        if !j.heard(tick, mut out) {
+            return .Wait
+        }
+        j.hush()
+        if j.sub == 1u64 && !(j.yes.pop() ?? false) {
+            return .Stop { why: Halt.Unsaved }
+        }
+        j.sub = 2u64
+        let rest: Vec<Bounds> = Vec.new<Bounds>()
+        for i in 0u64..j.todo.len() {
+            let c: Bounds = j.todo[i]
+            if i >= j.yes.len() {
+                rest.push(c)
+            } else if !j.yes[i] && c.volume() > RENEW_BLOCKS {
+                let (p, q): (Bounds, Bounds) = c.halves()
+                rest.push(p)
+                rest.push(q)
+            } else if !j.yes[i] {
+                j.renewed = j.renewed + 1u64
+                if j.renewed > RENEW_LOTS {
+                    let p: Bounds = j.place.inner(c)
+                    return .Stop { why: Halt.Changed { at: Pos.at(p.dim, p.x, p.y, p.z) } }
+                }
+                out.push(Act.Do { order: Order.Clone { from: j.place.inner(c), to: to.inner(c) } })
+                // Compared once more.
+                rest.push(c)
+            }
+        }
+        j.todo = move rest
+    }
+    if !j.slow || j.renewed == 0u64 || j.rounds >= RENEW_ROUNDS {
+        return .Next
+    }
+    j.rounds = j.rounds + 1u64
+    while !(j.steps[j.at] is .Release) {
+        j.at = j.at - 1u64
+    }
+    j.sub = 0u64
+    .Wait
+}
+
+/// Fills the box with barriers, cut by cut and only where it has nothing that is not in the box
+/// `side`. A cut that has is halved until the blocks that differ are known.
+priv fn Grid.step_clear(g: Grid, mut j: Haul, side: Side, keep: bool, tick: u64, mut out: Vec<Act>) -> Go {
+    let to: Bounds = j.span(g.reach.spatial, side)
+    if j.sub == 0u64 {
+        j.sub = 1u64
+        let cuts: Vec<Bounds> = j.place.chunk_cuts()
+        j.todo = [cuts[cuts.len() - 1u64 - i] for i in 0u64..cuts.len()]
+    }
+    while !j.todo.is_empty() {
+        if j.asks.is_empty() {
+            let size: u64 = 0u64
+            for c in j.todo {
+                size = size + c.volume()
+                if j.asks.len() >= BATCH || (!j.asks.is_empty() && size > CUT_BLOCKS) {
+                    break
+                }
+                j.asks.push(Question.Swallow { at: j.place.inner(c), like: to.inner(c) })
+            }
+        }
+        if !j.heard(tick, mut out) {
+            return .Wait
+        }
+        j.hush()
+        let rest: Vec<Bounds> = Vec.new<Bounds>()
+        for i in 0u64..j.todo.len() {
+            let c: Bounds = j.todo[i]
+            if i >= j.yes.len() {
+                rest.push(c)
+            } else if !j.yes[i] && c.volume() > 1u64 {
+                let (p, q): (Bounds, Bounds) = c.halves()
+                rest.push(p)
+                rest.push(q)
+            } else if !j.yes[i] && keep {
+                // After a stop the box may be a little older than the copy, so only a block where
+                // the copy has none is news.
+                out.push(Act.Do { order: Order.Gulp { from: j.place.inner(c), to: to.inner(c), gently: j.barred } })
+            }
+        }
+        j.todo = move rest
+    }
+    .Next
+}
+
+priv fn Grid.haul_deed(mut g: Grid, mut j: Haul, deed: Deed, mut out: Vec<Act>) -> Go {
+    match deed {
+        .Pay => {
+            let .Some(node) = g.graph.find(j.port) else { return .Stop { why: Halt.NoPort } }
+            let state: u64 = g.graph.nets[g.graph.nodes[node].net].state
+            if !g.graph.online(node) || (!g.endless(state) && g.energy_of(state) < j.need) {
+                return .Stop { why: Halt.NoEnergy { need: j.need } }
+            }
+            let paid: u64 = g.drain(state, j.need)
+            j.paid = if g.endless(state) { 0u64 } else { paid }
+        }
+        .Pack => {
+            if j.stage != HaulStage.Work {
+                return .Next
+            }
+            for n in g.graph.nodes {
+                if n.kind.takes_power() && j.place.has(n.pos) {
+                    out.push(Act.Unwire { pos: n.pos })
+                }
+            }
+            let crew: Crew = g.take_crew(j.place)
+            let at: u64 = g.reach.spatial.piece_at(j.lifted)
+            g.reach.spatial.pieces[at].crew = move crew
+            out.push(Act.Note { piece: j.lifted })
+            j.stage = HaulStage.Walled
+        }
+        .Cleared => {
+            if j.laid == 0u64 {
+                g.fill_berth(j)
+            }
+            if j.stage == HaulStage.Walled {
+                j.stage = HaulStage.Cleared
+            }
+        }
+        .Moved => {
+            let at: u64 = g.reach.spatial.piece_at(j.laid)
+            g.reach.spatial.pieces[at].dim = j.place.dim
+            g.reach.spatial.pieces[at].plot = j.fresh
+            g.reach.spatial.pieces[at].turned = (g.reach.spatial.pieces[at].turned + j.turn) & 3u8
+            j.turn = 0u8
+        }
+        .Unpack => {
+            let at: u64 = g.reach.spatial.piece_at(j.laid)
+            if j.stage != HaulStage.Settle {
+                let turned: u8 = g.reach.spatial.pieces[at].turned
+                let crew: Crew = std.mem.replace<Crew>(mut g.reach.spatial.pieces[at].crew, Crew.none())
+                let _: Vec<Pos> = g.put_crew(crew, g.reach.spatial.pieces[at].size, j.place, turned)
+                g.fill_berth(j)
+                j.stage = HaulStage.Settle
+            }
+            g.paint_crew(j, at, mut out)
+        }
+        .Settled => { j.stage = HaulStage.Done }
+        .GiveUp => {
+            if j.lifted == 0u64 {
+                return .Next
+            }
+            g.refund(mut j)
+            j.after = j.laid
+            j.laid = j.lifted
+            j.lifted = 0u64
+            j.turn = 0u8
+            j.stage = HaulStage.Cleared
+        }
+        .Finish => g.reach.spatial.drop_piece(j.laid),
+        .Cancel => {
+            g.refund(mut j)
+            g.reach.spatial.drop_piece(j.lifted)
+        }
+    }
+    .Next
+}
+
+/// Has every block of ours in the box drawn for where it is now.
+priv fn Grid.paint_crew(g: Grid, j: Haul, piece: u64, mut out: Vec<Act>) {
+    let turn: u8 = g.reach.spatial.pieces[piece].turned
+    let faces: Map<Pos, u8> = Map.new<Pos, u8>()
+    for (p, face) in g.reach.spatial.pieces[piece].hung {
+        faces.insert(turn_pos(p, g.reach.spatial.pieces[piece].size, j.place, turn), turn_face(face, turn))
+    }
+    for n in g.graph.nodes {
+        if !n.pos.is_part() && j.place.has(n.pos) {
+            out.push(Act.Paint { pos: n.pos, face: faces.lookup(n.pos) ?? SIDE_WHOLE })
+        }
+    }
+}
+
+/// Gives back what the move cost.
+priv fn Grid.refund(mut g: Grid, mut j: Haul) {
+    if j.paid > 0u64 {
+        if g.graph.find(j.port) is .Some(node) {
+            let _: u64 = g.charge(g.graph.nets[g.graph.nodes[node].net].state, j.paid)
+        }
+        j.paid = 0u64
+    }
+}
+
+/// Puts what the move leaves into the port's cell.
+priv fn Grid.fill_berth(mut g: Grid, j: Haul) {
+    let at: u64 = g.reach.spatial.berth_at(j.port)
+    if at != NONE {
+        g.reach.spatial.berths[at].piece = j.after
+        if g.graph.find(j.port) is .Some(node) {
+            g.graph.nodes[node].spent = true
+        }
+        g.reach.spatial.berths[at].turn = 0u8
+        g.reach.spatial.berths[at].aimed = false
+    }
+}
+
+/// Forgets a piece. Its last copy in the strip stays.
+pub fn Spatial.drop_piece(mut s: Spatial, id: u64) {
+    let at: u64 = s.piece_at(id)
+    if at == NONE {
+        return
+    }
+    let last: u64 = s.pieces.len() - 1u64
+    if at != last {
+        s.pieces.swap(at, last)
+    }
+    s.pieces.truncate(last)
+}

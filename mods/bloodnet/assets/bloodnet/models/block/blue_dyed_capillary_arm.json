@@ -1,0 +1,7 @@
+{
+  "parent": "bloodnet:block/capillary_arm",
+  "textures": {
+    "skin": "bloodnet:block/blue_dyed_capillary",
+    "particle": "bloodnet:block/blue_dyed_capillary"
+  }
+}

@@ -1,0 +1,457 @@
+namespace bloodnet
+
+/// Every kind of bloodnet block, and every part that shares a cable's block.
+@derive(Copy, Eq, Hash)
+pub enum Kind {
+    /// The core of a large network. Joined Controller blocks act as one.
+    Heart,
+    /// The cables, thin to thick: glass, covered, and dense.
+    Capillary,
+    Vein,
+    Artery,
+    /// The covered and the dense cable that show how many channels they carry.
+    Nerve,
+    Spine,
+    /// A block that holds parts but no cable, for a part hung on a plain wall.
+    Hub,
+    /// Holds storage cells.
+    Drive,
+    /// Takes in power from other mods.
+    Acceptor,
+    /// Three sizes of energy storage.
+    EnergyCell,
+    DenseCell,
+    CoreCell,
+    /// Energy that never runs out, for creative worlds.
+    CreativeCell,
+    /// Gives out power of a chosen type and amount, for testing.
+    CreativeSource,
+    /// Burns furnace fuel.
+    Burner,
+    /// Makes a little energy out of nothing.
+    Pacemaker,
+    /// The blocks of a crafting CPU: one that only fills a gap, five sizes of storage, one that
+    /// lets it start more crafts at once, and one that shows what it makes.
+    Cortex,
+    Memory1k,
+    Memory4k,
+    Memory16k,
+    Memory64k,
+    Memory256k,
+    CoProcessor,
+    Readout,
+    /// Holds patterns and hands their ingredients to the machines beside it.
+    Provider,
+    /// The same as a part, for the face it sits on.
+    FlatProvider,
+    /// Crafts the patterns a Provider beside it hands over.
+    Workcell,
+    /// Will join two networks over a distance.
+    Shunt,
+    /// Parts: the Terminal and the Dashboard.
+    Console,
+    Monitor,
+    /// Parts: write patterns, reach every Provider, and craft by hand out of storage.
+    PatternDesk,
+    PatternIndex,
+    CraftDesk,
+    /// Parts: pull items in, push items out.
+    Intake,
+    Outlet,
+    /// Part: makes the container it faces part of the network's storage.
+    StorageBus,
+    /// Nine slots that others can reach and the network keeps stocked, as a block and as a part.
+    Interface,
+    FlatInterface,
+    /// Parts: let a connection through only with, or only without, a redstone signal.
+    Toggle,
+    ToggleInverted,
+    /// Part: shares energy with the network next to it without joining it.
+    Fiber,
+    /// Part: keeps a cable from connecting on its side.
+    Anchor,
+    /// Shows what is in a cell and sets what it takes. Not part of a network.
+    Workbench,
+    /// Empties cells into the network, or fills them from it.
+    IoPort,
+    /// Part: one end of a tunnel between two places.
+    Tunnel,
+    /// Parts: show one item and how much of it there is; the second also hands it out and takes it in.
+    Dial,
+    Till,
+    /// Gives the network a range in which a Wireless Terminal works.
+    AccessPoint,
+    /// Marks out the piece of the world that spatial storage works on.
+    SpatialPylon,
+    /// Moves that piece into a spatial cell and out again.
+    SpatialPort,
+    /// Parts: give redstone by how much of something, or how much energy, the network holds.
+    LevelEmitter,
+    EnergyEmitter,
+    /// The machines of a fabrication line, which join in a row.
+    Litho,
+    Etcher,
+    Deposition,
+    /// Writes the masks for them.
+    MaskWriter,
+}
+
+/// What a kind is made as.
+@derive(Copy, Eq)
+pub enum Form {
+    /// A block of its own.
+    Block,
+    /// A cable: a block that parts can share.
+    Cable,
+    /// A part on one face of a cable or a Hub.
+    Part,
+}
+
+/// Whether a kind needs a channel to work.
+@derive(Copy, Eq)
+pub enum Need {
+    /// It works on any network that has energy.
+    None,
+    /// Each one takes a channel.
+    Own,
+    /// Crafting blocks that touch each other take one channel between them.
+    Cpu,
+    /// Spatial Pylons that touch each other take one channel between them.
+    Pylon,
+    /// The machines of a fabrication line take one channel between them.
+    Line,
+}
+
+/// Channels a normal cable or a machine can pass on.
+pub const CHANNELS_NORMAL: u64 = 8u64
+/// Channels a dense cable can pass on, and one side of a Controller can give.
+pub const CHANNELS_DENSE: u64 = 32u64
+/// Devices that work in a network without a Controller.
+pub const CHANNELS_AD_HOC: u64 = 8u64
+/// Energy is counted in thousandths of a BU, so that a draw of half a BU a tick stays exact.
+pub const MILLI: u64 = 1000u64
+
+/// The numbers that go with a kind.
+@derive(Copy)
+pub struct KindSpec {
+    /// Stable number used in save data. Never reuse one.
+    pub code: u8
+    pub form: Form
+    pub need: Need
+    /// Energy it adds to what its network can hold.
+    pub energy: u64
+    /// Energy it uses each tick just by being part of a running network.
+    pub draw: u64
+}
+
+priv fn spec_row(code: u8, form: Form, need: Need, draw: u64) -> KindSpec {
+    KindSpec { code, form, need, energy: 25u64 * MILLI, draw }
+}
+
+/// The numbers for `k`. A new kind gets its row here, its words in `words`, and a place in
+/// `all_kinds` once it is ready to be in the game.
+pub fn Kind.spec(k: Kind) -> KindSpec {
+    match k {
+        .Heart => KindSpec { energy: 8000u64 * MILLI, ..spec_row(1u8, Form.Block, Need.None, 6000u64) },
+        .Capillary => spec_row(2u8, Form.Cable, Need.None, 0u64),
+        .Vein => spec_row(3u8, Form.Cable, Need.None, 0u64),
+        .Artery => spec_row(4u8, Form.Cable, Need.None, 0u64),
+        .Nerve => spec_row(29u8, Form.Cable, Need.None, 0u64),
+        .Spine => spec_row(99u8, Form.Cable, Need.None, 0u64),
+        .Hub => spec_row(28u8, Form.Block, Need.None, 0u64),
+        .Console => spec_row(8u8, Form.Part, Need.Own, 500u64),
+        .Intake => spec_row(9u8, Form.Part, Need.Own, 1000u64),
+        .Outlet => spec_row(10u8, Form.Part, Need.Own, 1000u64),
+        .StorageBus => spec_row(110u8, Form.Part, Need.Own, 1000u64),
+        .Interface => spec_row(111u8, Form.Block, Need.Own, 1000u64),
+        .FlatInterface => spec_row(112u8, Form.Part, Need.Own, 1000u64),
+        .Cortex => spec_row(11u8, Form.Block, Need.Cpu, 1000u64),
+        .Workcell => spec_row(12u8, Form.Block, Need.None, 0u64),
+        .Provider => spec_row(50u8, Form.Block, Need.Own, 1000u64),
+        .FlatProvider => spec_row(61u8, Form.Part, Need.Own, 1000u64),
+        .Memory1k => spec_row(51u8, Form.Block, Need.Cpu, 1000u64),
+        .Memory4k => spec_row(52u8, Form.Block, Need.Cpu, 1000u64),
+        .Memory16k => spec_row(53u8, Form.Block, Need.Cpu, 1000u64),
+        .Memory64k => spec_row(54u8, Form.Block, Need.Cpu, 1000u64),
+        .Memory256k => spec_row(55u8, Form.Block, Need.Cpu, 1000u64),
+        .CoProcessor => spec_row(56u8, Form.Block, Need.Cpu, 1000u64),
+        .Readout => spec_row(57u8, Form.Block, Need.Cpu, 1000u64),
+        .PatternDesk => spec_row(58u8, Form.Part, Need.Own, 500u64),
+        .PatternIndex => spec_row(59u8, Form.Part, Need.Own, 500u64),
+        .CraftDesk => spec_row(60u8, Form.Part, Need.Own, 500u64),
+        .Shunt => spec_row(13u8, Form.Block, Need.None, 0u64),
+        .Monitor => spec_row(14u8, Form.Part, Need.Own, 500u64),
+        .Acceptor => spec_row(15u8, Form.Block, Need.None, 0u64),
+        .EnergyCell => KindSpec { energy: 200000u64 * MILLI, ..spec_row(16u8, Form.Block, Need.None, 0u64) },
+        .DenseCell => KindSpec { energy: 1600000u64 * MILLI, ..spec_row(17u8, Form.Block, Need.None, 0u64) },
+        .CreativeCell => spec_row(18u8, Form.Block, Need.None, 0u64),
+        .Burner => spec_row(19u8, Form.Block, Need.None, 0u64),
+        .Pacemaker => spec_row(20u8, Form.Block, Need.None, 0u64),
+        .Drive => spec_row(21u8, Form.Block, Need.Own, 2000u64),
+        .CoreCell => KindSpec { energy: 12800000u64 * MILLI, ..spec_row(22u8, Form.Block, Need.None, 0u64) },
+        .CreativeSource => spec_row(23u8, Form.Block, Need.None, 0u64),
+        .Toggle => spec_row(24u8, Form.Part, Need.None, 0u64),
+        .ToggleInverted => spec_row(25u8, Form.Part, Need.None, 0u64),
+        .Fiber => spec_row(26u8, Form.Part, Need.None, 0u64),
+        .Anchor => spec_row(27u8, Form.Part, Need.None, 0u64),
+        .Workbench => KindSpec { energy: 0u64, ..spec_row(30u8, Form.Block, Need.None, 0u64) },
+        .IoPort => spec_row(31u8, Form.Block, Need.Own, 1000u64),
+        .Tunnel => spec_row(40u8, Form.Part, Need.Own, 2000u64),
+        .Dial => spec_row(70u8, Form.Part, Need.None, 63u64),
+        .Till => spec_row(71u8, Form.Part, Need.Own, 500u64),
+        .AccessPoint => spec_row(80u8, Form.Block, Need.Own, 8000u64),
+        .SpatialPylon => spec_row(81u8, Form.Block, Need.Pylon, 500u64),
+        .SpatialPort => spec_row(82u8, Form.Block, Need.Own, 1000u64),
+        .LevelEmitter => spec_row(120u8, Form.Part, Need.None, 1000u64),
+        .EnergyEmitter => spec_row(121u8, Form.Part, Need.None, 1000u64),
+        .Litho => KindSpec { energy: 1000u64 * MILLI, ..spec_row(130u8, Form.Block, Need.Line, 1000u64) },
+        .Etcher => spec_row(131u8, Form.Block, Need.Line, 500u64),
+        .Deposition => spec_row(132u8, Form.Block, Need.Line, 500u64),
+        .MaskWriter => spec_row(133u8, Form.Block, Need.None, 500u64),
+    }
+}
+
+/// The words that go with a kind.
+pub struct KindWords {
+    /// Registry path, as in `bloodnet:<path>`.
+    pub path: str
+    /// Name shown to players.
+    pub label: str
+    /// What it is for, in a sentence a new player can act on.
+    pub about: str
+    /// What a right-click on it does.
+    pub usage: str
+}
+
+priv const USE_DETAILS: str = "Right-click for network details"
+priv const USE_DIAL: str = "Right-click with an item or a full bucket to choose it"
+priv const USE_CPU: str = "Right-click to see the running job"
+priv const USE_LINE: str = "Right-click to put in masks and see what the line makes"
+
+priv fn word_row(path: str, label: str, about: str, usage: str) -> KindWords {
+    KindWords { path: path.clone(), label: label.clone(), about: about.clone(), usage: usage.clone() }
+}
+
+/// The words for `k`.
+pub fn Kind.words(k: Kind) -> KindWords {
+    match k {
+        .Heart => word_row("heart", "Controller", "The core of a network. Blocks placed together act as one Controller. Stores 8,000 BU, uses 6 a tick, and takes in power from another mod's cable.", USE_DETAILS),
+        .Capillary => word_row("capillary", "Glass Cable", "Joins blocks into a network and carries 8 channels. Terminals, buses and other parts go on its sides.", USE_DETAILS),
+        .Vein => word_row("vein", "Covered Cable", "The same as Glass Cable with another look. Carries 8 channels.", USE_DETAILS),
+        .Artery => word_row("artery", "Dense Cable", "Carries 32 channels, for the way out of a Controller. Terminals and buses do not fit on it.", USE_DETAILS),
+        .Nerve => word_row("nerve", "Smart Cable", "Carries 8 channels and shows how many are in use.", USE_DETAILS),
+        .Spine => word_row("spine", "Dense Smart Cable", "Carries 32 channels and shows how many are in use. Terminals and buses do not fit on it.", USE_DETAILS),
+        .Hub => word_row("hub", "Part Holder", "Holds parts on a wall. Run a cable into it to connect them.", USE_DETAILS),
+        .Drive => word_row("drive", "Drive", "Holds up to 10 storage cells. What the cells hold is what the network holds.", "Right-click to add or take out cells"),
+        .Acceptor => word_row("acceptor", "Energy Acceptor", "Takes in power from another mod's cable or generator beside it. 2 FE make 1 BU.", USE_DETAILS),
+        .EnergyCell => word_row("cell", "Energy Cell", "Stores 200,000 BU for the network.", USE_DETAILS),
+        .DenseCell => word_row("dense_cell", "Dense Energy Cell", "Stores 1,600,000 BU for the network.", USE_DETAILS),
+        .CoreCell => word_row("core_cell", "Core Energy Cell", "Stores 12,800,000 BU for the network.", USE_DETAILS),
+        .CreativeCell => word_row("creative_cell", "Creative Energy Cell", "Gives the network endless energy. For creative worlds.", USE_DETAILS),
+        .CreativeSource => word_row("creative_source", "Creative Energy Source", "Pushes power into the blocks around it. Choose the type and the amount.", "Right-click to choose the type and amount"),
+        .Burner => word_row("burner", "Generator", "Burns coal, wood and other furnace fuel to make up to 40 BU a tick.", "Right-click to add fuel"),
+        .Pacemaker => word_row("pacemaker", "Passive Generator", "Makes 20 BU a tick out of nothing. Only one works in a network.", USE_DETAILS),
+        .Cortex => word_row("cortex", "Crafting Unit", "Fills a gap in a crafting CPU, which must be a solid box with at least one Crafting Storage.", USE_CPU),
+        .Memory1k => word_row("craft_storage_1k", "1k Crafting Storage", "Part of a crafting CPU. Gives it 1,024 bytes for a job. Works on its own too.", USE_CPU),
+        .Memory4k => word_row("craft_storage_4k", "4k Crafting Storage", "Part of a crafting CPU. Gives it 4,096 bytes for a job.", USE_CPU),
+        .Memory16k => word_row("craft_storage_16k", "16k Crafting Storage", "Part of a crafting CPU. Gives it 16,384 bytes for a job.", USE_CPU),
+        .Memory64k => word_row("craft_storage_64k", "64k Crafting Storage", "Part of a crafting CPU. Gives it 65,536 bytes for a job.", USE_CPU),
+        .Memory256k => word_row("craft_storage_256k", "256k Crafting Storage", "Part of a crafting CPU. Gives it 262,144 bytes for a job.", USE_CPU),
+        .CoProcessor => word_row("co_processor", "Co-Processing Unit", "Part of a crafting CPU. Lets it start one more craft at a time.", USE_CPU),
+        .Readout => word_row("crafting_monitor", "Crafting Monitor", "Part of a crafting CPU. Look at it to see what is being made.", USE_CPU),
+        .Provider => word_row("pattern_provider", "Pattern Provider", "Holds nine patterns. Hands their ingredients to the machines and chests beside it and takes the results back.", "Right-click to put patterns in"),
+        .FlatProvider => word_row("flat_pattern_provider", "Flat Pattern Provider", "A Pattern Provider for the side of a cable. Holds nine patterns and works with the one machine or chest it sits against.", "Right-click to put patterns in"),
+        .Workcell => word_row("workcell", "Assembler", "Crafts the patterns of a Pattern Provider beside it, or alone with a pattern of its own. Each craft takes 100 BU.", "Right-click to put in a pattern or cards"),
+        .Shunt => word_row("shunt", "Network Bridge", "Will join two networks. Not working yet.", USE_DETAILS),
+        .Console => word_row("console", "Terminal", "Shows everything the network holds. Put items in or take them out here.", "Right-click to open the item list"),
+        .Monitor => word_row("monitor", "Dashboard", "Tiles you choose: stock, traffic, energy and faults.", "Right-click to set up its tiles"),
+        .PatternDesk => word_row("pattern_terminal", "Pattern Encoding Terminal", "Writes recipes on blank patterns.", "Right-click to write a pattern"),
+        .PatternIndex => word_row("pattern_access_terminal", "Pattern Access Terminal", "Shows the patterns of every Pattern Provider in the network.", "Right-click to see all patterns"),
+        .CraftDesk => word_row("crafting_terminal", "Crafting Terminal", "A Terminal with a crafting grid that refills from storage.", "Right-click to craft"),
+        .Intake => word_row("intake", "Import Bus", "Pulls items and fluids out of what it faces and into the network.", "Right-click to choose what it pulls"),
+        .Outlet => word_row("outlet", "Export Bus", "Sends the items and fluids you choose out of the network into what it faces.", "Right-click to choose what it sends"),
+        .StorageBus => word_row("storage_bus", "Storage Bus", "Makes the chest, barrel or tank it faces part of the network. What is in there can be used like what is in a cell.", "Right-click to choose what may go in"),
+        .Interface => word_row("interface", "Interface", "Keeps nine kinds of items or fluids in stock for hoppers, pipes and buses. What it is not set to keep goes into the network.", "Right-click to choose what it keeps"),
+        .FlatInterface => word_row("flat_interface", "Flat Interface", "An Interface for the side of a cable. Only what is in front of it reaches its nine slots.", "Right-click to choose what it keeps"),
+        .Toggle => word_row("toggle", "Toggle Bus", "Connects on its side only while its block has a redstone signal.", USE_DETAILS),
+        .ToggleInverted => word_row("toggle_inverted", "Inverted Toggle Bus", "Connects on its side only while its block has no redstone signal.", USE_DETAILS),
+        .Fiber => word_row("fiber", "Quartz Fiber", "Shares energy with the network on its side and keeps the two networks apart.", USE_DETAILS),
+        .Anchor => word_row("anchor", "Cable Anchor", "Keeps the cable from connecting on this side.", USE_DETAILS),
+        .Workbench => word_row("cell_workbench", "Cell Workbench", "Lay a cell on it to see what fills it, set what it takes, fit cards and raise its size. Needs no network.", "Right-click to open a cell"),
+        .IoPort => word_row("io_port", "IO Port", "Empties storage cells into the network, or fills them from it, 256 items a tick.", "Right-click to add or take out cells"),
+        .Tunnel => word_row("tunnel", "P2P Tunnel", "Joins what is in front of its input to what is in front of its outputs. Link the ends with a Memory Card.", USE_DETAILS),
+        .Dial => word_row("storage_monitor", "Storage Monitor", "Shows one item or fluid and how much of it the network has.", USE_DIAL),
+        .Till => word_row("conversion_monitor", "Conversion Monitor", "Shows one item or fluid like a Storage Monitor, and also hands it out and takes it in.", USE_DIAL),
+        .AccessPoint => word_row("access_point", "Wireless Access Point", "Wireless Terminals work near it. Wireless Boosters make it reach farther and use more energy.", "Right-click to add boosters"),
+        .SpatialPylon => word_row("spatial_pylon", "Spatial Pylon", "Lines of these frame a box. A Spatial IO Port lifts what is inside into a spatial cell.", USE_DETAILS),
+        .SpatialPort => word_row("spatial_port", "Spatial IO Port", "Lifts the piece of the world inside the pylons into a spatial cell, and sets it down again.", "Right-click to put in a spatial cell"),
+        .LevelEmitter => word_row("level_emitter", "Level Emitter", "Gives redstone on its side while the network holds as much of an item or fluid as you set, or while it holds less.", "Right-click to set the item and the amount"),
+        .EnergyEmitter => word_row("energy_level_emitter", "Energy Level Emitter", "Gives redstone on its side while the network holds as much energy as you set, or while it holds less.", "Right-click to set the amount"),
+        .Litho => word_row("lithography_machine", "Lithography Machine", "Exposes wafers through masks. With an Etcher and a Deposition Chamber in a row, all facing the same way, it is a fabrication line that makes dies. Better optics let it make finer circuits.", USE_LINE),
+        .Etcher => word_row("etcher", "Etcher", "Part of a fabrication line. Etches what was exposed. Place it in the row of a Lithography Machine, facing the same way. After the first one each takes Power Circuits.", USE_LINE),
+        .Deposition => word_row("deposition_chamber", "Deposition Chamber", "Part of a fabrication line. Lays metal on etched wafers. Place it in the row of a Lithography Machine, facing the same way. After the first one each takes Power Circuits.", USE_LINE),
+        .MaskWriter => word_row("mask_writer", "Mask Writer", "Writes designs on blank masks, each for 3,000 BU, and makes better optics. Most designs also cost circuits. A line never uses up its masks.", "Right-click to choose a design and put in what it costs"),
+    }
+}
+
+/// True for the Pattern Provider, as a block and as a part.
+pub fn Kind.is_provider(k: Kind) -> bool {
+    k is .Provider | .FlatProvider
+}
+
+/// Stable number for a kind, used in save data.
+pub fn Kind.code(k: Kind) -> u8 {
+    k.spec().code
+}
+
+/// Whether one of this kind needs a channel.
+pub fn Kind.need(k: Kind) -> Need {
+    k.spec().need
+}
+
+/// Registry path of the block or part, as in `bloodnet:<path>`.
+pub fn Kind.path(k: Kind) -> str {
+    k.words().path
+}
+
+/// Name shown to players.
+pub fn Kind.label(k: Kind) -> str {
+    k.words().label
+}
+
+/// What it is for, in a sentence a new player can act on.
+pub fn Kind.about(k: Kind) -> str {
+    k.words().about
+}
+
+/// What a right-click on it does.
+pub fn Kind.usage(k: Kind) -> str {
+    k.words().usage
+}
+
+/// Bytes of crafting storage a block of this kind gives its CPU.
+pub fn Kind.memory(k: Kind) -> u64 {
+    match k {
+        .Memory1k => 1024u64,
+        .Memory4k => 4096u64,
+        .Memory16k => 16384u64,
+        .Memory64k => 65536u64,
+        .Memory256k => 262144u64,
+        _ => 0u64,
+    }
+}
+
+/// True for the blocks a crafting CPU is built from.
+pub fn Kind.in_cpu(k: Kind) -> bool {
+    k is .Cortex | .CoProcessor | .Readout || k.memory() > 0u64
+}
+
+/// True for every cable.
+pub fn Kind.is_cable(k: Kind) -> bool {
+    k is .Capillary | .Vein | .Artery | .Nerve | .Spine
+}
+
+/// True for the two dense cables.
+pub fn Kind.is_dense(k: Kind) -> bool {
+    k is .Artery | .Spine
+}
+
+/// True for the cables that show their channels.
+pub fn Kind.is_smart(k: Kind) -> bool {
+    k is .Nerve | .Spine
+}
+
+/// True for what sits on one face of a cable or a Hub.
+pub fn Kind.is_part(k: Kind) -> bool {
+    k.spec().form == Form.Part
+}
+
+/// True for the blocks that can hold parts.
+pub fn Kind.holds_parts(k: Kind) -> bool {
+    k == Kind.Hub || k.is_cable()
+}
+
+/// True when `part` fits on a block of kind `k`. A dense cable takes Cable Anchors only.
+pub fn Kind.takes(k: Kind, part: Kind) -> bool {
+    k.holds_parts() && part.is_part() && (!k.is_dense() || part == Kind.Anchor)
+}
+
+/// True when a network runs through a block of this kind to what is on its other sides. A Shunt
+/// is a dead end by design, and a Hub has nothing in it to carry a connection.
+pub fn Kind.conducts(k: Kind) -> bool {
+    !(k is .Shunt | .Hub | .CreativeSource | .Workbench)
+}
+
+/// True for the blocks that never join the ones beside them.
+pub fn Kind.stands_alone(k: Kind) -> bool {
+    k is .Hub | .CreativeSource | .Workbench
+}
+
+/// Slots for storage cells in a block of this kind. An IO Port has six for cells to work on and
+/// six for those it is done with.
+pub fn Kind.bays(k: Kind) -> u64 {
+    match k {
+        .Drive => DRIVE_SLOTS,
+        .IoPort => PORT_SIDE * 2u64,
+        .Workbench => 1u64,
+        .Console | .PatternDesk | .CraftDesk => VIEW_SLOTS,
+        _ => 0u64,
+    }
+}
+
+/// Slots for View Cells in a Terminal.
+pub const VIEW_SLOTS: u64 = 5u64
+
+/// True for the parts with the list of what the network has. Their slots are for View Cells.
+pub fn Kind.is_terminal(k: Kind) -> bool {
+    k is .Console | .PatternDesk | .CraftDesk
+}
+
+/// True for the blocks that make, take in or store energy.
+pub fn Kind.is_power(k: Kind) -> bool {
+    k is .Acceptor | .EnergyCell | .DenseCell | .CoreCell | .CreativeCell | .CreativeSource | .Burner | .Pacemaker
+}
+
+/// True for the blocks that take in power from the cables and generators of other mods.
+pub fn Kind.takes_power(k: Kind) -> bool {
+    k is .Acceptor | .Heart || k.in_line()
+}
+
+/// True for a part that is a screen: it is as wide as a plate, it looks away from the wall it is put
+/// on, and a click goes to it whatever the player holds.
+pub fn Kind.is_screen(k: Kind) -> bool {
+    k is .Console | .Monitor | .PatternDesk | .PatternIndex | .CraftDesk || k.is_dial()
+}
+
+/// True for the parts that show one item on their face.
+pub fn Kind.is_dial(k: Kind) -> bool {
+    k is .Dial | .Till
+}
+
+/// Every kind that is in the game.
+pub fn all_kinds() -> Vec<Kind> {
+    [
+        Kind.Heart, Kind.Capillary, Kind.Vein, Kind.Artery, Kind.Nerve, Kind.Spine, Kind.Hub, Kind.Drive,
+        Kind.Acceptor, Kind.EnergyCell, Kind.DenseCell, Kind.CoreCell, Kind.CreativeCell, Kind.CreativeSource,
+        Kind.Burner, Kind.Pacemaker, Kind.Shunt,
+        Kind.Cortex, Kind.Memory1k, Kind.Memory4k, Kind.Memory16k, Kind.Memory64k, Kind.Memory256k, Kind.CoProcessor, Kind.Readout,
+        Kind.Provider, Kind.Workcell,
+        Kind.Workbench, Kind.IoPort,
+        Kind.Console, Kind.Monitor, Kind.Intake, Kind.Outlet, Kind.Toggle, Kind.ToggleInverted, Kind.Fiber, Kind.Anchor,
+        Kind.PatternDesk, Kind.PatternIndex, Kind.CraftDesk,
+        Kind.Tunnel, Kind.Dial, Kind.Till, Kind.FlatProvider,
+        Kind.AccessPoint, Kind.SpatialPylon, Kind.SpatialPort,
+        Kind.StorageBus, Kind.LevelEmitter, Kind.EnergyEmitter, Kind.Interface, Kind.FlatInterface,
+        Kind.Litho, Kind.Etcher, Kind.Deposition, Kind.MaskWriter,
+    ]
+}
+
+/// The kind saved as `code`, if there is one.
+pub fn Kind.from_code(code: u8) -> Option<Kind> {
+    for k in all_kinds() {
+        if k.code() == code {
+            return .Some(k)
+        }
+    }
+    .None
+}

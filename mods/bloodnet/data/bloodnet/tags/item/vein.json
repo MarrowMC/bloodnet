@@ -1,0 +1,22 @@
+{
+  "replace": false,
+  "values": [
+    "bloodnet:vein",
+    "bloodnet:white_dyed_vein",
+    "bloodnet:orange_dyed_vein",
+    "bloodnet:magenta_dyed_vein",
+    "bloodnet:light_blue_dyed_vein",
+    "bloodnet:yellow_dyed_vein",
+    "bloodnet:lime_dyed_vein",
+    "bloodnet:pink_dyed_vein",
+    "bloodnet:gray_dyed_vein",
+    "bloodnet:light_gray_dyed_vein",
+    "bloodnet:cyan_dyed_vein",
+    "bloodnet:purple_dyed_vein",
+    "bloodnet:blue_dyed_vein",
+    "bloodnet:brown_dyed_vein",
+    "bloodnet:green_dyed_vein",
+    "bloodnet:red_dyed_vein",
+    "bloodnet:black_dyed_vein"
+  ]
+}

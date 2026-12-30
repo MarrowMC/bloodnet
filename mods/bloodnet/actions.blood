@@ -1,0 +1,439 @@
+namespace bloodnet
+
+/// Slots in a player's inventory that the screens show.
+pub const INV_SLOTS: u64 = 36u64
+/// Slots of the main inventory, which come first in screen order; the hotbar follows.
+pub const INV_MAIN: u64 = 27u64
+/// The id bloodnet's screens are opened under.
+pub const SCREEN_ID: u16 = 0x424Eu16
+
+priv fn held_none() -> Held {
+    Held { item: 0u64, count: 0u64, aux: 0u64 }
+}
+
+/// What the game holds in a slot, as the screens keep it.
+pub fn held_of(sh: marrow.StackHandle) -> Held {
+    if marrow.stack_handle_is_empty(sh) || sh.amount <= 0i64 {
+        return held_none()
+    }
+    Held { item: sh.key.bits, count: sh.amount.to_u64(), aux: sh.aux_val }
+}
+
+/// A plain stack for the game.
+pub fn stack_of(item: u64, count: u64) -> marrow.StackHandle {
+    if count == 0u64 {
+        return marrow.stack_handle_empty()
+    }
+    marrow.StackHandle { key: resource.key_from_bits(item), amount: to_delta(count), aux_val: 0u64 }
+}
+
+/// The game's slot number for inventory slot `ui` in screen order.
+pub fn inv_slot(ui: u64) -> u16 {
+    if ui < INV_MAIN { (ui + 9u64).to_u16() } else { (ui - INV_MAIN).to_u16() }
+}
+
+/// The order items are handed to a player in: hotbar first, then the main inventory.
+pub fn hand_order(i: u64) -> u64 {
+    if i < 9u64 { INV_MAIN + i } else { i - 9u64 }
+}
+
+/// Reads the player's inventory for the screens, and learns stack sizes from it.
+pub fn Live.refresh_inventory(mut live: Live) needs { marrow.WorldRead } {
+    if live.inv.len() != INV_SLOTS {
+        live.inv = Vec.filled<Held>(INV_SLOTS, held_none())
+    }
+    for ui in 0u64..INV_SLOTS {
+        let h: Held = live.grid.held(marrow.WorldRead.player_slot_get(live.screen_player, inv_slot(ui)))
+        live.inv[ui] = h
+        if h.count > 0u64 && h.aux == 0u64 {
+            live.grid.note_stack(h.item, h.count)
+        }
+    }
+}
+
+/// Why the device at `node` took nothing of `item`.
+priv fn why_not_stored(g: Grid, node: u64, item: u64) -> str {
+    if !g.graph.online(node) {
+        return g.offline_text(node)
+    }
+    if g.is_loaded_cell(item) {
+        return "A storage cell that is not empty cannot go into storage itself."
+    }
+    if g.afford(g.graph.nets[g.graph.nodes[node].net].state, item, 1u64) == 0u64 {
+        return "The network is out of energy for now. An Energy Cell smooths this out."
+    }
+    if g.intake_want(node, item, 1u64) == 0u64 {
+        return "No room for that item. Add a storage cell or change the storage plan."
+    }
+    "The network could not take it just now. Try again."
+}
+
+/// Moves inventory slot `ui` into the network through the device at `node`. Returns how many
+/// items left the player.
+priv fn deposit_slot(mut live: Live, node: u64, ui: u64, one: bool, quiet: bool) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let slot: u16 = inv_slot(ui)
+    let h: Held = live.grid.held(marrow.WorldRead.player_slot_get(live.screen_player, slot))
+    if h.count == 0u64 {
+        return 0u64
+    }
+    let item: u64 = live.grid.number_in(h)
+    let mine: bool = live.is_in_use(h)
+    if item == 0u64 || mine {
+        if !quiet {
+            live.say(if mine { HANDSET_IN_USE } else { TOO_MUCH_DATA })
+        }
+        return 0u64
+    }
+    live.grid.note_stack(item, h.count)
+    let amount: u64 = if one { 1u64 } else { h.count }
+    let at: u64 = live.grid.state_of(node)
+    live.grid.ready_in(at, item, amount)
+    let r: Receipt = live.grid.deposit(node, item, amount)
+    let moved: u64 = r.stored + r.voided
+    if moved == 0u64 {
+        if !quiet {
+            live.say(why_not_stored(live.grid, node, item))
+        }
+        return 0u64
+    }
+    if !live.grid.set_slot(live.screen_player, slot, Held { count: h.count - moved, ..h }) {
+        // The slot did not change, so the items are still with the player: take them back out.
+        let state: u64 = live.grid.graph.nets[live.grid.graph.nodes[node].net].state
+        let _: u64 = live.grid.take(state, item, r.stored, false)
+        return 0u64
+    }
+    live.grid.put_away(at)
+    live.dirty = true
+    moved
+}
+
+/// Hands up to `count` of `item` to the player: first onto stacks they already hold, then into
+/// empty slots. Returns how many arrived.
+pub fn hand_over(mut live: Live, item: u64, count: u64) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let size: u64 = live.grid.stack_size(item)
+    let left: u64 = count
+    for pass in 0u64..2u64 {
+        for i in 0u64..INV_SLOTS {
+            if left == 0u64 {
+                break
+            }
+            let slot: u16 = inv_slot(hand_order(i))
+            let h: Held = live.grid.held(marrow.WorldRead.player_slot_get(live.screen_player, slot))
+            let fits: u64 = if pass == 0u64 {
+                if h.count > 0u64 && h.item == item && h.aux == 0u64 && h.count < size { size - h.count } else { 0u64 }
+            } else {
+                if h.count == 0u64 { size } else { 0u64 }
+            }
+            let add: u64 = least(left, fits)
+            if add > 0u64 && live.grid.set_slot(live.screen_player, slot, Held { item, count: h.count + add, aux: 0u64 }) {
+                left = left - add
+            }
+        }
+    }
+    count - left
+}
+
+/// Moves fuel from inventory slot `ui` into the Generator at `node`.
+priv fn fuel_from_slot(mut live: Live, node: u64, ui: u64, one: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let slot: u16 = inv_slot(ui)
+    let h: Held = live.grid.held(marrow.WorldRead.player_slot_get(live.screen_player, slot))
+    if h.count == 0u64 {
+        return
+    }
+    let fuel: u64 = live.grid.number_in(h)
+    if live.grid.fuel_ticks(fuel) == 0u64 {
+        live.say("That is no fuel for a Generator. It burns what a furnace burns, but no fuel of another mod.")
+        return
+    }
+    live.grid.note_stack(fuel, h.count)
+    let add: u64 = live.grid.fuel_add(node, fuel, if one { 1u64 } else { h.count })
+    if add == 0u64 {
+        let same: bool = live.grid.graph.nodes[node].fuel_item == fuel
+        live.say(if same { "The Generator is full." } else if live.grid.fuel_waiting(node) > 0u64 { "Take the other fuel out first." } else { "Take out what the last fuel left behind first." })
+        return
+    }
+    if !live.grid.set_slot(live.screen_player, slot, Held { item: h.item, count: h.count - add, aux: h.aux }) {
+        // The slot did not change, so the fuel is still with the player: take it back out.
+        let have: u64 = live.grid.graph.nodes[node].fuel_count - add
+        live.grid.graph.nodes[node].fuel_count = have
+        if have == 0u64 {
+            live.grid.graph.nodes[node].fuel_item = 0u64
+        }
+        return
+    }
+    live.dirty = true
+}
+
+/// Hands the fuel waiting in the Generator at `node`, or what is left of it, back to the player. What does not fit in
+/// their inventory stays in the Generator.
+priv fn fuel_to_player(mut live: Live, node: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let st: Stack = live.grid.fuel_take(node)
+    if st.count == 0u64 {
+        return
+    }
+    let got: u64 = hand_over(mut live, st.item, st.count)
+    if got < st.count {
+        live.grid.graph.nodes[node].fuel_item = st.item
+        live.grid.graph.nodes[node].fuel_count = st.count - got
+        if got == 0u64 {
+            live.say("Your inventory has no room for it.")
+        }
+    }
+    live.dirty = true
+}
+
+/// Moves up to `want` of `item` from the network into the player's inventory through the device
+/// at `node`. Returns how many arrived; `u64` max when the inventory has no room at all.
+priv fn withdraw_item(mut live: Live, node: u64, item: u64, want: u64) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let size: u64 = live.grid.stack_size(item)
+    let room: u64 = 0u64
+    for i in 0u64..INV_SLOTS {
+        let h: Held = live.grid.held(marrow.WorldRead.player_slot_get(live.screen_player, inv_slot(hand_order(i))))
+        if h.count == 0u64 {
+            room = room + size
+        } else if h.item == item && h.aux == 0u64 && h.count < size {
+            room = room + (size - h.count)
+        }
+    }
+    if room == 0u64 {
+        return NONE
+    }
+    let at: u64 = live.grid.state_of(node)
+    live.grid.ready_out(at, item, least(want, room))
+    let got: u64 = live.grid.withdraw(node, item, least(want, room))
+    if got == 0u64 {
+        return 0u64
+    }
+    let left: u64 = got - hand_over(mut live, item, got)
+    if left > 0u64 {
+        // What could not be handed over goes back; nothing is dropped.
+        let state: u64 = live.grid.graph.nets[live.grid.graph.nodes[node].net].state
+        let _: u64 = live.grid.restore(state, item, left)
+    }
+    live.grid.put_away(at)
+    live.dirty = true
+    got - left
+}
+
+/// Opens the screen a right-click asked for, one tick after the click. The wait lets a block
+/// placed by the same click cancel it: holding a block and right-clicking places the block.
+pub fn Live.run_open(mut live: Live) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !live.want_open || live.grid.tick <= live.want_tick {
+        return
+    }
+    live.want_open = false
+    let pos: Pos = live.want_pos
+    let .Some(node) = live.grid.graph.find(pos) else { return }
+    let kind: Kind = live.grid.graph.nodes[node].kind
+    if kind is .Drive | .IoPort | .Workbench | .StorageBus || kind.is_interface() {
+        // An older message would cover part of the screen.
+        live.toast_until = 0u64
+    }
+    let ask_for: u64 = live.want_craft
+    live.want_craft = 0u64
+    if !live.want_info && ask_for == 0u64 && live.cards_from_hand(node) {
+        return
+    }
+    let screen: Screen = if live.want_info {
+        Screen.Analyser
+    } else if ask_for != 0u64 {
+        Screen.Request
+    } else if kind == Kind.Console {
+        Screen.Console
+    } else if kind == Kind.Monitor {
+        Screen.Monitor
+    } else if kind is .Intake | .Outlet {
+        Screen.Valve
+    } else if kind == Kind.StorageBus {
+        Screen.Depot
+    } else if kind.is_interface() {
+        Screen.Shelf
+    } else if kind.is_emitter() {
+        live.level_text = "${live.grid.graph.nodes[node].level.amount}"
+        Screen.Emitter
+    } else if kind == Kind.Burner {
+        Screen.Burner
+    } else if kind == Kind.Workcell {
+        Screen.Assembler
+    } else if kind == Kind.CreativeSource {
+        Screen.Source
+    } else if kind == Kind.AccessPoint {
+        Screen.AccessPoint
+    } else if kind == Kind.SpatialPort {
+        Screen.SpatialPort
+    } else if kind.in_line() || kind == Kind.MaskWriter {
+        if live.fab_from_hand(node) {
+            return
+        }
+        if kind.in_line() { Screen.Line } else { Screen.Writer }
+    } else if kind.in_cpu() {
+        Screen.Cpu
+    } else if kind.is_provider() {
+        Screen.Provider
+    } else if kind == Kind.PatternDesk {
+        Screen.PatternDesk
+    } else if kind == Kind.PatternIndex {
+        Screen.PatternIndex
+    } else if kind == Kind.CraftDesk {
+        Screen.CraftDesk
+    } else if kind == Kind.Drive {
+        if live.cell_from_hand(node) {
+            return
+        }
+        Screen.Drive
+    } else if kind == Kind.IoPort {
+        if live.cell_from_hand(node) {
+            return
+        }
+        Screen.Port
+    } else if kind == Kind.Workbench {
+        if hand_slot(live.want_player, live.want_item) is .Some(slot) {
+            let _: bool = live.lay_cell(node, live.want_player, slot)
+        }
+        Screen.Bench
+    } else {
+        Screen.Info
+    }
+    if !live.show(screen, pos, live.want_player) {
+        live.say(live.grid.describe(pos))
+    } else if screen == Screen.Request {
+        live.craft.want_one(ask_for)
+    }
+}
+
+/// Opens `screen` for the block at `pos`. Returns false when the game does not let it open.
+pub fn Live.show(mut live: Live, screen: Screen, pos: Pos, player: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !marrow.WorldWrite.open_screen(player, SCREEN_ID, pos.dim, pos.x, pos.y, pos.z) {
+        return false
+    }
+    live.close_local()
+    live.screen = screen
+    live.screen_pos = pos
+    live.screen_player = player
+    live.prev_esc = false
+    live.tab = 0u32
+    live.picked_widget = 0u64
+    live.bus_slot = NONE
+    live.craft.back.clear()
+    live.stock.tick = 0u64
+    live.hand = Hand.empty()
+    live.stroke = Stroke.none()
+    live.craft.query = ""
+    live.habit = live.grid.habit_of(marrow.WorldRead.player_uuid(player) ?? NOBODY)
+    live.enter_terminal()
+    live.craft.shown = if live.grid.cpu_at(pos) is .Some(c) { live.grid.crafts.cpus[c].low } else { pos }
+    live.ready_names()
+    live.refresh_inventory()
+    if screen == Screen.SpatialPort {
+        let node: u64 = live.grid.graph.find(pos) ?? NONE
+        live.aim(node, live.grid.reach.spatial.berth(pos))
+        live.reach.jar.note = ""
+    }
+    true
+}
+
+/// Fills the list of names, which nothing needs before the first screen or tooltip.
+pub fn Live.ready_names(mut live: Live) {
+    if !live.names_ready {
+        live.names = Names.build()
+        live.names_ready = true
+        live.names.learn(live.catalog)
+        live.grid.specials.fresh = [s.id for s in live.grid.specials.list]
+        live.name_specials()
+    }
+}
+
+/// Carries out what the player asked for on the open screen since the last tick.
+pub fn Live.run_actions(mut live: Live) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    live.settle_hand()
+    if live.screen == Screen.Closed {
+        live.actions.clear()
+        live.sweeping = false
+        return
+    }
+    if live.screen == Screen.Analyser {
+        // It is about the network and asks nothing of the world; it outlives the block that was clicked.
+        live.actions.clear()
+        return
+    }
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else {
+        live.want_close = true
+        live.actions.clear()
+        return
+    }
+    // A click moves a whole stack, however long the link takes: what did not fit through this
+    // tick stays queued for the next one.
+    let later: Vec<UiAction> = Vec.new<UiAction>()
+    let count: u64 = live.actions.len()
+    for i in 0u64..count {
+        let a: UiAction = live.actions[i]
+        let online: bool = live.grid.graph.online(node)
+        if a.kind == ACT_FUEL {
+            fuel_from_slot(mut live, node, a.slot, a.one)
+        } else if a.kind >= ACT_CARD_IN && a.kind <= ACT_CANCEL {
+            live.craft_action(a)
+        } else if a.kind == ACT_UNFUEL {
+            fuel_to_player(mut live, node)
+        } else if a.kind == ACT_DEPOT_COPY {
+            live.grid.copy_contents(node)
+            live.dirty = true
+        } else if a.kind is ACT_SHELF_TAKE | ACT_SHELF_PUT {
+            live.shelf_action(node, a)
+        } else if a.kind is ACT_BOOST | ACT_UNBOOST | ACT_LINK {
+            reach_action(mut live, node, a)
+        } else if a.kind is ACT_UPGRADE_IN | ACT_UPGRADE_OUT {
+            live.run_card_action(node, a)
+        } else if a.kind is ACT_BENCH_IN | ACT_BENCH_OUT {
+            live.bench_action(node, a)
+        } else if a.kind is ACT_FAB_IN | ACT_FAB_OUT | ACT_FAB_ONLY {
+            live.fab_action(node, a)
+        } else if a.kind >= ACT_JAR_IN && a.kind <= ACT_JAR_GO {
+            jar_action(mut live, node, a)
+        } else if a.kind >= ACT_CELL_IN && a.kind <= ACT_RAISE {
+            live.run_storage_action(node, a)
+        } else if (a.kind >= ACT_LIST && a.kind <= ACT_VIEW_OUT) || a.kind == ACT_SPREAD {
+            live.terminal_action(node, a)
+        } else if a.kind == ACT_DEPOSIT {
+            let before: Held = live.grid.held(marrow.WorldRead.player_slot_get(live.screen_player, inv_slot(a.slot)))
+            if before.count == 0u64 || (a.age > 0u64 && before.item != a.item) {
+                continue
+            }
+            let moved: u64 = deposit_slot(mut live, node, a.slot, a.one, a.age > 0u64)
+            live.grid.ready_in(live.grid.state_of(node), before.item, 1u64)
+            let busy: bool = online && live.grid.intake_want(node, before.item, 1u64) > 0u64
+            if !a.one && moved > 0u64 && moved < before.count && busy && a.age < ACTION_TICKS_MAX {
+                later.push(UiAction { kind: a.kind, slot: a.slot, item: before.item, one: false, left: 0u64, age: a.age + 1u64 })
+            }
+        } else if a.kind == ACT_WITHDRAW && live.grid.real(a.item) is .None {
+            live.say(DATA_UNKNOWN)
+        } else if a.kind == ACT_WITHDRAW {
+            let want: u64 = if a.age > 0u64 { a.left } else if a.one { 1u64 } else { live.grid.stack_size(a.item) }
+            let got: u64 = withdraw_item(mut live, node, a.item, want)
+            if got == NONE {
+                live.say("Your inventory has no room for that item.")
+                continue
+            }
+            if !online {
+                live.say(live.grid.offline_text(node))
+                continue
+            }
+            let state: u64 = live.grid.graph.nets[live.grid.graph.nodes[node].net].state
+            let more: bool = live.grid.states[state].ledger.count(a.item) > 0u64
+            if got < want && more && a.age < ACTION_TICKS_MAX {
+                later.push(UiAction { kind: a.kind, slot: 0u64, item: a.item, one: a.one, left: want - got, age: a.age + 1u64 })
+            }
+        }
+    }
+    live.actions = move later
+    if live.sweeping {
+        let moved: u64 = 0u64
+        for ui in 0u64..INV_MAIN {
+            moved = moved + deposit_slot(mut live, node, ui, false, true)
+        }
+        if moved == 0u64 {
+            live.sweeping = false
+        }
+    }
+    live.refresh_inventory()
+    live.follow_hand()
+}

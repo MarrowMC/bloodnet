@@ -1,0 +1,22 @@
+{
+  "replace": false,
+  "values": [
+    "bloodnet:nerve",
+    "bloodnet:white_dyed_nerve",
+    "bloodnet:orange_dyed_nerve",
+    "bloodnet:magenta_dyed_nerve",
+    "bloodnet:light_blue_dyed_nerve",
+    "bloodnet:yellow_dyed_nerve",
+    "bloodnet:lime_dyed_nerve",
+    "bloodnet:pink_dyed_nerve",
+    "bloodnet:gray_dyed_nerve",
+    "bloodnet:light_gray_dyed_nerve",
+    "bloodnet:cyan_dyed_nerve",
+    "bloodnet:purple_dyed_nerve",
+    "bloodnet:blue_dyed_nerve",
+    "bloodnet:brown_dyed_nerve",
+    "bloodnet:green_dyed_nerve",
+    "bloodnet:red_dyed_nerve",
+    "bloodnet:black_dyed_nerve"
+  ]
+}

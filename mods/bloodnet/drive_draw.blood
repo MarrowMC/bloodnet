@@ -1,0 +1,288 @@
+namespace bloodnet
+
+// Draws the cells into the Drives and IO Ports in the world, each with its light. A block model
+// cannot do this: there are far too many ways to fill a Drive. Every kind of piece is one mesh,
+// drawn once a frame for all its places in view, so a room full of Drives costs four draws.
+
+/// How far away cells are drawn, in blocks.
+priv const RACK_REACH: f64 = 96.0f64
+/// How far behind the camera's plane a block still counts as in view, in blocks.
+priv const RACK_BEHIND: f64 = 1.0f64
+/// Largest picture file, in bytes.
+priv const PIX_MAX: u64 = 65536u64
+/// First four bytes of a picture file: "BNPX".
+priv const PIX_MAGIC: u32 = 0x58504E42u32
+/// Frames of the picture (tools/art/drives.py): ten cell fronts, plain white, a glow, and an
+/// opened cell in the room of two.
+priv const PIX_FRAMES: u64 = 14u64
+priv const FRAME_WHITE: u64 = 10u64
+priv const FRAME_GLOW: u64 = 11u64
+priv const FRAME_OPEN: u64 = 12u64
+/// How a piece is drawn: in the light of the world like the block around it, in its own light,
+/// or see-through in its own light. Marrow's own shading of sides does not match the game's, so
+/// it is off, and `face_shade` takes its place.
+priv const DRAW_LIT: u16 = marrow.MESH_FLAG_CUTOUT | marrow.MESH_FLAG_UNSHADED | marrow.MESH_FLAG_WORLD_LIT
+/// For the cell on a Workbench, which is seen from all sides and keeps Marrow's shading.
+priv const DRAW_ROUND: u16 = marrow.MESH_FLAG_CUTOUT | marrow.MESH_FLAG_WORLD_LIT
+priv const DRAW_OWN: u16 = marrow.MESH_FLAG_CUTOUT | marrow.MESH_FLAG_UNSHADED
+priv const DRAW_GLASS: u16 = marrow.MESH_FLAG_TRANSLUCENT | marrow.MESH_FLAG_UNSHADED
+/// Colour of a light without power, and of the line over the cells, as the card wants them:
+/// red in the lowest byte.
+priv const LIGHT_OFF: u32 = 0xFF2A2420u32
+priv const LINE_ON: u32 = 0xFF3422CDu32
+/// Colour of the shell of a cell that lies opened on a Workbench.
+priv const SHELL: u32 = 0xFF6A5A54u32
+
+/// The meshes the Drives' insides are drawn with, and what is to be drawn this frame.
+pub struct Racks {
+    /// True once loading was tried. It is not tried again, so a broken file costs one message.
+    pub ready: bool
+    pub cell: u32
+    pub light: u32
+    pub glow: u32
+    pub line: u32
+    pub opened: u32
+    pub shell: u32
+    pub cells: Vec<marrow.MeshInstance>
+    pub lights: Vec<marrow.MeshInstance>
+    pub glows: Vec<marrow.MeshInstance>
+    pub lines: Vec<marrow.MeshInstance>
+    pub tables: Vec<marrow.MeshInstance>
+    pub shells: Vec<marrow.MeshInstance>
+}
+
+/// Nothing loaded yet; that happens with the first frame that needs it.
+pub fn Racks.new() -> Racks {
+    Racks {
+        ready: false
+        cell: 0u32
+        light: 0u32
+        glow: 0u32
+        line: 0u32
+        opened: 0u32
+        shell: 0u32
+        cells: Vec.new<marrow.MeshInstance>()
+        lights: Vec.new<marrow.MeshInstance>()
+        glows: Vec.new<marrow.MeshInstance>()
+        lines: Vec.new<marrow.MeshInstance>()
+        tables: Vec.new<marrow.MeshInstance>()
+        shells: Vec.new<marrow.MeshInstance>()
+    }
+}
+
+/// Adds a box to a mesh. Its corners are in pixels from its own origin; `u`, `v` are how much
+/// of a frame of the picture each side shows, and `sides` has one bit per face.
+priv fn add_box(mut b: mesh.Vertex32Builder, lo: [f32; 3], hi: [f32; 3], u: f32, v: f32, sides: u8) {
+    let uv: mesh.SpriteUv = mesh.SpriteUv.new(0.0f32, 0.0f32, u, v)
+    let _: u32 = b.emit_box_px(lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], mesh.FaceUvs.uniform(uv), sides, 0u8, 0u8)
+}
+
+/// Sends a mesh of one box to the graphics card.
+priv fn load_box(name: str, tex: u32, lo: [f32; 3], hi: [f32; 3], u: f32, v: f32, sides: u8) -> u32 needs { marrow.Gpu } {
+    let b: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    add_box(mut b, lo, hi, u, v, sides)
+    load_mesh(name, tex, b)
+}
+
+/// Sends a mesh to the graphics card.
+priv fn load_mesh(name: str, tex: u32, b: mesh.Vertex32Builder) -> u32 needs { marrow.Gpu } {
+    let made: u32 = marrow.Gpu.mesh_upload_v32(marrow.channel_hash("bloodnet:live/${name}"), b.verts, b.indices, 0u32)
+    if made == 0u32 || !marrow.Gpu.mesh_set_texture(made, tex) {
+        return 0u32
+    }
+    made
+}
+
+priv fn Racks.load(mut r: Racks) needs { marrow.Core, marrow.Gpu, marrow.Assets } {
+    r.ready = true
+    let buf: Vec<u8> = Vec.filled<u8>(PIX_MAX, 0u8)
+    let got: i64 = marrow.Assets.read_asset(marrow.channel_hash("assets/bloodnet/live/drive.pix"), mut buf.view_of_mut())
+    if got < 12i64 || got.to_u64() > PIX_MAX {
+        marrow.Core.log(marrow.LogLevel.Error, "bloodnet: cannot read the picture of the cells (${got})")
+        return
+    }
+    let bytes: [u8] = buf.view_of()[0u64..got.to_u64()]
+    let head: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    let magic: u32 = head.u32_le() ?? 0u32
+    let w: u32 = head.u32_le() ?? 0u32
+    let h: u32 = head.u32_le() ?? 0u32
+    let tex: u32 = if magic == PIX_MAGIC && bytes.len() == 12u64 + w.to_u64() * h.to_u64() * 4u64 {
+        marrow.Gpu.texture_upload_rgba8(w, h, bytes[12u64..bytes.len()], marrow.TEX_FLAG_NEAREST)
+    } else {
+        0u32
+    }
+    if tex == 0u32 {
+        marrow.Core.log(marrow.LogLevel.Error, "bloodnet: the picture of the cells is damaged")
+        return
+    }
+    // The cell and what sits on it are placed by the lower right corner of a bay.
+    r.cell = load_box("cell", tex, [0.0f32, 0.0f32, -7.25f32], [6.5f32, 2.5f32, -5.0f32], 0.8125f32, 0.625f32, 0x04u8)
+    r.light = load_box("light", tex, [1.0f32, 1.0f32, -7.5f32], [2.0f32, 2.0f32, -7.25f32], 1.0f32, 1.0f32, 0x37u8)
+    r.glow = load_box("glow", tex, [-0.25f32, -0.25f32, -7.55f32], [3.25f32, 3.25f32, -7.5f32], 0.5f32, 1.0f32, 0x04u8)
+    r.line = load_box("line", tex, [-8.0f32, 7.25f32, -8.05f32], [8.0f32, 7.75f32, -8.0f32], 1.0f32, 1.0f32, 0x04u8)
+    // The cell on a Workbench, placed by the middle of the block: what is in it, and round that
+    // its shell, folded open to both sides.
+    r.opened = load_box("opened", tex, [-3.5f32, 1.0f32, -4.0f32], [3.5f32, 1.75f32, 3.0f32], 0.875f32, 0.875f32, 0x02u8)
+    let shell: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    add_box(mut shell, [-3.5f32, 1.0f32, -4.0f32], [3.5f32, 1.75f32, 3.0f32], 1.0f32, 1.0f32, 0x3Cu8)
+    add_box(mut shell, [-5.0f32, 1.0f32, -3.5f32], [-3.5f32, 1.25f32, 2.5f32], 1.0f32, 1.0f32, 0x3Eu8)
+    add_box(mut shell, [3.5f32, 1.0f32, -3.5f32], [5.0f32, 1.25f32, 2.5f32], 1.0f32, 1.0f32, 0x3Eu8)
+    r.shell = load_mesh("shell", tex, shell)
+}
+
+/// The turn, as a quaternion, that moves a model built facing north to face `face`.
+priv fn front_turn(face: u8) -> [f32; 4] {
+    let h: f32 = 0.70710678f32
+    if face == FACE_SOUTH {
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    } else if face == FACE_WEST {
+        [0.0f32, h, 0.0f32, h]
+    } else if face == FACE_EAST {
+        [0.0f32, -h, 0.0f32, h]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+}
+
+/// How far `x` to the east, on a model facing north, lies from the middle of one facing `face`.
+priv fn front_shift(face: u8, x: f32) -> (f32, f32) {
+    if face == FACE_SOUTH {
+        (-x, 0.0f32)
+    } else if face == FACE_WEST {
+        (0.0f32, -x)
+    } else if face == FACE_EAST {
+        (0.0f32, x)
+    } else {
+        (x, 0.0f32)
+    }
+}
+
+/// Where the lower right corner of bay `bay` lies from the middle of a block of `kind` that faces
+/// north, in blocks. The bays of a Drive count from the top left, two to a row; an IO Port has
+/// those that wait on the left and those that are done on the right, six in a column.
+pub fn bay_corner(kind: Kind, bay: u64) -> (f32, f32) {
+    let port: bool = kind == Kind.IoPort
+    let left: bool = if port { bay < PORT_SIDE } else { bay % 2u64 == 0u64 }
+    let x: f32 = if left { 8.5f32 } else { 1.0f32 }
+    let y: f32 = 12.5f32 - (if port { (bay % PORT_SIDE).to_f32() * 2.5f32 } else { (bay / 2u64).to_f32() * 3.0f32 })
+    ((x - 8.0f32) * 0.0625f32, (y - 8.0f32) * 0.0625f32)
+}
+
+/// One piece to draw, with a frame of the picture; the opened cell takes two of them.
+priv fn piece(at: [f32; 3], turn: [f32; 4], frame: u64, rgba: u32, light: [u8; 4], flags: u16) -> marrow.MeshInstance {
+    let end: u64 = frame + (if frame == FRAME_OPEN { 2u64 } else { 1u64 })
+    marrow.MeshInstance {
+        rel_pos_sx: [at[0], at[1], at[2], 1.0f32]
+        quat: turn
+        scale_yz: [1.0f32, 1.0f32]
+        uv_rect: [0u16, (frame * 65535u64 / PIX_FRAMES).to_u16(), 65535u16, (end * 65535u64 / PIX_FRAMES).to_u16()]
+        rgba_le: rgba
+        light_mat: light
+        meta: [0u16, 0u16, flags, 0u16]
+    }
+}
+
+/// How bright the game draws the side of a block that looks out along `face`, up to 255.
+priv fn face_shade(face: u8) -> u8 {
+    if face == FACE_NORTH || face == FACE_SOUTH { 204u8 } else { 153u8 }
+}
+
+/// The colour of a cell's light in the world.
+priv fn lamp_rgba(l: CellLight) -> u32 {
+    match l {
+        .Empty => 0xFF77E43Bu32,
+        .Some => 0xFFFF8C3Fu32,
+        .TypesFull => 0xFF2B8AFFu32,
+        .Full => 0xFF4433FFu32,
+    }
+}
+
+/// Draws the cells of every Drive, IO Port and Workbench in view.
+pub fn Live.draw_drives(mut live: Live) needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.Assets } {
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    let turn: f64 = cam.yaw.to_f64() * 0.017453292519943295f64
+    let tilt: f64 = cam.pitch.to_f64() * 0.017453292519943295f64
+    let dx: f64 = -std.f64.sin(turn) * std.f64.cos(tilt)
+    let dy: f64 = -std.f64.sin(tilt)
+    let dz: f64 = std.f64.cos(turn) * std.f64.cos(tilt)
+    let count: u64 = live.grid.graph.nodes.len()
+    for n in 0u64..count {
+        let kind: Kind = live.grid.graph.nodes[n].kind
+        let front: u8 = live.grid.graph.nodes[n].front
+        let pos: Pos = live.grid.graph.nodes[n].pos
+        if !(kind is .Drive | .IoPort | .Workbench) || front == SIDE_WHOLE || pos.dim != cam.dim {
+            continue
+        }
+        // Block positions are far too large for the card's numbers: subtract first, then shrink.
+        let x: f64 = pos.x.to_f64() + 0.5f64 - cam.x
+        let y: f64 = pos.y.to_f64() + 0.5f64 - cam.y
+        let z: f64 = pos.z.to_f64() + 0.5f64 - cam.z
+        if x * x + y * y + z * z > RACK_REACH * RACK_REACH || x * dx + y * dy + z * dz < -RACK_BEHIND {
+            continue
+        }
+        let ahead: Pos = pos.step(front)
+        let nx: f64 = (ahead.x - pos.x).to_f64()
+        let nz: f64 = (ahead.z - pos.z).to_f64()
+        let table: bool = kind == Kind.Workbench
+        if !table && (x + nx * 0.5f64) * nx + (z + nz * 0.5f64) * nz >= 0.0f64 {
+            // Its front looks away.
+            continue
+        }
+        if table && !live.grid.cell_of.contains(live.grid.graph.nodes[n].slots[0u64]) {
+            continue
+        }
+        if !live.racks.ready {
+            live.racks.load()
+        }
+        if live.racks.cell == 0u32 {
+            return
+        }
+        let (block, sky): (u8, u8) = marrow.WorldRead.light_at(ahead.dim, ahead.x, ahead.y, ahead.z)
+        let lit: [u8; 4] = [marrow.pack_mesh_light(block), marrow.pack_mesh_light(sky), 0u8, if table { 255u8 } else { face_shade(front) }]
+        let own: [u8; 4] = [0u8, 0u8, 0u8, 255u8]
+        let quat: [f32; 4] = front_turn(front)
+        let online: bool = live.grid.graph.online(n)
+        let mid: [f32; 3] = [x.to_f32(), y.to_f32(), z.to_f32()]
+        if table {
+            live.racks.tables.push(piece(mid, quat, FRAME_OPEN, 0xFFFFFFFFu32, lit, DRAW_ROUND))
+            live.racks.shells.push(piece(mid, quat, FRAME_WHITE, SHELL, lit, DRAW_ROUND))
+            continue
+        }
+        if online {
+            live.racks.lines.push(piece(mid, quat, FRAME_WHITE, LINE_ON, own, DRAW_OWN))
+        }
+        for bay in 0u64..live.grid.graph.nodes[n].slots.len() {
+            let .Some(at) = live.grid.cell_of.lookup(live.grid.graph.nodes[n].slots[bay]) else { continue }
+            let (right, up): (f32, f32) = bay_corner(kind, bay)
+            let (sx, sz): (f32, f32) = front_shift(front, right)
+            let place: [f32; 3] = [mid[0] + sx, mid[1] + up, mid[2] + sz]
+            let frame: u64 = live.grid.cells[at].tier.to_u64() + (if live.grid.cells[at].stuff == Stuff.Fluids { CELL_TIERS.to_u64() } else { 0u64 })
+            live.racks.cells.push(piece(place, quat, frame, 0xFFFFFFFFu32, lit, DRAW_LIT))
+            if online {
+                let rgba: u32 = lamp_rgba(live.grid.cells[at].light())
+                live.racks.lights.push(piece(place, quat, FRAME_WHITE, rgba, own, DRAW_OWN))
+                live.racks.glows.push(piece(place, quat, FRAME_GLOW, rgba, own, DRAW_GLASS))
+            } else {
+                live.racks.lights.push(piece(place, quat, FRAME_WHITE, LIGHT_OFF, lit, DRAW_LIT))
+            }
+        }
+    }
+    live.racks.flush()
+}
+
+priv fn send(mesh_id: u32, mut queue: Vec<marrow.MeshInstance>) needs { marrow.Gpu } {
+    if queue.len() > 0u64 && mesh_id != 0u32 {
+        marrow.Gpu.mesh_draw_instanced(mesh_id, queue)
+    }
+    queue.clear()
+}
+
+/// Hands this frame's pieces to the graphics card, the see-through ones last.
+priv fn Racks.flush(mut r: Racks) needs { marrow.Gpu } {
+    send(r.cell, mut r.cells)
+    send(r.light, mut r.lights)
+    send(r.line, mut r.lines)
+    send(r.opened, mut r.tables)
+    send(r.shell, mut r.shells)
+    send(r.glow, mut r.glows)
+}

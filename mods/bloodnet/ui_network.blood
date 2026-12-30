@@ -1,0 +1,199 @@
+namespace bloodnet
+
+// The page a right-click on a block opens that has no screen of its own, like a Controller: how its
+// network is doing, how the block is connected, and what happened lately. It looks like the map
+// screen of the Network Tool and shows the same figures. A Terminal has it as one of its pages.
+
+/// Height of the page where small text is two thirds as large as normal text.
+priv const NET_PAGE_H: f32 = 222.0f32
+
+/// The page for the block at `node`, below `top` inside a panel `w` wide at `ox`, `oy`.
+pub fn draw_network(live: Live, ox: f32, oy: f32, w: f32, top: f32, bottom: f32, node: u64) needs { marrow.Ui } {
+    let px: Pixels = Pixels.new()
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    px.look(vw, vh, 0.0f32, 0.0f32)
+    let sm: f32 = px.small()
+    let one: f32 = px.one()
+    let x: f32 = ox + 5.0f32
+    let wide: f32 = w - 10.0f32
+    let y: f32 = oy + top - 4.0f32
+    let limit: f32 = oy + bottom
+    ink(x, y, wide, limit - y, INK_BACK)
+    if !live.grid.graph.online(node) {
+        ink_sign(px, GLYPH_FAILURE, x + AN_EDGE, y + 10.0f32, 12u64, LAY_BAD)
+        ink_text("Offline", x + 26.0f32, y + 9.0f32, px.large(), LAY_BAD)
+        let _: f32 = ink_block(live.grid.offline_text(node), x + AN_EDGE, y + 32.0f32, wide - AN_EDGE * 2.0f32, 1.0f32, INK_TEXT)
+        return
+    }
+
+    let net: u64 = live.grid.graph.nodes[node].net
+    let state: u64 = live.grid.graph.nets[net].state
+    let s: Summary = live.grid.summary(net)
+    let faults: Vec<Fault> = live.grid.faults(net)
+    let all: Vec<Layer> = headline_layers()
+    let each: f32 = wide / all.len().to_f32()
+    let tall: f32 = headlines_h(px)
+    ink(x, y, wide, tall, INK_PANEL)
+    for i in 0u64..all.len() {
+        let left: f32 = (x + i.to_f32() * each).floor()
+        let c: Headline = if all[i] == Layer.Health { health_headline(s.online, faults) } else { live.grid.headline(s, state, all[i]) }
+        draw_headline(px, c, marrow.rect(left, y, (x + (i + 1u64).to_f32() * each).floor() - left, tall), false, false)
+        if i > 0u64 {
+            ink(left, y, one, tall, INK_RULE)
+        }
+    }
+    y = y + tall
+    ink(x, y, wide, one, INK_RULE)
+
+    let half: f32 = (wide * 0.56f32).floor()
+    draw_lately(live, px, marrow.rect(x + half, y, wide - half, limit - y))
+    ink(x + half, y, one, limit - y, INK_RULE)
+    let lx: f32 = x + AN_EDGE
+    let lw: f32 = half - AN_EDGE * 2.0f32
+    let right: f32 = lx + lw
+    let row: f32 = ink_row(sm) + 1.0f32
+    y = y + 8.0f32
+    // What needs somebody comes before how the block is connected.
+    for f in faults {
+        let text_w: f32 = lw - 7.0f32
+        let h: f32 = ui_wrap(f.text(), text_w / sm).len().to_f32() * ink_row(sm)
+        if y + h > limit - 4.0f32 {
+            break
+        }
+        ink(lx, y - 1.0f32, 2.0f32, h, trouble_color(f.kind.severity()))
+        y = ink_block(f.text(), lx + 7.0f32, y, text_w, sm, INK_TEXT) + 4.0f32
+    }
+    if !faults.is_empty() {
+        y = y + 4.0f32
+    }
+
+    // What has no room in the headlines.
+    let cells: str = "${s.cells} ${if s.cells == 1u64 { "cell" } else { "cells" }}"
+    // Each with the words for where it has too little room.
+    for (what, value, short) in [
+        ("Energy", if s.endless { "" } else { "${bu(s.energy)} of ${bu(s.energy_cap)} BU" }, "${short_count(s.energy / MILLI)} of ${short_count(s.energy_cap / MILLI)} BU")
+        ("Each tick", if s.endless { "" } else { "+${bu_rate(s.made)}  -${bu_rate(s.spent)} BU" }, "")
+        ("Storage", "${cells}, ${group(s.used)} of ${group(s.capacity)} bytes", "${short_count(s.used)} of ${short_count(s.capacity)} bytes")
+        ("Holds", if s.types == 1u64 { "1 kind of item" } else { "${s.types} kinds of items" }, "")
+    ] {
+        // The headline says all there is to say about energy that never runs out.
+        if value.len() == 0u64 {
+            continue
+        }
+        if y + row > limit {
+            return
+        }
+        let room: f32 = lw - ink_width(what, sm) - 6.0f32
+        let says: str = if short.len() > 0u64 && ink_width(value, sm) > room { short.clone() } else { value.clone() }
+        let _: f32 = ink_right(ink_fit(says, room, sm), right, y, sm, INK_TEXT)
+        ink_text(what, lx, y, sm, INK_SOFT)
+        y = y + row
+    }
+    y = y + 7.0f32
+
+    let route: Vec<Hop> = live.grid.graph.route(node)
+    if y + row > limit {
+        return
+    }
+    let end: bool = route.len() < 2u64 || live.grid.graph.nodes[node].kind == Kind.Heart
+    let route_is: str = if end { "All routes end here" } else if s.hearts > 0u64 { "Route to the Controller" } else { "Route through the network" }
+    let longest: str = "longest: ${s.max_depth}"
+    ink_text(route_is, lx, y, sm, INK_TEXT)
+    if ink_width(route_is, sm) + ink_width(longest, sm) + 1.0f32 <= lw {
+        let _: f32 = ink_right(longest, right, y, sm, INK_SOFT)
+    }
+    y = y + row + 2.0f32
+    if end {
+        return
+    }
+    let shown: u64 = route_rows(route.len(), ((limit - y).max(0.0f32) / row).to_u64())
+    for i in 0u64..shown {
+        // A long route shows its first blocks and then its far end.
+        let last: bool = i == shown - 1u64
+        if last && route.len() > shown {
+            ink_text("${route.len() - shown} more blocks", lx + 12.0f32, y, sm, INK_FAINT)
+            y = y + row
+        }
+        let hop: Hop = if last { route[route.len() - 1u64] } else { route[i] }
+        let full: bool = hop.limit > 0u64 && hop.channels >= hop.limit
+        ink_sign(px, hop.kind.glyph(), lx, y - 2.0f32, 8u64, INK_SOFT)
+        ink_text(hop.kind.label(), lx + 12.0f32, y, sm, INK_TEXT)
+        if hop.limit > 0u64 {
+            let _: f32 = ink_right("${hop.channels} of ${hop.limit} channels", right, y, sm, if full { LAY_WARN } else { INK_SOFT })
+        }
+        y = y + row
+    }
+    if live.grid.graph.tightest(node) is .Some(tight) && y + row <= limit {
+        ink_text("Fullest: ${tight.kind.label()}, ${minus(tight.limit, tight.channels)} channels left", lx, y + 3.0f32, sm, INK_SOFT)
+    }
+}
+
+/// How many blocks of a route of `len` to name where there is room for `rows` lines. A route with more
+/// than that takes one line to say how many are left out, and always names its far end.
+pub fn route_rows(len: u64, rows: u64) -> u64 {
+    if len <= least(rows, 6u64) {
+        len
+    } else {
+        least(minus(rows, 1u64), 6u64)
+    }
+}
+
+/// What happened lately in all networks, newest first.
+priv fn draw_lately(live: Live, px: Pixels, r: marrow.Rect) needs { marrow.Ui } {
+    let sm: f32 = px.small()
+    let row: f32 = ink_row(sm)
+    let x: f32 = r.x + AN_EDGE
+    let y: f32 = r.y + 8.0f32
+    ink_text("Lately, in all networks", x, y, sm, INK_TEXT)
+    y = y + row + 3.0f32
+    let have: u64 = live.grid.log.filled
+    let wide: f32 = r.w - AN_EDGE * 2.0f32 - 12.0f32
+    for i in 0u64..have {
+        // Newest first.
+        let .Some(e) = live.grid.log.at(have - 1u64 - i) else { break }
+        let when: str = ago(live.grid.tick, e.tick)
+        let from: f32 = wide - ink_width(when, sm) - 5.0f32
+        let lines: Vec<str> = ui_wrap(e.text(live.names), from / sm)
+        if y + lines.len().to_f32() * row > r.y + r.h {
+            break
+        }
+        let (glyph, rgba): (u64, u32) = e.sign()
+        ink_sign(px, glyph, x, y - 2.0f32, 8u64, rgba)
+        let _: f32 = ink_right(when, x + 12.0f32 + wide, y, sm, INK_FAINT)
+        for line in lines {
+            ink_text(line, x + 12.0f32, y, sm, INK_SOFT)
+            y = y + row
+        }
+        y = y + 3.0f32
+    }
+}
+
+/// The screen any bloodnet block opens when it has no screen of its own.
+pub fn draw_info(mut live: Live) needs { marrow.Ui } {
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else {
+        live.want_close = true
+        return
+    }
+    let px: Pixels = Pixels.new()
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    px.look(vw, vh, 0.0f32, 0.0f32)
+    let sm: f32 = px.small()
+    let w: f32 = least_of(px.column(BOARD_W), vw)
+    let h: f32 = least_of(px.column(NET_PAGE_H), vh)
+    let ox: f32 = ((vw - w) * 0.5f32).max(0.0f32).floor()
+    let oy: f32 = ui_dim(h).floor()
+    ink_plate(ox, oy, w, h, INK_BACK)
+    let kind: Kind = live.grid.graph.nodes[node].kind
+    let name: str = kind.label()
+    ink_sign(px, kind.glyph(), ox + 12.0f32, oy + 5.0f32, 8u64, INK_TEXT)
+    ui_text("bloodnet.info.name", name, ox + 24.0f32, oy + 5.0f32, INK_TEXT)
+    let x: f32 = ox + 24.0f32 + ui_text_w(name) + 8.0f32
+    let net: u64 = live.grid.graph.nodes[node].net
+    let size: str = if live.grid.graph.online(node) { let s: Summary = live.grid.summary(net); "at ${pos_text(live.screen_pos)}, in a network of ${s.blocks} blocks, ${s.devices} devices" } else { "at ${pos_text(live.screen_pos)}" }
+    ink_text(ink_fit(size, ox + w - 22.0f32 - x, sm), x, px.mid(oy + 9.0f32), sm, INK_SOFT)
+    ink(ox + 5.0f32, oy + AN_HEAD - px.one(), w - 10.0f32, px.one(), INK_RULE)
+    if ink_button(px, "bloodnet.close", "Close", GLYPH_CLOSE, ox + w - 18.0f32, oy + 3.0f32, false) {
+        live.want_close = true
+    }
+    draw_network(live, ox, oy, w, AN_HEAD + 4.0f32, h - 5.0f32, node)
+}

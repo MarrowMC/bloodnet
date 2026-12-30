@@ -1,0 +1,20 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "IHI",
+    "DLD",
+    "IFI"
+  ],
+  "key": {
+    "H": "minecraft:hopper",
+    "D": "bloodnet:drive",
+    "L": "bloodnet:circuit_memory",
+    "I": "minecraft:iron_ingot",
+    "F": "bloodnet:filament"
+  },
+  "result": {
+    "id": "bloodnet:io_port",
+    "count": 1
+  }
+}

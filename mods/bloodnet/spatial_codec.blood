@@ -1,0 +1,384 @@
+namespace bloodnet
+
+// How spatial storage goes into the save: the pieces with every block they are made of, the
+// ports, and the move that is going on.
+
+/// Save section of spatial storage.
+pub const SECTION_SPATIAL: u8 = 51u8
+/// Save section of the facades and the autocrafting in the pieces. It comes after the pieces.
+pub const SECTION_PIECES: u8 = 52u8
+
+/// Writes a small number in as few bytes as it needs, seven bits at a time.
+pub fn put_small(mut out: Vec<u8>, n: u64) {
+    let v: u64 = n
+    while v >= 128u64 {
+        out.push(((v & 127u64) | 128u64).to_u8())
+        v = v >> 7u64
+    }
+    out.push(v.to_u8())
+}
+
+/// Reads such a number back.
+pub fn get_small(mut r: std.bytes.Reader) -> Option<u64> {
+    let v: u64 = 0u64
+    let shift: u64 = 0u64
+    while shift < 64u64 {
+        let b: u64 = r.u8()?.to_u64()
+        v = v | ((b & 127u64) << shift)
+        if b < 128u64 {
+            return .Some(v)
+        }
+        shift = shift + 7u64
+    }
+    .None
+}
+
+priv fn put_runs(mut out: Vec<u8>, r: Runs) {
+    put_small(mut out, r.states.len())
+    for i in 0u64..r.states.len() {
+        put_small(mut out, r.states[i].to_u64())
+        put_small(mut out, r.counts[i].to_u64())
+    }
+}
+
+priv fn get_runs(mut r: std.bytes.Reader) -> Option<Runs> {
+    let out: Runs = Runs.new()
+    let n: u64 = get_small(mut r)?
+    for _ in 0u64..n {
+        out.states.push(get_small(mut r)?.to_u32())
+        out.counts.push(get_small(mut r)?.to_u32())
+    }
+    .Some(move out)
+}
+
+priv fn put_span(mut out: Vec<u8>, s: Bounds) {
+    for v in [s.dim, s.x, s.y, s.z, s.w, s.h, s.d] {
+        out.push_u32_le(v.to_u32())
+    }
+}
+
+priv fn get_span(mut r: std.bytes.Reader) -> Option<Bounds> {
+    let dim: i32 = r.i32_le()?
+    let x: i32 = r.i32_le()?
+    let y: i32 = r.i32_le()?
+    let z: i32 = r.i32_le()?
+    let w: i32 = r.i32_le()?
+    let h: i32 = r.i32_le()?
+    let d: i32 = r.i32_le()?
+    .Some(Bounds { dim, x, y, z, w, h, d })
+}
+
+priv fn put_spans(mut out: Vec<u8>, all: Vec<Bounds>) {
+    put_small(mut out, all.len())
+    for s in all {
+        put_span(mut out, s)
+    }
+}
+
+priv fn get_spans(mut r: std.bytes.Reader) -> Option<Vec<Bounds>> {
+    let out: Vec<Bounds> = Vec.new<Bounds>()
+    let n: u64 = get_small(mut r)?
+    for _ in 0u64..n {
+        out.push(get_span(mut r)?)
+    }
+    .Some(move out)
+}
+
+priv fn put_crew_of(mut out: Vec<u8>, c: Crew, fluids: Map<u64, bool>) {
+    put_small(mut out, c.plans.len())
+    for p in c.plans {
+        put_plan(mut out, p)
+    }
+    put_small(mut out, c.nodes.len())
+    for n in c.nodes {
+        put_node(mut out, n, if n.home == NONE { 0xFFFF_FFFFu32 } else { n.home.to_u32() }, fluids)
+    }
+    put_small(mut out, c.boards.len())
+    for (pos, b) in c.boards {
+        put_pos(mut out, pos)
+        put_board(mut out, b)
+    }
+}
+
+priv fn get_crew(mut r: std.bytes.Reader, mut fluids: Map<u64, bool>) -> Option<Crew> {
+    let c: Crew = Crew.none()
+    let plans: u64 = get_small(mut r)?
+    for _ in 0u64..plans {
+        let l: Ledger = Ledger.new()
+        let _: bool = get_plan(mut r, mut l)?
+        c.plans.push(move l)
+    }
+    let nodes: u64 = get_small(mut r)?
+    for _ in 0u64..nodes {
+        let pos: Pos = get_pos(mut r)?
+        let kind: Kind = Kind.from_code(r.u8()?)?
+        let n: Node = Node.new(pos, kind)
+        // Where the one item of a bus was, before it had nine filter slots.
+        let _: u64 = r.u64_le()?
+        let home: u32 = r.u32_le()?
+        n.home = if home == 0xFFFF_FFFFu32 { NONE } else { home.to_u64() }
+        let _: bool = get_extras(mut r, mut n, mut fluids)?
+        c.nodes.push(move n)
+    }
+    let boards: u64 = get_small(mut r)?
+    for _ in 0u64..boards {
+        let pos: Pos = get_pos(mut r)?
+        let b: Board = get_board(mut r)?
+        c.boards.push((pos, move b))
+    }
+    .Some(move c)
+}
+
+priv fn put_piece(mut out: Vec<u8>, p: Piece, fluids: Map<u64, bool>) {
+    out.push_u64_le(p.id)
+    put_span(mut out, p.size)
+    out.push_u32_le(p.dim.to_u32())
+    out.push_u64_le(p.plot)
+    out.push(p.turned)
+    out.push_u64_le(p.solid)
+    out.push(if p.beasts { 1u8 } else { 0u8 })
+    put_small(mut out, p.hung.len())
+    for (pos, face) in p.hung {
+        put_pos(mut out, pos)
+        out.push(face)
+    }
+    put_span(mut out, p.mini.size)
+    out.push_u32_le(p.mini.scale.to_u32())
+    put_runs(mut out, p.mini.cubes)
+    put_crew_of(mut out, p.crew, fluids)
+}
+
+priv fn get_piece(mut r: std.bytes.Reader, mut fluids: Map<u64, bool>) -> Option<Piece> {
+    let id: u64 = r.u64_le()?
+    let size: Bounds = get_span(mut r)?
+    let dim: i32 = r.i32_le()?
+    let plot: u64 = r.u64_le()?
+    let turned: u8 = r.u8()?
+    let solid: u64 = r.u64_le()?
+    let beasts: bool = r.u8()? == 1u8
+    let hung: Vec<(Pos, u8)> = Vec.new<(Pos, u8)>()
+    let many: u64 = get_small(mut r)?
+    for _ in 0u64..many {
+        let pos: Pos = get_pos(mut r)?
+        hung.push((pos, r.u8()?))
+    }
+    let mini_size: Bounds = get_span(mut r)?
+    let scale: i32 = r.i32_le()?
+    let cubes: Runs = get_runs(mut r)?
+    let crew: Crew = get_crew(mut r, mut fluids)?
+    .Some(Piece {
+        id
+        size
+        dim
+        plot
+        turned
+        solid
+        beasts
+        hung: move hung
+        mini: Mini { size: mini_size, scale, cubes: move cubes }
+        crew: move crew
+    })
+}
+
+priv fn stage_code(s: HaulStage) -> u8 {
+    match s {
+        .Work => 0u8,
+        .Walled => 1u8,
+        .Cleared => 2u8,
+        .Settle => 3u8,
+        .Done => 4u8,
+    }
+}
+
+priv fn stage_from(code: u8) -> Option<HaulStage> {
+    match code {
+        0u8 => .Some(HaulStage.Work),
+        1u8 => .Some(HaulStage.Walled),
+        2u8 => .Some(HaulStage.Cleared),
+        3u8 => .Some(HaulStage.Settle),
+        4u8 => .Some(HaulStage.Done),
+        _ => .None,
+    }
+}
+
+priv fn put_haul(mut out: Vec<u8>, j: Haul) {
+    put_pos(mut out, j.port)
+    put_span(mut out, j.place)
+    out.push(stage_code(j.stage))
+    out.push_u64_le(j.lifted)
+    out.push_u64_le(j.laid)
+    out.push_u64_le(j.after)
+    out.push(j.turn)
+    put_span(mut out, j.origin)
+    out.push_u64_le(j.need)
+    out.push_u64_le(j.paid)
+    put_spans(mut out, j.held)
+    out.push(if j.kept_known { 1u8 } else { 0u8 })
+    put_small(mut out, j.kept.len())
+    for p in j.kept {
+        put_pos(mut out, p)
+    }
+}
+
+priv fn get_haul(mut r: std.bytes.Reader) -> Option<Haul> {
+    let port: Pos = get_pos(mut r)?
+    let place: Bounds = get_span(mut r)?
+    let j: Haul = Haul.new(port, place, 0u64)
+    j.stage = stage_from(r.u8()?)?
+    j.lifted = r.u64_le()?
+    j.laid = r.u64_le()?
+    j.after = r.u64_le()?
+    j.turn = r.u8()?
+    j.origin = get_span(mut r)?
+    j.need = r.u64_le()?
+    j.paid = r.u64_le()?
+    j.held = get_spans(mut r)?
+    j.kept_known = r.u8()? == 1u8
+    let kept: u64 = get_small(mut r)?
+    for _ in 0u64..kept {
+        j.kept.push(get_pos(mut r)?)
+    }
+    .Some(move j)
+}
+
+/// True once there is something to save.
+pub fn Spatial.touched(s: Spatial) -> bool {
+    s.next_piece > 1u64 || !s.berths.is_empty()
+}
+
+/// Writes everything spatial storage remembers.
+pub fn Spatial.put(s: Spatial, mut out: Vec<u8>, fluids: Map<u64, bool>) {
+    out.push_u64_le(s.next_piece)
+    put_small(mut out, s.plots.len())
+    for p in s.plots {
+        out.push_u64_le(p)
+    }
+    put_small(mut out, s.berths.len())
+    for b in s.berths {
+        put_pos(mut out, b.pos)
+        out.push(b.tier)
+        out.push_u64_le(b.piece)
+        out.push(b.turn)
+        put_pos(mut out, b.corner)
+        out.push(if b.aimed { 1u8 } else { 0u8 })
+    }
+    put_small(mut out, s.pieces.len())
+    for p in s.pieces {
+        put_piece(mut out, p, fluids)
+    }
+    if s.haul is .Some(j) {
+        out.push(1u8)
+        put_haul(mut out, j)
+    } else {
+        out.push(0u8)
+    }
+    put_spans(mut out, [at for (at, _) in s.loose])
+}
+
+/// Reads it back. A move that was going on is made ready to go on or to be undone. The numbers
+/// of fluids that turn up are added to `fluids`.
+pub fn Spatial.get(mut s: Spatial, data: Vec<u8>, mut fluids: Map<u64, bool>) -> Option<bool> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data.view_of())
+    s.next_piece = r.u64_le()?
+    let plots: u64 = get_small(mut r)?
+    for i in 0u64..plots {
+        let used: u64 = r.u64_le()?
+        if i < s.plots.len() {
+            s.plots[i] = used
+        }
+    }
+    let berths: u64 = get_small(mut r)?
+    for _ in 0u64..berths {
+        let pos: Pos = get_pos(mut r)?
+        let tier: u8 = r.u8()?
+        let piece: u64 = r.u64_le()?
+        let turn: u8 = r.u8()?
+        let corner: Pos = get_pos(mut r)?
+        s.berths.push(Berth { pos, tier, piece, turn, corner, aimed: r.u8()? == 1u8 })
+    }
+    let pieces: u64 = get_small(mut r)?
+    for _ in 0u64..pieces {
+        s.pieces.push(get_piece(mut r, mut fluids)?)
+    }
+    if r.u8()? == 1u8 {
+        let j: Haul = get_haul(mut r)?
+        // It is not loaded now, or not yet. What the move still needs it holds again.
+        s.loose = [(at, false) for at in j.may_hold(s)]
+        j.held.clear()
+        j.resume(s)
+        s.haul = .Some(move j)
+    }
+    // Saves from before moves remembered this end here.
+    if r.remaining() > 0u64 {
+        for at in get_spans(mut r)? {
+            s.loose.push((at, false))
+        }
+    }
+    s.sweep = true
+    .Some(true)
+}
+
+/// Writes the facades of every piece, and what its machines for autocrafting hold and do.
+pub fn Spatial.put_works(s: Spatial) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for p in s.pieces {
+        let c: Crew = p.crew.clone()
+        if c.facades.is_empty() && c.supplies.is_empty() && c.benches.is_empty() && c.cpus.is_empty() {
+            continue
+        }
+        out.push_u64_le(p.id)
+        put_small(mut out, c.facades.len())
+        for (seat, name) in c.facades {
+            put_pos(mut out, seat)
+            put_small(mut out, name.len())
+            for i in 0u64..name.len() {
+                out.push(name.byte(i))
+            }
+        }
+        put_small(mut out, c.supplies.len())
+        for v in c.supplies {
+            put_supply(mut out, v)
+        }
+        put_small(mut out, c.benches.len())
+        for v in c.benches {
+            put_bench(mut out, v)
+        }
+        put_small(mut out, c.cpus.len())
+        for v in c.cpus {
+            put_cpu(mut out, v)
+        }
+    }
+    out
+}
+
+/// Reads that back into the pieces, which have to be there already.
+pub fn Spatial.get_works(mut s: Spatial, data: Vec<u8>) -> Option<bool> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data.view_of())
+    while r.remaining() > 0u64 {
+        let id: u64 = r.u64_le()?
+        let c: Crew = Crew.none()
+        for _ in 0u64..get_small(mut r)? {
+            let seat: Pos = get_pos(mut r)?
+            let len: u64 = get_small(mut r)?
+            let raw: [u8] = r.take(len)?
+            c.facades.push((seat, std.text.from_utf8_lossy(raw)))
+        }
+        for _ in 0u64..get_small(mut r)? {
+            c.supplies.push(get_supply(mut r)?)
+        }
+        for _ in 0u64..get_small(mut r)? {
+            c.benches.push(get_bench(mut r)?)
+        }
+        for _ in 0u64..get_small(mut r)? {
+            c.cpus.push(get_cpu(mut r)?)
+        }
+        let at: u64 = s.piece_at(id)
+        if at != NONE {
+            s.pieces[at].crew.facades = c.facades.clone()
+            s.pieces[at].crew.supplies = c.supplies.clone()
+            s.pieces[at].crew.benches = c.benches.clone()
+            s.pieces[at].crew.cpus = c.cpus.clone()
+        }
+    }
+    .Some(true)
+}

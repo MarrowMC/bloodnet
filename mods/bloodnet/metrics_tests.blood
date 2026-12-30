@@ -1,0 +1,74 @@
+namespace bloodnet
+
+test "a series keeps the newest samples in order" {
+    let s: Series = Series.new(4u64)
+    assert s.last() == 0u64
+    for v in 1u64..=6u64 {
+        s.push(v)
+    }
+    assert s.filled == 4u64
+    assert s.at(0u64) == 3u64
+    assert s.at(3u64) == 6u64
+    assert s.last() == 6u64
+    assert s.sum() == 18u64
+    assert s.peak() == 6u64
+    assert s.to_vec() == [3u64, 4u64, 5u64, 6u64]
+}
+
+test "a meter turns running counts into per-second history" {
+    let l: Ledger = Ledger.new()
+    let m: Meter = Meter.new()
+    l.add(7u64, 30u64)
+    l.used = 12u64
+    m.note_in(7u64, 30u64, 30u64)
+    m.note_flow(30u64)
+    m.note_power(500u64, 200u64)
+    m.roll(l, 9000u64)
+    l.sub(7u64, 10u64)
+    l.used = 11u64
+    m.note_out(7u64, 10u64, 10u64)
+    m.note_void(3u64)
+    m.roll(l, 8000u64)
+    assert m.ins.to_vec() == [30u64, 0u64]
+    assert m.outs.to_vec() == [0u64, 10u64]
+    assert m.fill.to_vec() == [12u64, 11u64]
+    assert m.made.to_vec() == [500u64, 0u64] && m.spent.to_vec() == [200u64, 0u64]
+    assert m.energy.to_vec() == [9000u64, 8000u64]
+    assert m.flow.to_vec() == [30u64, 0u64]
+    assert m.voids.last() == 3u64
+    assert m.inflow(7u64) == 30u64
+    assert m.outflow(7u64) == 10u64
+    assert m.outflow(8u64) == 0u64
+    assert m.items[0u64].stock.to_vec() == [30u64, 20u64]
+    assert m.total_in == 30u64 && m.total_out == 10u64 && m.total_voided == 3u64
+}
+
+test "the event log drops its oldest lines" {
+    let log: EventLog = EventLog.new()
+    for i in 0u64..(EVENT_LOG_LEN + 5u64) {
+        log.push(Event { tick: i, kind: EventKind.Placed, pos: Pos.at(0i32, 0i32, 0i32, 0i32), a: 0u64, b: 0u64, net: i % 2u64 })
+    }
+    assert log.filled == EVENT_LOG_LEN
+    let .Some(oldest) = log.at(0u64) else { assert false; return }
+    assert oldest.tick == 5u64
+    let .Some(newest) = log.at(EVENT_LOG_LEN - 1u64) else { assert false; return }
+    assert newest.tick == EVENT_LOG_LEN + 4u64
+    assert log.at(EVENT_LOG_LEN) is .None
+}
+
+test "items destroyed again and again share one line, and a network's lines can be cut loose" {
+    let log: EventLog = EventLog.new()
+    let at: Pos = Pos.at(0i32, 0i32, 0i32, 0i32)
+    for i in 0u64..50u64 {
+        log.push(Event { tick: i, kind: EventKind.Voided, pos: at, a: 7u64, b: 2u64, net: 1u64 })
+    }
+    log.push(Event { tick: 51u64, kind: EventKind.Voided, pos: at, a: 8u64, b: 2u64, net: 0u64 })
+    log.push(Event { tick: 600u64, kind: EventKind.Voided, pos: at, a: 8u64, b: 2u64, net: 0u64 })
+    assert log.filled == 3u64
+    let .Some(first) = log.at(0u64) else { assert false; return }
+    assert first.b == 100u64
+    log.forget(1u64)
+    let .Some(loose) = log.at(0u64) else { assert false; return }
+    let .Some(kept) = log.at(1u64) else { assert false; return }
+    assert loose.net == NONE && kept.net == 0u64
+}

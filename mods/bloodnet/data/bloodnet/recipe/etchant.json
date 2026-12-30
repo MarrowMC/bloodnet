@@ -1,0 +1,13 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "misc",
+  "ingredients": [
+    "minecraft:water_bucket",
+    "minecraft:gunpowder",
+    "minecraft:redstone"
+  ],
+  "result": {
+    "id": "bloodnet:etchant",
+    "count": 8
+  }
+}

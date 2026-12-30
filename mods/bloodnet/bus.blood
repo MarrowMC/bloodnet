@@ -1,0 +1,383 @@
+namespace bloodnet
+
+/// Filter slots of an Import or Export Bus without cards, and how many each Capacity Card adds.
+pub const BUS_SLOTS: u64 = 18u64
+pub const SLOTS_PER_CARD: u64 = 9u64
+/// The number that stood for the cards among the filter slots of a saved bus, before they moved to
+/// `Node.upgrades`.
+priv const SAVED_CARDS: u8 = 127u8
+
+/// How a bus is getting on, for its screen and the diagnostics.
+@derive(Copy, Eq)
+pub enum BusNote {
+    /// It has not looked yet.
+    Fresh,
+    /// Redstone keeps it from working.
+    Shut,
+    /// Nothing that holds items or fluids stands against it.
+    Alone,
+    /// An Export Bus with an empty filter.
+    Unset,
+    /// The container holds nothing it is set to take.
+    NothingThere,
+    /// What it could take carries data of its own and is left alone.
+    Marked,
+    /// A chest with loot that nobody has opened yet.
+    Sealed,
+    /// The network has none of what it is set to send.
+    NoneInStock,
+    /// The same with a Crafting Card, and nothing makes it; an ingredient is missing; or no crafting
+    /// CPU is free.
+    NoPattern,
+    NoParts,
+    NoCpu,
+    /// It waits for something it ordered.
+    Crafting,
+    /// The network has no room for it.
+    NetworkFull,
+    /// The container has no room for it, or does not take it.
+    Refused,
+    /// The network has not enough energy to move it.
+    Tired,
+    /// It is moving things.
+    Moving,
+}
+
+/// How much a note tells: of several things that hold a bus up, the one with most weight is shown.
+pub fn BusNote.weight(n: BusNote) -> u64 {
+    match n {
+        .Fresh | .Shut => 0u64,
+        .Alone => 1u64,
+        .NothingThere => 2u64,
+        .Marked => 3u64,
+        .Sealed => 3u64,
+        .NoneInStock => 4u64,
+        .Unset => 5u64,
+        .NetworkFull => 6u64,
+        .Refused => 7u64,
+        .NoPattern => 8u64,
+        .NoParts => 9u64,
+        .NoCpu => 10u64,
+        .Tired => 11u64,
+        .Crafting => 12u64,
+        .Moving => 13u64,
+    }
+}
+
+/// Which of its filter slots an Export Bus sends from first.
+@derive(Copy, Eq)
+pub enum Rota {
+    /// Always the first slot, and the next one when that has nothing to send.
+    First,
+    /// The slot after the one it sent from last.
+    Turns,
+    /// Any.
+    Random,
+}
+
+/// What an Import or Export Bus is set to, and how it is getting on.
+pub struct Bus {
+    /// The items and fluids it moves, by slot; 0 is an empty slot. Has no slots on other blocks.
+    pub list: Vec<u64>
+    pub order: Rota
+    /// The slot whose turn it is, when they take turns.
+    pub next: u64
+    /// With a Crafting Card, sends only what it ordered and leaves the stock alone.
+    pub craft_only: bool
+    /// With a Fuzzy Card, what the item in each filter slot stands for. Not saved, like all below.
+    pub near: Vec<Kin>
+    /// True until `near` fits the filter as it is now.
+    pub vague: bool
+    /// How its last turn went, and which item that is about.
+    pub note: BusNote
+    pub item: u64
+    /// The game's number for the block it faces, and what that is called; empty for air.
+    pub faced: u32
+    pub faces: str
+    /// What it moved in its last turn, counted in items.
+    pub moved: u64
+    /// Ticks it rests after a turn without work, and the tick it looks again.
+    pub nap: u64
+    pub wake: u64
+}
+
+/// The settings of a new block of kind `kind`.
+pub fn Bus.new(kind: Kind) -> Bus {
+    Bus {
+        list: if kind.has_filter() { Vec.filled<u64>(BUS_SLOTS, 0u64) } else { Vec.new<u64>() }
+        order: Rota.First
+        next: 0u64
+        craft_only: false
+        near: Vec.new<Kin>()
+        vague: true
+        note: BusNote.Fresh
+        item: 0u64
+        faced: 0u32
+        faces: ""
+        moved: 0u64
+        nap: 0u64
+        wake: 0u64
+    }
+}
+
+/// The orders a player goes through. Their place here is their number in the save.
+pub fn all_rotas() -> Vec<Rota> {
+    [Rota.First, Rota.Turns, Rota.Random]
+}
+
+/// Number of the order in the save.
+pub fn Rota.code(r: Rota) -> u8 {
+    match r {
+        .First => 0u8,
+        .Turns => 1u8,
+        .Random => 2u8,
+    }
+}
+
+/// The order saved as `code`; `First` for a number that is none.
+pub fn Rota.from_code(code: u8) -> Rota {
+    for r in all_rotas() {
+        if r.code() == code {
+            return r
+        }
+    }
+    Rota.First
+}
+
+/// The word on its button.
+pub fn Rota.word(r: Rota) -> str {
+    match r {
+        .First => "In order",
+        .Turns => "In turn",
+        .Random => "Random",
+    }
+}
+
+/// The same in a sentence, for the button's tip.
+pub fn Rota.text(r: Rota) -> str {
+    match r {
+        .First => "Starts with the first filter slot each time",
+        .Turns => "Goes on with the next filter slot each time",
+        .Random => "Picks a filter slot at random each time",
+    }
+}
+
+/// True for the Import and the Export Bus.
+pub fn Kind.is_bus(k: Kind) -> bool {
+    k is .Intake | .Outlet
+}
+
+/// True for the blocks and parts with filter slots. Those of an Interface say what it keeps in stock.
+pub fn Kind.has_filter(k: Kind) -> bool {
+    k.is_bus() || k == Kind.StorageBus || k.is_interface()
+}
+
+/// Items a bus with `quick` Acceleration Cards moves in one turn. An eighth of a bucket of fluid
+/// counts as one item.
+pub fn bus_step(quick: u64) -> u64 {
+    match quick {
+        0u64 => 1u64,
+        1u64 => 8u64,
+        2u64 => 32u64,
+        3u64 => 64u64,
+        _ => 96u64,
+    }
+}
+
+/// The most items this bus moves in a second.
+pub fn Node.bus_rate(n: Node, t: Tuning) -> u64 {
+    bus_step(n.upgrades.count(Upgrade.Speed)) * TICKS_PER_SECOND / t.bus_every()
+}
+
+/// Gives the bus `slots` filter slots. What was in slots that go away moves into empty ones, as far
+/// as there are any.
+pub fn Bus.resize(mut b: Bus, slots: u64) {
+    let was: Vec<u64> = b.list.clone()
+    b.list = Vec.filled<u64>(slots, 0u64)
+    for i in 0u64..was.len() {
+        if i < slots {
+            b.list[i] = was[i]
+        } else {
+            let _: u64 = b.set(NONE, was[i])
+        }
+    }
+}
+
+/// True when no filter slot is set. An Import Bus then takes everything, an Export Bus nothing.
+pub fn Bus.is_open(b: Bus) -> bool {
+    b.first() == 0u64
+}
+
+/// The item in the first filter slot that is in use, or 0.
+pub fn Bus.first(b: Bus) -> u64 {
+    for item in b.list {
+        if item != 0u64 {
+            return item
+        }
+    }
+    0u64
+}
+
+/// The filter slots in use, in the order an Export Bus serves them in its turn at `tick`. Each of them is there
+/// once.
+pub fn Bus.queue(b: Bus, tick: u64) -> Vec<u64> {
+    let used: Vec<u64> = [i for i in 0u64..b.list.len() if b.list[i] != 0u64]
+    match b.order {
+        .First => used,
+        .Turns => {
+            let out: Vec<u64> = [i for i in used if i >= b.next]
+            for i in used {
+                if i < b.next {
+                    out.push(i)
+                }
+            }
+            out
+        }
+        .Random => {
+            shuffle(mut used, tick)
+            used
+        }
+    }
+}
+
+/// Puts `xs` into another order, which only depends on `seed`.
+priv fn shuffle(mut xs: Vec<u64>, seed: u64) {
+    let n: u64 = seed
+    for done in 0u64..xs.len() {
+        n = (n ^ (n >> 31u64) ^ (done + 1u64)).wrapping_mul(0x9E3779B97F4A7C15u64)
+        let last: u64 = xs.len() - 1u64 - done
+        let pick: u64 = (n >> 33u64) % (last + 1u64)
+        if pick != last {
+            xs.swap(pick, last)
+        }
+    }
+}
+
+/// True when `item` is in one of the filter slots.
+pub fn Bus.lists(b: Bus, item: u64) -> bool {
+    if item == 0u64 {
+        return false
+    }
+    for listed in b.list {
+        if listed == item {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `item` is in one of the filter slots, or one of them stands for it with a Fuzzy Card.
+pub fn Bus.covers(b: Bus, s: Specials, item: u64) -> bool {
+    if b.lists(item) {
+        return true
+    }
+    for k in b.near {
+        if s.covers(k, item) {
+            return true
+        }
+    }
+    false
+}
+
+/// Works out what a Fuzzy Card adds to the filter. Returns false while the game's lists, which it
+/// takes for that, are not there yet.
+pub fn Node.refine(mut n: Node, c: Catalog, s: Specials) -> bool {
+    let fuzzy: bool = n.upgrades.has(Upgrade.Fuzzy) && !n.bus.is_open()
+    if fuzzy && !c.ready() {
+        return false
+    }
+    n.bus.near = if fuzzy {
+        [s.kin(c, [item], n.wear) for item in n.bus.list]
+    } else {
+        Vec.new<Kin>()
+    }
+    n.bus.vague = false
+    true
+}
+
+/// True when this Export Bus sends only what it ordered.
+pub fn Node.crafts_only(n: Node) -> bool {
+    n.bus.craft_only && n.upgrades.has(Upgrade.Crafting)
+}
+
+/// True when this Import Bus is set to take `item`. An Inverter Card turns its filter around.
+pub fn Node.wants(n: Node, s: Specials, item: u64) -> bool {
+    n.bus.is_open() || n.bus.covers(s, item) != n.upgrades.has(Upgrade.Inverter)
+}
+
+/// Puts `item` into filter slot `slot`, or into the first empty one when that slot is taken or
+/// there is no such slot. Returns the slot it is in now, or `NONE` when all are taken. An item
+/// that is already listed stays where it is.
+pub fn Bus.set(mut b: Bus, slot: u64, item: u64) -> u64 {
+    if item == 0u64 {
+        return NONE
+    }
+    let free: u64 = NONE
+    for i in 0u64..b.list.len() {
+        if b.list[i] == item {
+            return i
+        }
+        if b.list[i] == 0u64 && (free == NONE || i == slot) {
+            free = i
+        }
+    }
+    if free != NONE {
+        b.list[free] = item
+        b.stir()
+    }
+    free
+}
+
+/// Empties filter slot `slot`. Returns true when something was in it.
+pub fn Bus.clear(mut b: Bus, slot: u64) -> bool {
+    if slot >= b.list.len() || b.list[slot] == 0u64 {
+        return false
+    }
+    b.list[slot] = 0u64
+    b.stir()
+    true
+}
+
+/// Wakes a resting bus: what it is set to has changed.
+pub fn Bus.stir(mut b: Bus) {
+    b.nap = 0u64
+    b.wake = 0u64
+    b.vague = true
+}
+
+/// The filter as it goes into the save: one byte for each slot in use with its number, and 128
+/// added for a fluid, each followed by what is in it.
+pub fn Bus.encode(b: Bus, fluids: Map<u64, bool>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in 0u64..b.list.len() {
+        let item: u64 = b.list[i]
+        if item != 0u64 {
+            out.push(i.to_u8() | (if fluids.contains(item) { 128u8 } else { 0u8 }))
+            out.push_u64_le(item)
+        }
+    }
+    out
+}
+
+/// Reads back what `Bus.encode` wrote, and notes its fluids in `fluids`. An older save has the bus's
+/// cards in front of the filter, as they decide how many slots there are.
+pub fn Node.decode_bus(mut n: Node, data: [u8], mut fluids: Map<u64, bool>) -> Option<bool> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    while r.remaining() > 0u64 {
+        let head: u8 = r.u8()?
+        let item: u64 = r.u64_le()?
+        if head == SAVED_CARDS {
+            n.restore_cards(Upgrade.Speed, item & 255u64)
+            n.restore_cards(Upgrade.Capacity, (item >> 8u64) & 255u64)
+            continue
+        }
+        let slot: u64 = (head & 127u8).to_u64()
+        if slot < n.bus.list.len() {
+            n.bus.list[slot] = item
+        }
+        if (head & 128u8) != 0u8 {
+            fluids.insert(item, true)
+        }
+    }
+    .Some(true)
+}

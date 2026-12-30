@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "IGI",
+    "FTF",
+    "III"
+  ],
+  "key": {
+    "I": "minecraft:iron_ingot",
+    "G": "minecraft:glass_pane",
+    "F": "bloodnet:filament",
+    "T": "minecraft:cartography_table"
+  },
+  "result": {
+    "id": "bloodnet:mask_writer",
+    "count": 1
+  }
+}

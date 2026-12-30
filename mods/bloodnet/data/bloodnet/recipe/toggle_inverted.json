@@ -1,0 +1,12 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "misc",
+  "ingredients": [
+    "bloodnet:toggle",
+    "minecraft:redstone_torch"
+  ],
+  "result": {
+    "id": "bloodnet:toggle_inverted",
+    "count": 1
+  }
+}

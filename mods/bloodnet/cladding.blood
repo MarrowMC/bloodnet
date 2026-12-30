@@ -1,0 +1,83 @@
+namespace bloodnet
+
+// Tells the game what the facades in the world look like. The carapace has its plates in three
+// forms with a number for each face, see `tools/art/facades.py`: whole, with a wide hole, and with a
+// slim one. The one that fits gets the texture of the facade's block; the rest stay unseen.
+
+/// What the game was told so far.
+pub struct Cladding {
+    /// The cables it knows of, and for each a number that stands for all of its looks.
+    pub cables: Vec<Pos>
+    pub told: Map<Pos, u64>
+    /// `Facades.version` and the dimension this was for. The game forgets with the dimension.
+    pub version: u64
+    pub dim: i32
+}
+
+pub fn Cladding.new() -> Cladding {
+    Cladding { cables: Vec.new<Pos>(), told: Map.new<Pos, u64>(), version: 0u64, dim: 0i32 }
+}
+
+/// The number in the model of the plate on `face`, in front of `part` if there is one.
+pub fn plate_number(face: u8, part: Option<Kind>) -> u8 {
+    match part {
+        .None => face,
+        // A tunnel, a Provider and an Interface are as wide as a screen.
+        .Some(kind) => face + (if kind.is_screen() || kind is .Tunnel | .FlatProvider | .FlatInterface { 6u8 } else { 12u8 }),
+    }
+}
+
+/// Tells the game about every facade that is new, changed or gone in the dimension `dim`.
+pub fn Live.clad(mut live: Live, dim: i32) needs { marrow.Gpu } {
+    if live.cladding.version == live.grid.facades.version && live.cladding.dim == dim {
+        return
+    }
+    if live.cladding.dim != dim {
+        live.cladding = Cladding.new()
+        live.cladding.dim = dim
+    }
+    live.cladding.version = live.grid.facades.version
+    let hashes: Vec<u64> = [marrow.channel_hash(name) for name in live.grid.facades.names]
+    let cables: Vec<Pos> = Vec.new<Pos>()
+    let told: Map<Pos, u64> = Map.new<Pos, u64>()
+    for at in 0u64..live.grid.graph.nodes.len() {
+        let covers: u8 = live.grid.graph.nodes[at].covers
+        let pos: Pos = live.grid.graph.nodes[at].pos
+        if covers == 0u8 || pos.dim != dim {
+            continue
+        }
+        let open: u8 = live.grid.graph.open_parts(at)
+        let slots: Vec<marrow.BlockMaterialSlot> = Vec.new<marrow.BlockMaterialSlot>()
+        let sum: u64 = 0u64
+        for face in 0u8..6u8 {
+            let bit: u8 = 1u8 << face
+            if (covers & bit) == 0u8 {
+                continue
+            }
+            let part: Option<Kind> = if (open & bit) != 0u8 { .Some(live.grid.graph.nodes[live.grid.graph.part_on(at, face)].kind) } else { .None }
+            let look: u64 = live.grid.facades.on.lookup(pos.on(face)) ?? 0u64
+            let number: u8 = plate_number(face, part)
+            slots.push(marrow.BlockMaterialSlot {
+                target_sprite_hash: 0u64, material_hash: hashes[look], material_state_id: 0u32,
+                match_kind: marrow.MAT_MATCH_TINT_INDEX, match_arg: number, source_face: marrow.MAT_FACE_AUTO, pad: 0u8,
+            })
+            // Whatever this wraps to: it only has to differ when something does.
+            sum = (sum ^ ((look + 1u64) * 32u64 + number.to_u64())).rotate_left(11u64) ^ face.to_u64()
+        }
+        if live.cladding.told.lookup(pos) != .Some(sum) {
+            if !marrow.Gpu.set_block_materials(pos.dim, pos.x, pos.y, pos.z, slots, marrow.BLOCK_MAT_FLAG_ALLOW_TRANSLUCENT) {
+                // Not taken: try again with the next change.
+                continue
+            }
+        }
+        cables.push(pos)
+        told.insert(pos, sum)
+    }
+    for pos in live.cladding.cables {
+        if !told.contains(pos) {
+            let _: bool = marrow.Gpu.set_block_materials(pos.dim, pos.x, pos.y, pos.z, [], 0u32)
+        }
+    }
+    live.cladding.cables = move cables
+    live.cladding.told = move told
+}

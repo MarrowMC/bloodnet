@@ -1,0 +1,284 @@
+namespace bloodnet
+
+priv const AS_LOG: u64 = 201u64
+priv const AS_BIRCH: u64 = 202u64
+priv const AS_COAL: u64 = 203u64
+priv const AS_TORCH: u64 = 204u64
+priv const AS_FULL: u64 = 205u64
+priv const AS_EMPTY: u64 = 206u64
+/// Where the work done stands in the saved record of an Assembler: after two places and the pattern.
+priv const AS_WORK_AT: u64 = 2u64 * 17u64 + 8u64
+
+/// A network with power and one Assembler, two blocks from its Controller.
+priv fn as_grid() -> Grid {
+    let g: Grid = Grid.unmetered()
+    assert g.place(cw(0i32, 0i32, 0i32), Kind.Heart) && g.place(cw(1i32, 0i32, 0i32), Kind.Vein) && g.place(cw(2i32, 0i32, 0i32), Kind.Workcell)
+    g
+}
+
+/// Torches from coal over a log. A birch log will do too.
+priv fn as_torches(mut g: Grid) -> u64 {
+    let slots: Vec<Stack> = [Stack { item: 0u64, count: 0u64 }, Stack { item: AS_COAL, count: 1u64 }, Stack { item: 0u64, count: 0u64 }, Stack { item: 0u64, count: 0u64 }, Stack { item: AS_LOG, count: 1u64 }]
+    g.crafts.book.write(Pattern {
+        id: 0u64, kind: PatternKind.Crafting, slots, swaps: true
+        inputs: [Line { item: AS_COAL, count: 1u64, others: Vec.new<u64>() }, Line { item: AS_LOG, count: 1u64, others: [AS_BIRCH] }]
+        outputs: [Stack { item: AS_TORCH, count: 4u64 }]
+    })
+}
+
+priv fn as_run(mut g: Grid, ticks: u64) {
+    for _ in 0u64..ticks {
+        g.begin_tick()
+        g.run_benches()
+    }
+}
+
+test "an Assembler with a pattern of its own takes what fits its squares and crafts" {
+    let g: Grid = as_grid()
+    // Without a pattern it takes nothing.
+    assert g.lay_in(0u64, AS_COAL, 5u64, false) == 0u64
+    g.crafts.benches[0u64].card = as_torches(mut g)
+    assert g.lay_in(0u64, AS_TORCH, 5u64, false) == 0u64
+    assert g.lay_in(0u64, AS_COAL, 5u64, true) == 1u64 && g.crafts.benches[0u64].squares[1u64] == 0u64
+    assert g.lay_in(0u64, AS_COAL, 5u64, false) == 1u64 && g.lay_in(0u64, AS_COAL, 5u64, false) == 0u64
+    as_run(mut g, 20u64)
+    assert g.crafts.benches[0u64].work == 0u64
+    assert g.lay_in(0u64, AS_BIRCH, 5u64, false) == 1u64 && g.crafts.benches[0u64].squares[4u64] == AS_BIRCH
+    as_run(mut g, 9u64)
+    assert g.crafts.benches[0u64].out.is_empty() && g.crafts.benches[0u64].work == 9u64
+    as_run(mut g, 1u64)
+    assert g.crafts.benches[0u64].out == [Stack { item: AS_TORCH, count: 4u64 }] && g.crafts.benches[0u64].squares == [0u64; 9]
+    // The next craft waits until the result is gone.
+    assert g.lay_in(0u64, AS_COAL, 1u64, false) == 1u64 && g.lay_in(0u64, AS_LOG, 1u64, false) == 1u64
+    as_run(mut g, 20u64)
+    assert g.crafts.benches[0u64].work == 0u64
+    assert g.crafts.benches[0u64].take_made(AS_TORCH, 3u64) == 3u64
+    as_run(mut g, 20u64)
+    assert g.crafts.benches[0u64].work == 0u64
+    assert g.crafts.benches[0u64].take_made(AS_TORCH, 3u64) == 1u64 && g.crafts.benches[0u64].out.is_empty()
+    as_run(mut g, 10u64)
+    assert g.crafts.benches[0u64].out == [Stack { item: AS_TORCH, count: 4u64 }]
+}
+
+test "an Assembler puts out what its pattern has no use for, and keeps what the next craft needs" {
+    let g: Grid = as_grid()
+    // A full bucket makes a torch and leaves an empty one, which this pattern asks for as well.
+    let slots: Vec<Stack> = [Stack { item: AS_FULL, count: 1u64 }, Stack { item: AS_EMPTY, count: 1u64 }]
+    let card: u64 = g.crafts.book.write(Pattern { id: 0u64, kind: PatternKind.Crafting, slots: slots.clone(), swaps: false, inputs: lines_of(slots, []), outputs: [Stack { item: AS_TORCH, count: 1u64 }, Stack { item: AS_EMPTY, count: 2u64 }] })
+    g.crafts.benches[0u64].card = card
+    assert g.lay_in(0u64, AS_FULL, 1u64, false) == 1u64 && g.lay_in(0u64, AS_EMPTY, 1u64, false) == 1u64
+    as_run(mut g, 10u64)
+    assert g.crafts.benches[0u64].squares[1u64] == AS_EMPTY && g.crafts.benches[0u64].squares[0u64] == 0u64
+    assert g.crafts.benches[0u64].out == [Stack { item: AS_TORCH, count: 1u64 }, Stack { item: AS_EMPTY, count: 1u64 }]
+    // Another pattern: the empty bucket has to go before anything else is done.
+    g.crafts.benches[0u64].out.clear()
+    g.crafts.benches[0u64].card = as_torches(mut g)
+    as_run(mut g, 1u64)
+    assert g.crafts.benches[0u64].out == [Stack { item: AS_EMPTY, count: 1u64 }] && g.crafts.benches[0u64].squares == [0u64; 9]
+    // Without any pattern everything goes.
+    g.crafts.benches[0u64].out.clear()
+    assert g.lay_in(0u64, AS_COAL, 1u64, false) == 1u64
+    g.crafts.benches[0u64].card = 0u64
+    as_run(mut g, 1u64)
+    assert g.crafts.benches[0u64].out == [Stack { item: AS_COAL, count: 1u64 }]
+}
+
+test "an Assembler with a pattern of its own takes no work from a Provider" {
+    let g: Grid = ct_grid()
+    let f: CtFurnace = CtFurnace { inside: Bag.new() }
+    let b: u64 = g.crafts.bench_of.lookup(cw(1i32, 2i32, 0i32)) ?? NONE
+    g.crafts.benches[b].card = as_torches(mut g)
+    let log: u64 = g.crafts.book.all[0u64].slots[0u64].item
+    let plank: u64 = g.crafts.book.all[0u64].outputs[0u64].item
+    assert g.store(ct_state(g), log, 1u64).stored == 1u64
+    assert g.start_job(0u64, ct_plan(g, plank, 4u64)) is .None
+    ct_run(mut g, mut f, 30u64)
+    assert ct_count(g, plank) == 0u64 && g.crafts.benches[b].pattern == 0u64
+    // Nor while things of its own are left in it.
+    g.crafts.benches[b].card = 0u64
+    g.crafts.benches[b].out.push(Stack { item: AS_TORCH, count: 1u64 })
+    ct_run(mut g, mut f, 30u64)
+    assert ct_count(g, plank) == 0u64
+    g.crafts.benches[b].out.clear()
+    ct_run(mut g, mut f, 12u64)
+    assert ct_count(g, plank) == 4u64
+}
+
+test "hoppers fill an Assembler with a pattern and take out only what it made" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let g: Grid = as_grid()
+    let at: Pos = cw(2i32, 0i32, 0i32)
+    let (put, pull): (u8, u8) = (marrow.PORT_IO_OP_INSERT, marrow.PORT_IO_OP_EXTRACT)
+    assert n_move(s, mut g, put, at, FACE_UP, AS_COAL, 0u32, 64i64, false) == 0i64
+    g.crafts.benches[0u64].card = as_torches(mut g)
+    assert n_move(s, mut g, put, at, FACE_UP, AS_COAL, 0u32, 64i64, true) == 1i64 && g.crafts.benches[0u64].squares[1u64] == 0u64
+    assert n_move(s, mut g, put, at, FACE_UP, AS_COAL, 0u32, 64i64, false) == 1i64
+    assert n_move(s, mut g, pull, at, FACE_DOWN, AS_COAL, 0u32, 1i64, false) == 0i64
+    assert n_move(s, mut g, put, at, FACE_WEST, AS_LOG, 0u32, 1i64, false) == 1i64
+    as_run(mut g, 10u64)
+    let seen: Vec<marrow.PortSlotView> = n_look(s, mut g, at, FACE_DOWN)
+    assert seen.len() == GRID_SLOTS + 1u64 && seen[1u64].amount == 0i64
+    assert seen[BENCH_MADE].resource_hash == AS_TORCH && seen[BENCH_MADE].amount == 4i64
+    assert n_move(s, mut g, pull, at, FACE_DOWN, AS_TORCH, 0u32, 3i64, true) == 3i64
+    assert n_move(s, mut g, pull, at, FACE_DOWN, AS_TORCH, 0u32, 3i64, false) == 3i64
+    assert n_move(s, mut g, pull, at, FACE_DOWN, AS_TORCH, 0u32, 3i64, false) == 1i64 && g.crafts.benches[0u64].out.is_empty()
+}
+
+test "what an Assembler has of its own is saved, and dropped when it is taken away" {
+    let g: Grid = as_grid()
+    assert g.place(cw(3i32, 0i32, 0i32), Kind.Workcell)
+    let card: u64 = as_torches(mut g)
+    g.crafts.benches[0u64].card = card
+    assert g.lay_in(0u64, AS_COAL, 1u64, false) == 1u64 && g.lay_in(0u64, AS_BIRCH, 1u64, false) == 1u64
+    as_run(mut g, 4u64)
+    g.crafts.benches[1u64].out.push(Stack { item: AS_EMPTY, count: 3u64 })
+    let bytes: Vec<u8> = g.encode()
+    let .Some(h) = Grid.decode(bytes.view_of()) else { assert false; return }
+    let b: u64 = h.crafts.bench_of.lookup(cw(2i32, 0i32, 0i32)) ?? NONE
+    assert h.crafts.benches[b].card == card && h.crafts.benches[b].work == 4u64
+    assert h.crafts.benches[b].squares[1u64] == AS_COAL && h.crafts.benches[b].squares[4u64] == AS_BIRCH
+    let c: u64 = h.crafts.bench_of.lookup(cw(3i32, 0i32, 0i32)) ?? NONE
+    assert h.crafts.benches[c].out == [Stack { item: AS_EMPTY, count: 3u64 }] && h.crafts.benches[c].card == 0u64 && h.crafts.benches[c].work == 0u64
+    assert h.remove(cw(2i32, 0i32, 0i32)) is .Some(_) && h.remove(cw(3i32, 0i32, 0i32)) is .Some(_)
+    assert h.crafts.loose.len() == 1u64 && h.crafts.loose[0u64].pattern == card
+    let all: Bag = Bag.new()
+    for st in h.crafts.spill {
+        all.add(st.item, st.count)
+    }
+    assert all.count(AS_COAL) == 1u64 && all.count(AS_BIRCH) == 1u64 && all.count(AS_EMPTY) == 3u64 && all.total() == 5u64
+}
+
+/// A network that pays for what it uses, with `energy` thousandths of a BU, and in its Assembler all it
+/// takes for one craft.
+priv fn as_paid(energy: u64) -> Grid {
+    let g: Grid = as_grid()
+    g.free_power = false
+    g.graph.nets[0u64].powered = true
+    g.states[g.home_of(cw(2i32, 0i32, 0i32))].energy = energy
+    g.crafts.benches[0u64].card = as_torches(mut g)
+    as_fill(mut g)
+    g
+}
+
+priv fn as_fill(mut g: Grid) {
+    g.crafts.benches[0u64].out.clear()
+    assert g.lay_in(0u64, AS_COAL, 1u64, false) == 1u64 && g.lay_in(0u64, AS_LOG, 1u64, false) == 1u64
+}
+
+/// Ticks until the Assembler has made something, `most_ticks` at the most. Nothing else uses energy.
+priv fn as_work(mut g: Grid, most_ticks: u64) -> u64 {
+    for n in 0u64..most_ticks {
+        if !g.crafts.benches[0u64].out.is_empty() {
+            return n
+        }
+        g.run_benches()
+    }
+    most_ticks
+}
+
+test "the energy for a craft is spread evenly over its ticks, and without it an Assembler stands still" {
+    for (cards, ticks, energy) in [(0u64, 10u64, 100000u64), (1u64, 8u64, 125000u64), (2u64, 6u64, 166666u64), (3u64, 5u64, 200000u64), (4u64, 4u64, 250000u64), (5u64, 2u64, 500000u64)] {
+        let g: Grid = as_paid(energy + 7u64)
+        let s: u64 = g.home_of(cw(2i32, 0i32, 0i32))
+        g.graph.nodes[g.graph.find(cw(2i32, 0i32, 0i32)) ?? NONE].set_cards(Upgrade.Speed, cards)
+        for n in 0u64..ticks {
+            assert g.crafts.benches[0u64].out.is_empty() && g.crafts.benches[0u64].work == n
+            let before: u64 = g.states[s].energy
+            g.run_benches()
+            let paid: u64 = before - g.states[s].energy
+            assert paid == energy / ticks || paid == energy / ticks + 1u64
+        }
+        assert g.crafts.benches[0u64].out.len() == 1u64 && g.crafts.benches[0u64].work == 0u64 && g.states[s].energy == 7u64
+        // The next one gets as far as the energy lasts, and nobody takes the rest of it.
+        as_fill(mut g)
+        let part: u64 = energy / ticks
+        g.states[s].energy = part + 1u64 + part / 2u64
+        assert as_work(mut g, 50u64) == 50u64
+        assert g.crafts.benches[0u64].work == 1u64 && g.states[s].energy >= part / 2u64
+        g.states[s].energy = energy
+        assert as_work(mut g, 50u64) == ticks - 1u64
+    }
+}
+
+test "the setting for an Assembler says its ticks without cards, those with cards follow, and the energy stays" {
+    let n: Node = Node.new(cw(0i32, 0i32, 0i32), Kind.Workcell)
+    let pace: Vec<u64> = [10u64, 8u64, 6u64, 5u64, 4u64, 2u64]
+    for (set, ticks) in [(20000u64, [20u64, 16u64, 12u64, 10u64, 8u64, 4u64]), (5000u64, [5u64, 4u64, 3u64, 3u64, 2u64, 1u64]), (1000u64, [1u64, 1u64, 1u64, 1u64, 1u64, 1u64]), (1200000u64, [1200u64, 960u64, 720u64, 600u64, 480u64, 240u64])] {
+        let t: Tuning = Tuning { bench: set, ..Tuning.usual() }
+        for cards in 0u64..6u64 {
+            n.set_cards(Upgrade.Speed, cards)
+            assert n.bench_ticks(t) == ticks[cards] && n.bench_energy(t) == 1000u64 * MILLI / pace[cards]
+            assert n.bench_energy(Tuning { usage: 3000u64, ..t }) == 3u64 * n.bench_energy(t)
+        }
+    }
+    // Quick as it is set, it still pays for all of a craft.
+    let g: Grid = as_paid(1000u64 * MILLI)
+    g.graph.tuning.bench = 1000u64
+    assert as_work(mut g, 50u64) == 1u64 && g.states[g.home_of(cw(2i32, 0i32, 0i32))].energy == 900u64 * MILLI
+}
+
+test "cards put in or taken out during a craft count from the next tick on" {
+    let g: Grid = as_paid(5000u64 * MILLI)
+    let node: u64 = g.graph.find(cw(2i32, 0i32, 0i32)) ?? NONE
+    // Nine of ten ticks are done. With five cards it takes only two, and the last is still to do.
+    assert as_work(mut g, 9u64) == 9u64 && g.crafts.benches[0u64].work == 9u64
+    g.graph.nodes[node].set_cards(Upgrade.Speed, 5u64)
+    assert g.crafts.benches[0u64].out.is_empty() && as_work(mut g, 50u64) == 1u64
+    as_fill(mut g)
+    assert as_work(mut g, 1u64) == 1u64 && g.crafts.benches[0u64].work == 1u64
+    g.graph.nodes[node].set_cards(Upgrade.Speed, 0u64)
+    assert as_work(mut g, 50u64) == 9u64
+}
+
+test "a craft from an older save begins again, and nothing of it is lost or doubled" {
+    // Those saves counted the work of one craft up to a hundred, or more if it was set to take longer.
+    for work in [0u64, 9u64, 30u64, 99u64, 11990u64] {
+        let g: Grid = as_grid()
+        assert g.place(cw(3i32, 0i32, 0i32), Kind.Workcell) && g.place(cw(4i32, 0i32, 0i32), Kind.Provider)
+        let card: u64 = as_torches(mut g)
+        let mine: Assembler = Assembler.new(cw(2i32, 0i32, 0i32))
+        mine.card = card
+        mine.squares[1u64] = AS_COAL
+        mine.squares[4u64] = AS_BIRCH
+        let given: Assembler = Assembler.new(cw(3i32, 0i32, 0i32))
+        given.pattern = card
+        given.giver = cw(4i32, 0i32, 0i32)
+        given.batch = [Stack { item: AS_COAL, count: 1u64 }, Stack { item: AS_LOG, count: 1u64 }]
+        let read: Vec<Assembler> = Vec.new<Assembler>()
+        for b in [mine.clone(), given.clone()] {
+            let bytes: Vec<u8> = Vec.new<u8>()
+            put_bench(mut bytes, b)
+            // The work as it was written then.
+            let code: Vec<u8> = Vec.new<u8>()
+            code.push_u64_le(work | (if b.card != 0u64 { 1u64 << 63u64 } else { 0u64 }))
+            for i in 0u64..8u64 {
+                bytes[AS_WORK_AT + i] = code[i]
+            }
+            let r: std.bytes.Reader = std.bytes.Reader.new(bytes.view_of())
+            let .Some(back) = get_bench(mut r) else { assert false; return }
+            assert back.work == 0u64 && back.batch == b.batch && back.squares == b.squares && back.card == b.card && back.pattern == b.pattern
+            read.push(back)
+        }
+        g.crafts.benches[g.crafts.bench_of.lookup(cw(2i32, 0i32, 0i32)) ?? NONE] = read[0u64].clone()
+        g.crafts.benches[g.crafts.bench_of.lookup(cw(3i32, 0i32, 0i32)) ?? NONE] = read[1u64].clone()
+        as_run(mut g, 9u64)
+        let s: u64 = g.crafts.supply_of.lookup(cw(4i32, 0i32, 0i32)) ?? NONE
+        assert g.crafts.benches[0u64].out.is_empty() && g.crafts.supplies[s].back.is_empty()
+        as_run(mut g, 30u64)
+        assert g.crafts.benches[0u64].out == [Stack { item: AS_TORCH, count: 4u64 }] && g.crafts.benches[0u64].squares == [0u64; 9]
+        assert g.crafts.supplies[s].back.count(AS_TORCH) == 4u64 && g.crafts.supplies[s].back.total() == 4u64
+        assert g.crafts.benches[1u64].is_free() && g.crafts.benches[1u64].batch.is_empty() && g.crafts.spill.is_empty()
+    }
+}
+
+test "the tip for Acceleration Cards names the ticks and the energy of one craft" {
+    let n: Node = Node.new(cw(0i32, 0i32, 0i32), Kind.Workcell)
+    let t: Tuning = Tuning.usual()
+    n.set_cards(Upgrade.Speed, 2u64)
+    assert n.card_effect(t, Upgrade.Speed) == "One craft takes 6 ticks and 166.7 BU"
+    n.set_cards(Upgrade.Speed, 5u64)
+    assert n.card_effect(t, Upgrade.Speed) == "One craft takes 2 ticks and 500 BU"
+    t.bench = 1000u64
+    assert n.card_effect(t, Upgrade.Speed) == "One craft takes 1 tick and 500 BU"
+}

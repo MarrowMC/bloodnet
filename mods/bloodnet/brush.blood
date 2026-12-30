@@ -1,0 +1,343 @@
+namespace bloodnet
+
+// What the overlay is drawn with: lines, boxes and arrows that are gathered for a frame and go to
+// the graphics card together. Everything is drawn twice, through walls and in plain sight, so that
+// the two can differ.
+
+/// The most corners drawn in one frame.
+priv const CORNERS_MAX: u64 = 60000u64
+/// What is less opaque than this cannot be seen and is left out.
+priv const FAINTEST: u32 = 10u32
+/// The nearest something may be drawn to the eye.
+priv const NEAR_PLANE: f32 = 0.08f32
+/// How far a line stands in front of what it lies on, in blocks.
+priv const LINE_LIFT: f32 = 0.02f32
+
+/// Where the player's eye is, in blocks from the root, and what it sees.
+@derive(Copy)
+pub struct Eye {
+    pub at: Point
+    /// Which way it looks, and what is right and up from there.
+    pub ahead: Point
+    pub right: Point
+    pub up: Point
+    /// How far one can see to the side and up, in blocks, at a distance of one block.
+    pub wide: f32
+    pub high: f32
+    /// Half a pixel, in blocks, at a distance of one block. A pixel here is one of a screen 360 high,
+    /// so that lines are as thick on every screen.
+    pub pixel: f32
+}
+
+@inline
+priv fn dot(a: Point, b: Point) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+/// A point seen from the eye.
+@inline
+pub fn Eye.see(e: Eye, p: Point) -> Point {
+    Point { x: p.x - e.at.x, y: p.y - e.at.y, z: p.z - e.at.z }
+}
+
+/// How far a point is from the eye.
+pub fn Eye.far(e: Eye, p: Point) -> f32 {
+    let s: Point = e.see(p)
+    std.f32.sqrt(dot(s, s))
+}
+
+/// How far the nearest point of a box or of a line along an axis is from the eye.
+pub fn Eye.far_box(e: Eye, a: Point, b: Point) -> f32 {
+    e.far(Point { x: into(e.at.x, a.x, b.x), y: into(e.at.y, a.y, b.y), z: into(e.at.z, a.z, b.z) })
+}
+
+/// Whether some of the box from `lo` to `hi` may be on the screen.
+pub fn Eye.sees(e: Eye, lo: Point, hi: Point) -> bool {
+    let a: Point = e.see(lo)
+    let b: Point = e.see(hi)
+    let c: Point = mix(a, b, 0.5f32)
+    let h: Point = Point { x: (b.x - a.x).abs() * 0.5f32 + 0.1f32, y: (b.y - a.y).abs() * 0.5f32 + 0.1f32, z: (b.z - a.z).abs() * 0.5f32 + 0.1f32 }
+    let z: f32 = dot(c, e.ahead) + spread(h, e.ahead)
+    z > 0.0f32 && dot(c, e.right).abs() - spread(h, e.right) <= z * e.wide && dot(c, e.up).abs() - spread(h, e.up) <= z * e.high
+}
+
+/// How far a box with the half size `h` reaches from its middle in the direction `d`.
+@inline
+priv fn spread(h: Point, d: Point) -> f32 {
+    h.x * d.x.abs() + h.y * d.y.abs() + h.z * d.z.abs()
+}
+
+/// `v`, moved into the span from `a` to `b` in either order.
+pub fn into(v: f32, a: f32, b: f32) -> f32 {
+    let (lo, hi): (f32, f32) = if a < b { (a, b) } else { (b, a) }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline
+pub fn mix(a: Point, b: Point, t: f32) -> Point {
+    Point { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t }
+}
+
+/// How strongly something `far` blocks away is drawn: near things are clearer than far ones.
+pub fn fade_far(far: f32) -> f32 {
+    if far <= 8.0f32 {
+        1.0f32
+    } else if far >= 56.0f32 {
+        0.4f32
+    } else {
+        1.0f32 - 0.6f32 * (far - 8.0f32) / 48.0f32
+    }
+}
+
+/// A colour with its opacity turned down to `k` of what it is.
+pub fn dimmed(rgba: u32, k: f32) -> u32 {
+    faded(rgba, ((rgba & 0xFFu32).to_f32() * k + 0.5f32).to_u32())
+}
+
+@inline
+priv fn seen(rgba: u32) -> bool {
+    (rgba & 0xFFu32) >= FAINTEST
+}
+
+/// A colour with its bytes the way the graphics card wants them.
+priv fn line_color(rgba: u32) -> u32 {
+    ((rgba & 0xFFu32) << 24u32) | ((rgba & 0xFF00u32) << 8u32) | ((rgba >> 8u32) & 0xFF00u32) | (rgba >> 24u32)
+}
+
+/// Shapes gathered for one call to the graphics card.
+pub struct Brush {
+    verts: Vec<u8>
+    count: u64
+}
+
+/// A corner: its place, two numbers the material does not use, and its colour.
+@inline
+priv fn Brush.corner(mut b: Brush, p: Point, color: u32) {
+    b.verts.push_u64_le(p.x.to_bits().to_u64() | (p.y.to_bits().to_u64() << 32u64))
+    b.verts.push_u64_le(p.z.to_bits().to_u64())
+    b.verts.push_u64_le(color.to_u64() << 32u64)
+}
+
+/// A patch between four corners in order, as seen from the eye. The first two have the colour
+/// `from`, the others `to`.
+pub fn Brush.patch(mut b: Brush, p0: Point, p1: Point, p2: Point, p3: Point, from: u32, to: u32) {
+    if b.count + 4u64 > CORNERS_MAX || !(seen(from) || seen(to)) {
+        return
+    }
+    let c0: u32 = line_color(from)
+    let c1: u32 = if to == from { c0 } else { line_color(to) }
+    b.corner(p0, c0)
+    b.corner(p1, c0)
+    b.corner(p2, c1)
+    b.corner(p3, c1)
+    b.count = b.count + 4u64
+}
+
+/// The sides of a box that face the eye. Each side has a shade of its own, as if lit from above;
+/// `foot` and `head` are the colours at the bottom and at the top. `shut` leaves sides out.
+pub fn Brush.block(mut o: Brush, e: Eye, lo: Point, hi: Point, foot: u32, head: u32, shut: u8) {
+    let a: Point = e.see(lo)
+    let b: Point = e.see(hi)
+    if b.y < 0.0f32 && (shut & 2u8) == 0u8 {
+        o.patch(Point { x: a.x, y: b.y, z: a.z }, Point { x: b.x, y: b.y, z: a.z }, b, Point { x: a.x, y: b.y, z: b.z }, head, head)
+    } else if a.y > 0.0f32 && (shut & 1u8) == 0u8 {
+        let c: u32 = dimmed(foot, 0.7f32)
+        o.patch(a, Point { x: b.x, y: a.y, z: a.z }, Point { x: b.x, y: a.y, z: b.z }, Point { x: a.x, y: a.y, z: b.z }, c, c)
+    }
+    if (a.z > 0.0f32 && (shut & 4u8) == 0u8) || (b.z < 0.0f32 && (shut & 8u8) == 0u8) {
+        let z: f32 = if a.z > 0.0f32 { a.z } else { b.z }
+        o.patch(Point { x: a.x, y: a.y, z }, Point { x: b.x, y: a.y, z }, Point { x: b.x, y: b.y, z }, Point { x: a.x, y: b.y, z }, dimmed(foot, 0.86f32), dimmed(head, 0.86f32))
+    }
+    if (a.x > 0.0f32 && (shut & 16u8) == 0u8) || (b.x < 0.0f32 && (shut & 32u8) == 0u8) {
+        let x: f32 = if a.x > 0.0f32 { a.x } else { b.x }
+        o.patch(Point { x, y: a.y, z: a.z }, Point { x, y: a.y, z: b.z }, Point { x, y: b.y, z: b.z }, Point { x, y: b.y, z: a.z }, dimmed(foot, 0.7f32), dimmed(head, 0.7f32))
+    }
+}
+
+/// The three layers of paint of a frame: through walls, in plain sight, and over everything.
+pub struct Paint {
+    pub under: Brush
+    pub clear: Brush
+    pub over: Brush
+    /// How patches are made of triangles; the same for all, and as long as was ever needed.
+    index: Vec<u32>
+}
+
+pub fn Paint.new() -> Paint {
+    Paint {
+        under: Brush { verts: Vec.new<u8>(), count: 0u64 }, clear: Brush { verts: Vec.new<u8>(), count: 0u64 }, over: Brush { verts: Vec.new<u8>(), count: 0u64 }
+        index: Vec.new<u32>()
+    }
+}
+
+/// Takes everything off for the next frame.
+pub fn Paint.wipe(mut p: Paint) {
+    p.under.verts.clear()
+    p.under.count = 0u64
+    p.clear.verts.clear()
+    p.clear.count = 0u64
+    p.over.verts.clear()
+    p.over.count = 0u64
+}
+
+pub fn Paint.draw(mut p: Paint) needs { marrow.Gpu } {
+    let need: u64 = most(most(p.under.count, p.clear.count), p.over.count) / 4u64 * 6u64
+    while p.index.len() < need {
+        let n: u32 = (p.index.len() / 6u64 * 4u64).to_u32()
+        for i in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] {
+            p.index.push(n + i)
+        }
+    }
+    p.under.send(marrow.GPU_MAT_VFX_XRAY, p.index)
+    p.clear.send(marrow.GPU_MAT_VFX_ALPHA, p.index)
+    p.over.send(marrow.GPU_MAT_VFX_XRAY, p.index)
+}
+
+priv fn Brush.send(b: Brush, material: u32, index: Vec<u32>) needs { marrow.Gpu } {
+    if b.count > 0u64 {
+        let _: bool = marrow.Gpu.vfx_draw(material, 0u32, b.verts.view_of(), index.view_of()[0u64..b.count / 4u64 * 6u64])
+    }
+}
+
+/// A flat band that faces the eye, from two corners at one end to two at the other, and which part
+/// of the whole it is: what lies behind the eye is cut off.
+@derive(Copy)
+priv struct Strip {
+    pub p0: Point
+    pub p1: Point
+    pub p2: Point
+    pub p3: Point
+    pub from: f32
+    pub to: f32
+}
+
+/// The band from `a` to `b`. Its half width at each end is the larger of so many pixels and so many
+/// blocks. `lift` blocks nearer to the eye than it is, so that what it lies on does not hide it.
+priv fn Eye.strip(e: Eye, a: Point, b: Point, wide: (f32, f32), blocks: (f32, f32), lift: f32) -> Option<Strip> {
+    let p: Point = e.see(a)
+    let q: Point = e.see(b)
+    let za: f32 = dot(p, e.ahead)
+    let zb: f32 = dot(q, e.ahead)
+    if za < NEAR_PLANE && zb < NEAR_PLANE {
+        return .None
+    }
+    let from: f32 = if za < NEAR_PLANE { (NEAR_PLANE - za) / (zb - za) } else { 0.0f32 }
+    let to: f32 = if zb < NEAR_PLANE { (za - NEAR_PLANE) / (za - zb) } else { 1.0f32 }
+    let d: Point = Point { x: q.x - p.x, y: q.y - p.y, z: q.z - p.z }
+    // Across the line, as the eye sees it.
+    let n: Point = Point { x: d.y * p.z - d.z * p.y, y: d.z * p.x - d.x * p.z, z: d.x * p.y - d.y * p.x }
+    let len: f32 = std.f32.sqrt(dot(n, n))
+    if len < 0.00001f32 {
+        return .None
+    }
+    let (p0, p1): (Point, Point) = band_end(mix(p, q, from), n, wide.0 + (wide.1 - wide.0) * from, blocks.0 + (blocks.1 - blocks.0) * from, za + (zb - za) * from, len, e.pixel, lift)
+    let (p3, p2): (Point, Point) = band_end(mix(p, q, to), n, wide.0 + (wide.1 - wide.0) * to, blocks.0 + (blocks.1 - blocks.0) * to, za + (zb - za) * to, len, e.pixel, lift)
+    .Some(Strip { p0, p1, p2, p3, from, to })
+}
+
+/// A band in the colours `under` where it is hidden and `clear` where it is in plain sight, each
+/// from one end to the other.
+pub fn Paint.band(mut o: Paint, e: Eye, a: Point, b: Point, wide: (f32, f32), blocks: (f32, f32), under: (u32, u32), clear: (u32, u32), lift: f32) {
+    let .Some(t) = e.strip(a, b, wide, blocks, lift) else { return }
+    o.under.patch(t.p0, t.p1, t.p2, t.p3, shade_at(under, t.from), shade_at(under, t.to))
+    o.clear.patch(t.p0, t.p1, t.p2, t.p3, shade_at(clear, t.from), shade_at(clear, t.to))
+}
+
+/// A box along an axis as one flat band, as thick as the box, where it is in plain sight.
+pub fn Paint.ribbon(mut o: Paint, e: Eye, lo: Point, hi: Point, c: u32) {
+    let d: Point = Point { x: hi.x - lo.x, y: hi.y - lo.y, z: hi.z - lo.z }
+    let m: Point = mix(lo, hi, 0.5f32)
+    let long: f32 = most_of(d.x, most_of(d.y, d.z))
+    let (a, b): (Point, Point) = if long == d.x {
+        (Point { x: lo.x, ..m }, Point { x: hi.x, ..m })
+    } else if long == d.y {
+        (Point { y: lo.y, ..m }, Point { y: hi.y, ..m })
+    } else {
+        (Point { z: lo.z, ..m }, Point { z: hi.z, ..m })
+    }
+    let half: f32 = (d.x + d.y + d.z - long) * 0.25f32
+    let .Some(t) = e.strip(a, b, (0.0f32, 0.0f32), (half, half), half) else { return }
+    o.clear.patch(t.p0, t.p1, t.p2, t.p3, c, c)
+}
+
+/// A band over everything, whatever stands before it.
+pub fn Paint.above(mut o: Paint, e: Eye, a: Point, b: Point, wide: (f32, f32), blocks: (f32, f32), c: (u32, u32)) {
+    let .Some(t) = e.strip(a, b, wide, blocks, 0.0f32) else { return }
+    o.over.patch(t.p0, t.p1, t.p2, t.p3, shade_at(c, t.from), shade_at(c, t.to))
+}
+
+@inline
+priv fn shade_at(c: (u32, u32), t: f32) -> u32 {
+    if t == 0.0f32 || c.0 == c.1 { c.0 } else if t == 1.0f32 { c.1 } else { blend(c.0, c.1, t) }
+}
+
+/// The two corners of a band at `m`, which is `z` blocks ahead.
+@inline
+priv fn band_end(m: Point, n: Point, wide: f32, blocks: f32, z: f32, len: f32, pixel: f32, lift: f32) -> (Point, Point) {
+    let px: f32 = wide * z * pixel
+    let half: f32 = (if px > blocks { px } else { blocks }) / len
+    let far: f32 = std.f32.sqrt(dot(m, m))
+    let near: f32 = 0.998f32 - (if lift < far * 0.5f32 { lift / far } else { 0.5f32 })
+    (Point { x: (m.x + n.x * half) * near, y: (m.y + n.y * half) * near, z: (m.z + n.z * half) * near },
+     Point { x: (m.x - n.x * half) * near, y: (m.y - n.y * half) * near, z: (m.z - n.z * half) * near })
+}
+
+/// A line `wide` pixels wide in one colour, `under` where it is hidden and `clear` where it is not.
+pub fn Paint.line(mut p: Paint, e: Eye, a: Point, b: Point, wide: f32, under: u32, clear: u32) {
+    if seen(under) || seen(clear) {
+        p.band(e, a, b, (wide, wide), (0.0f32, 0.0f32), (under, under), (clear, clear), LINE_LIFT)
+    }
+}
+
+/// The arrows on a stretch: how fast they go, how long and how wide they are, for `flow` when the
+/// busiest cable carries `top`.
+pub fn dart_size(flow: u64, top: u64) -> (f32, f32, f32) {
+    let k: f32 = portion(flow, top)
+    (0.8f32 + 1.6f32 * k, 0.45f32 + 0.45f32 * k, 0.05f32 + 0.09f32 * k)
+}
+
+/// Blocks from one arrow to the next.
+priv const DART_APART: f32 = 2.0f32
+/// Beyond this many blocks nothing moves on the cables.
+priv const DARTS_NEAR: f32 = 40.0f32
+
+/// The length of a line along an axis.
+pub fn reach_of(a: Point, b: Point) -> f32 {
+    (b.x - a.x).abs() + (b.y - a.y).abs() + (b.z - a.z).abs()
+}
+
+/// Arrows that glide from `a` to `b`: a point in front, and a tail that fades out.
+pub fn Paint.darts(mut p: Paint, e: Eye, w: Stretch, back: bool, top: u64, secs: f32, rest: f32) {
+    let flow: u64 = if back { w.against } else { w.along }
+    if flow == 0u64 {
+        return
+    }
+    let (a, b): (Point, Point) = if back { (w.b, w.a) } else { (w.a, w.b) }
+    let len: f32 = reach_of(a, b)
+    if len < 0.01f32 {
+        return
+    }
+    let (speed, long, half): (f32, f32, f32) = dart_size(flow, top)
+    let gone: f32 = secs * speed
+    let at: f32 = gone - (gone / DART_APART).floor() * DART_APART
+    let none: u32 = 0xFFFFFF00u32
+    let lift: f32 = w.half + 0.04f32
+    while at < len + long {
+        let tip: f32 = least_of(at, len)
+        let neck: f32 = least_of(at - long * 0.4f32, len)
+        let tail: f32 = most_of(at - long, 0.0f32)
+        let far: f32 = e.far(mix(a, b, tip / len))
+        if far < DARTS_NEAR && e.sees(mix(a, b, tail / len), mix(a, b, tip / len)) {
+            let clear: u32 = dimmed(0xFFFFFFFFu32, fade_far(far) * rest)
+            let under: u32 = dimmed(clear, 0.35f32)
+            if neck > tail {
+                p.band(e, mix(a, b, tail / len), mix(a, b, neck / len), (0.5f32, 2.0f32), (half * 0.3f32, half), (none, under), (none, clear), lift)
+            }
+            let base: f32 = most_of(neck, 0.0f32)
+            if tip > base {
+                p.band(e, mix(a, b, base / len), mix(a, b, tip / len), (2.0f32, 0.0f32), (half, 0.0f32), (under, under), (clear, clear), lift)
+            }
+        }
+        at = at + DART_APART
+    }
+}

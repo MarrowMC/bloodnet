@@ -1,0 +1,135 @@
+namespace bloodnet
+
+priv fn fz(name: str) -> u64 {
+    marrow.channel_hash("minecraft:${name}")
+}
+
+/// A small game with two swords that share their tags, and a stick.
+priv fn sword_game() -> Catalog {
+    let c: Catalog = Catalog.empty()
+    for n in ["iron_sword", "diamond_sword", "stick"] {
+        c.add_thing("minecraft:${n}", title_case(n), false)
+    }
+    let swords: Vec<u64> = [fz("iron_sword"), fz("diamond_sword")]
+    swords.sort_by { (a: u64, b: u64) -> std.Ordering => a.cmp(b) }
+    c.add_tag(fz("swords"), "minecraft:swords", move swords)
+    c.wears.insert(fz("iron_sword"), true)
+    c.wears.insert(fz("diamond_sword"), true)
+    c
+}
+
+test "the splits lie where AE2 has them" {
+    // A diamond sword breaks at 1,561; a quarter of that, rounded down, is 390.
+    let most: u32 = 1561u32
+    for (wear, last) in [(Wear.Used, 0u32), (Wear.Quarter, 390u32), (Wear.Half, 780u32), (Wear.Most, 1170u32)] {
+        assert wear.side(0u32, most) == 1u8 && wear.side(last, most) == 1u8
+        assert wear.side(last + 1u32, most) == 2u8 && wear.side(most, most) == 2u8
+        assert Wear.from_code(wear.code()) == wear
+        // What does not wear out is always new.
+        assert wear.side(0u32, 0u32) == 1u8
+    }
+    assert Wear.Any.side(most, most) == 1u8 && Wear.Any.next() == Wear.Used && Wear.Most.next() == Wear.Any
+}
+
+test "what wears out stands for its own kind alone, on its side of the split" {
+    let c: Catalog = sword_game()
+    let g: Grid = Grid.unmetered()
+    let iron: u64 = fz("iron_sword")
+    let diamond: u64 = fz("diamond_sword")
+    let stick: u64 = fz("stick")
+    let used: u64 = learn_worn(mut g, iron, 1u8, 10u32, 250u32)
+    let old: u64 = learn_worn(mut g, iron, 2u8, 200u32, 250u32)
+    let other: u64 = learn_worn(mut g, diamond, 2u8, 10u32, 1561u32)
+    let named: u64 = learn_worn(mut g, stick, 3u8, 0u32, 0u32)
+    let any: Kin = g.specials.kin(c, [iron], Wear.Any)
+    for item in [iron, used, old] {
+        assert g.specials.covers(any, item)
+    }
+    // The other sword has the same tags, and still is another tool.
+    for item in [diamond, other, stick, named] {
+        assert !g.specials.covers(any, item)
+    }
+    assert g.specials.covered(any).len() == 3u64
+    // Set to a new sword, and split at half: the slightly used one is on the same side.
+    let half: Kin = g.specials.kin(c, [iron], Wear.Half)
+    assert g.specials.covers(half, used) && g.specials.covers(half, iron) && !g.specials.covers(half, old)
+    // Set to the old one it is the other way round.
+    let worn: Kin = g.specials.kin(c, [old], Wear.Half)
+    assert g.specials.covered(worn) == [old]
+    assert !g.specials.covers(g.specials.kin(c, [iron], Wear.Used), used)
+    // Both together cover both sides.
+    let both: Kin = g.specials.kin(c, [old, iron, 0u64], Wear.Half)
+    assert g.specials.covered(both).len() == 3u64 && !g.specials.covers(both, diamond)
+    // Something that does not wear out stands for all of its kind under every setting.
+    for wear in all_wears() {
+        let k: Kin = g.specials.kin(c, [named], wear)
+        assert g.specials.covers(k, stick) && g.specials.covers(k, named) && !g.specials.covers(k, iron)
+    }
+    // One that turns up later is covered as well.
+    let late: u64 = learn_worn(mut g, iron, 4u8, 5u32, 250u32)
+    assert g.specials.covers(half, late) && g.specials.covered(half).contains(late)
+}
+
+test "what does not wear out stands for all with its tags" {
+    let c: Catalog = small_game(false)
+    let g: Grid = Grid.unmetered()
+    let named: u64 = learn_worn(mut g, fz("red_wool"), 1u8, 0u32, 0u32)
+    for wear in all_wears() {
+        for entry in [fz("red_wool"), named] {
+            let k: Kin = g.specials.kin(c, [entry], wear)
+            assert g.specials.covers(k, fz("red_wool")) && g.specials.covers(k, fz("blue_wool")) && g.specials.covers(k, named)
+            assert !g.specials.covers(k, fz("stick"))
+        }
+    }
+    // A tool among them is left out, and one that only its data makes wear out stands alone.
+    c.wears.insert(fz("blue_wool"), true)
+    assert !g.specials.covers(g.specials.kin(c, [named], Wear.Any), fz("blue_wool"))
+    let gold: u64 = learn_worn(mut g, fz("gold_ingot"), 2u8, 1u32, 9u32)
+    let k: Kin = g.specials.kin(c, [gold], Wear.Any)
+    assert g.specials.covers(k, fz("gold_ingot")) && !g.specials.covers(k, fz("iron_ingot"))
+}
+
+test "a program tells items with data apart, unless a tag, a mod or a Fuzzy Card covers them" {
+    let c: Catalog = sword_game()
+    let g: Grid = Grid.unmetered()
+    let iron: u64 = fz("iron_sword")
+    let used: u64 = learn_worn(mut g, iron, 1u8, 200u32, 250u32)
+    let at: u64 = g.cell_of.lookup(g.new_cell(0u8, Stuff.Items)) ?? NONE
+    g.cells[at].program.entries.push(Entry.item(iron))
+    g.resolve_cell(at, c)
+    assert g.cells[at].accepts(iron) && !g.cells[at].accepts(used)
+    g.cells[at].set_card(Card.Equal, true)
+    let whole: u64 = g.cells[at].share()
+    g.cells[at].set_card(Card.Fuzzy, true)
+    g.resolve_cell(at, c)
+    assert g.cells[at].accepts(used)
+    // Nobody can say how many kinds that will be, so every one gets the smallest share.
+    assert g.cells[at].share() < whole
+    g.cells[at].wear = Wear.Half
+    g.resolve_cell(at, c)
+    assert !g.cells[at].accepts(used) && g.cells[at].accepts(iron)
+    // One that is new to the network is judged on the spot.
+    let fresh: u64 = learn_worn(mut g, iron, 2u8, 5u32, 250u32)
+    assert g.cells[at].accepts(fresh)
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    assert back.cells[at].fuzzy && back.cells[at].even && back.cells[at].wear == Wear.Half
+    // A tag and a mod cover every variant, and still count as what they list.
+    for e in [Entry.named(By.Tag, "minecraft:swords"), Entry.named(By.Mod, "minecraft")] {
+        g.cells[at].set_card(Card.Fuzzy, false)
+        g.cells[at].program.entries.clear()
+        g.cells[at].program.entries.push(e.clone())
+        g.resolve_cell(at, c)
+        assert g.cells[at].accepts(used) && g.cells[at].accepts(fresh)
+        assert g.cells[at].program.kinds == (if e.by == By.Tag { 2u64 } else { 3u64 })
+    }
+}
+
+test "a search by tag or mod finds items with data too" {
+    let c: Catalog = sword_game()
+    let g: Grid = Grid.unmetered()
+    let used: u64 = learn_worn(mut g, fz("iron_sword"), 1u8, 200u32, 250u32)
+    for text in ["#swords", "@minecraft", "old"] {
+        assert Search.new(text, c).finds(c, g.base(used), "old faithful")
+    }
+    assert !Search.new("#sticks", c).finds(c, g.base(used), "old faithful")
+}

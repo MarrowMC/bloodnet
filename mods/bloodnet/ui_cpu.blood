@@ -1,0 +1,205 @@
+namespace bloodnet
+
+// The screen of a crafting CPU: how it is built, whose requests it takes, and the job it runs.
+// It also steps through the other CPUs of the network.
+
+priv const CPU_W: f32 = 230.0f32
+priv const CPU_H: f32 = 210.0f32
+/// Items of a job shown at once.
+priv const JOB_LINES: u64 = 5u64
+
+/// One item of a running job.
+@derive(Copy)
+pub struct JobLine {
+    pub item: u64
+    /// In the CPU, on its way from a machine, and still to be started.
+    pub held: u64
+    pub due: u64
+    pub later: u64
+}
+
+/// The items of the job `c` runs, the ones being made first.
+pub fn Cpu.lines(c: Cpu, book: PatternBook) -> Vec<JobLine> {
+    let later: Bag = Bag.new()
+    for t in c.job.tasks {
+        if book.find(t.pattern) is .Some(at) {
+            for o in book.all[at].outputs {
+                later.add(o.item, o.count * t.left)
+            }
+        }
+    }
+    let items: Bag = Bag.new()
+    for list in [c.due.stacks.clone(), later.stacks.clone(), c.held.stacks.clone()] {
+        for st in list {
+            if items.count(st.item) == 0u64 && st.count > 0u64 {
+                items.add(st.item, 1u64)
+            }
+        }
+    }
+    let out: Vec<JobLine> = Vec.new<JobLine>()
+    for st in items.stacks {
+        out.push(JobLine { item: st.item, held: c.held.count(st.item), due: c.due.count(st.item), later: later.count(st.item) })
+    }
+    out
+}
+
+/// How far the job of `c` is, in thousandths, and the seconds it will still take at the pace so
+/// far. What a machine has not handed back yet does not count as done.
+pub fn Cpu.progress(c: Cpu, book: PatternBook) -> (u64, u64) {
+    let left: u64 = c.job.left()
+    let due: Bag = c.due.clone()
+    for t in c.job.tasks {
+        if book.find(t.pattern) is .Some(at) {
+            let o: Stack = book.all[at].outputs[0u64]
+            let out: u64 = (due.count(o.item) + o.count - 1u64) / most(o.count, 1u64)
+            let _: u64 = due.sub(o.item, out * o.count)
+            left = left + out
+        }
+    }
+    let ran: u64 = minus(c.job.crafts, left)
+    let pm: u64 = permille(ran, most(c.job.crafts, 1u64))
+    let secs: u64 = if ran == 0u64 { 0u64 } else { c.job.age * left / ran / TICKS_PER_SECOND }
+    (pm, secs)
+}
+
+/// What the CPU with the block at `pos` is doing, for the label of its blocks. Empty for a block
+/// that is no part of a CPU.
+pub fn Live.job_line(live: Live, pos: Pos) -> str {
+    let .Some(node) = live.grid.graph.find(pos) else { return "" }
+    if !live.grid.graph.nodes[node].kind.in_cpu() {
+        return ""
+    }
+    let .Some(c) = live.grid.cpu_at(pos) else { return live.grid.why_no_cpu(pos) }
+    if !live.grid.crafts.cpus[c].whole {
+        return live.grid.why_no_cpu(pos)
+    }
+    if !live.grid.crafts.cpus[c].busy {
+        return "CPU with ${group(live.grid.crafts.cpus[c].memory)} bytes, waiting for a job."
+    }
+    let (pm, _): (u64, u64) = live.grid.crafts.cpus[c].progress(live.grid.crafts.book)
+    let item: u64 = live.grid.crafts.cpus[c].job.item
+    "Making ${live.names.label(item)}: ${group(live.grid.crafts.cpus[c].job.done)} of ${group(live.grid.crafts.cpus[c].job.amount)} done, ${percent(pm)}."
+}
+
+/// Why the CPU block at `pos` is in no working CPU. A CPU that lost a block has lost its job too;
+/// one with a job here had a block put against it.
+priv fn Grid.why_no_cpu(g: Grid, pos: Pos) -> str {
+    if g.crafts.cpu_block(pos) is .Some(c) {
+        if g.crafts.cpus[c].busy {
+            return "This CPU has a job but is no longer a solid box. Take the extra block away to go on, or cancel."
+        }
+    }
+    "Not a CPU yet. The blocks must form one solid box with at least one Crafting Storage in it."
+}
+
+/// The CPU whose box the block at `pos` is in, whole or not.
+priv fn Crafts.cpu_block(c: Crafts, pos: Pos) -> Option<u64> {
+    for i in 0u64..c.cpus.len() {
+        if c.cpus[i].covers(pos) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Draws the CPU screen.
+pub fn draw_cpu(mut live: Live) needs { marrow.Ui, marrow.Input } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let (ox, oy): (f32, f32) = ui_frame(th, "bloodnet.cpu", "Crafting CPU", CPU_W, CPU_H)
+    let x: f32 = ox + 8.0f32
+    let w: f32 = CPU_W - 16.0f32
+    draw_back(mut live, th, ox + CPU_W - 8.0f32, oy + 3.0f32)
+    let state: u64 = live.screen_state()
+    let cpus: Vec<u64> = live.grid.crafts.cpus_of(state)
+    let c: u64 = live.grid.crafts.cpu_from(live.craft.shown) ?? NONE
+    if c == NONE {
+        let why: str = live.grid.why_no_cpu(live.screen_pos)
+        let _: f32 = ui_paragraph("bloodnet.cpu.none", why, x, oy + 24.0f32, w, 5u64, UI_WARN)
+        if !cpus.is_empty() && kit_vanilla.mc_button_sdk(th, "bloodnet.cpu.next", "Show the CPUs of this network", true, marrow.rect(x, oy + 80.0f32, w, 16.0f32)) {
+            live.craft.shown = live.grid.crafts.cpus[cpus[0u64]].low
+        }
+        return
+    }
+    let nth: u64 = 0u64
+    for i in 0u64..cpus.len() {
+        if cpus[i] == c {
+            nth = i + 1u64
+        }
+    }
+    if cpus.len() > 1u64 && nth > 0u64 {
+        if kit_vanilla.mc_button_sdk(th, "bloodnet.cpu.next", "CPU ${nth} of ${cpus.len()}", true, marrow.rect(x + 128.0f32, oy + 20.0f32, 86.0f32, 14.0f32)) {
+            live.craft.shown = live.grid.crafts.cpus[cpus[nth % cpus.len()]].low
+            return
+        }
+    }
+    let memory: u64 = live.grid.crafts.cpus[c].memory
+    let helpers: u64 = live.grid.crafts.cpus[c].helpers
+    let busy: bool = live.grid.crafts.cpus[c].busy
+    ui_text("bloodnet.cpu.memory", "${group(memory)} bytes of storage", x, oy + 20.0f32, UI_TEXT)
+    ui_text("bloodnet.cpu.helpers", if helpers == 1u64 { "1 Co-Processing Unit" } else { "${helpers} Co-Processing Units" }, x, oy + 30.0f32, UI_DIM)
+    let who: Audience = live.grid.crafts.cpus[c].audience
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.cpu.audience", "For: ${who.label()}", true, marrow.rect(x, oy + 42.0f32, 120.0f32, 15.0f32)) {
+        live.grid.crafts.cpus[c].audience = match who {
+            .Anyone => Audience.Players,
+            .Players => Audience.Machines,
+            .Machines => Audience.Anyone,
+        }
+        live.dirty = true
+    }
+    if state == NONE {
+        let _: f32 = ui_paragraph("bloodnet.cpu.off", live.screen_fault(), x, oy + 62.0f32, w, 5u64, UI_BAD)
+        return
+    } else if !live.grid.crafts.cpus[c].whole {
+        let why: str = live.grid.why_no_cpu(live.craft.shown)
+        let _: f32 = ui_paragraph("bloodnet.cpu.broken", why, x, oy + 62.0f32, w, 3u64, UI_BAD)
+    } else if !busy {
+        ui_text("bloodnet.cpu.idle", if live.grid.crafts.cpus[c].held.is_empty() { "Waiting for a job" } else { "Putting items back into storage; there is no room" }, x, oy + 64.0f32, UI_DIM)
+        return
+    } else {
+        let item: u64 = live.grid.crafts.cpus[c].job.item
+        let (pm, secs): (u64, u64) = live.grid.crafts.cpus[c].progress(live.grid.crafts.book)
+        marrow.Ui.item("bloodnet.cpu.item", live.icon(item), marrow.rect(x, oy + 61.0f32, 16.0f32, 16.0f32))
+        ui_text("bloodnet.cpu.name", ui_fit("${live.names.label(item)}: ${group(live.grid.crafts.cpus[c].job.done)} of ${group(live.grid.crafts.cpus[c].job.amount)}", w - 20.0f32), x + 20.0f32, oy + 60.0f32, UI_TEXT)
+        let ran: str = span_text(live.grid.crafts.cpus[c].job.age / TICKS_PER_SECOND)
+        ui_text("bloodnet.cpu.time", if secs > 0u64 { "${percent(pm)}, running ${ran}, about ${span_text(secs)} left" } else { "${percent(pm)}, running ${ran}" }, x + 20.0f32, oy + 69.0f32, UI_DIM)
+        ui_bar(marrow.rect(x, oy + 80.0f32, w, 4.0f32), pm, 1000u64, UI_ACCENT)
+    }
+    if !busy {
+        return
+    }
+    let lines: Vec<JobLine> = live.grid.crafts.cpus[c].lines(live.grid.crafts.book)
+    let ly: f32 = oy + 88.0f32
+    let view_h: f32 = JOB_LINES.to_f32() * CELL
+    let rows: u64 = most(lines.len(), JOB_LINES)
+    let first: u64 = least(ui_scroll(live, th, "bloodnet.cpu.lines", marrow.rect(x, ly, w, view_h), marrow.rect(x + w - 6.0f32, ly, 6.0f32, view_h), rows.to_f32() * CELL, CELL), rows - JOB_LINES)
+    for r in 0u64..JOB_LINES {
+        let i: u64 = first + r
+        if i >= lines.len() {
+            break
+        }
+        let l: JobLine = lines[i]
+        let y: f32 = ly + r.to_f32() * CELL
+        ui_rect(x, y, w - 8.0f32, CELL - 1.0f32, UI_WELL)
+        // A red edge marks what is being made right now.
+        if l.due > 0u64 {
+            ui_rect(x, y, 1.0f32, CELL - 1.0f32, UI_ACCENT)
+        }
+        marrow.Ui.item("bloodnet.cpu.line.${r}.icon", live.icon(l.item), marrow.rect(x + 2.0f32, y, 16.0f32, 16.0f32))
+        ui_text("bloodnet.cpu.line.${r}.name", ui_fit(live.names.label(l.item), w - 32.0f32), x + 22.0f32, y, UI_TEXT)
+        let stuff: Stuff = live.stuff_of(l.item)
+        let parts: Vec<str> = Vec.new<str>()
+        if l.held > 0u64 {
+            parts.push("${amount_brief(stuff, l.held)} held")
+        }
+        if l.due > 0u64 {
+            parts.push("${amount_brief(stuff, l.due)} crafting")
+        }
+        if l.later > 0u64 {
+            parts.push("${amount_brief(stuff, l.later)} to do")
+        }
+        ui_text("bloodnet.cpu.line.${r}.what", ui_fit(join_text(parts, ", "), w - 32.0f32), x + 22.0f32, y + 8.0f32, if l.due > 0u64 { UI_OK } else { UI_DIM })
+    }
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.cpu.cancel", "Cancel job", true, marrow.rect(x + w - 70.0f32, oy + CPU_H - 24.0f32, 70.0f32, 16.0f32)) {
+        live.actions.push(UiAction { kind: ACT_CANCEL, slot: 0u64, item: 0u64, one: false, left: live.grid.crafts.cpus[c].job.id, age: 0u64 })
+    }
+}

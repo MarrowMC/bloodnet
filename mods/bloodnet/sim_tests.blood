@@ -1,0 +1,9 @@
+namespace bloodnet
+
+/// A simulated game in which the chunks round the middle of the Overworld are loaded, as they are round every
+/// block that works.
+pub fn sim_world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    marrow.sim_set_chunks_loaded(s, 0i32, -4i32, -4i32, 4i32, 4i32, true)
+    s
+}

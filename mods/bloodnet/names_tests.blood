@@ -1,0 +1,18 @@
+namespace bloodnet
+
+test "ids become readable names" {
+    assert title_case("iron_ingot") == "Iron Ingot"
+    assert title_case("tnt") == "Tnt"
+    assert title_case("") == ""
+}
+
+test "vanilla and bloodnet items are found by hash" {
+    let n: Names = Names.build()
+    assert n.labels.len() > 1400u64
+    assert n.label(marrow.channel_hash("minecraft:cobblestone")) == "Cobblestone"
+    assert n.label(marrow.channel_hash("minecraft:iron_ingot")) == "Iron Ingot"
+    assert n.label(id_of("intake")) == "Import Bus"
+    assert n.label(id_of("stethoscope")) == "Network Tool"
+    assert n.label(0u64) == "Nothing"
+    assert n.label(0xABCDEF0123456789u64).starts_with("Item #")
+}

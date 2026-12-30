@@ -1,0 +1,212 @@
+namespace bloodnet
+
+// The analyser's screen: a header with the pages, and the page itself. The first page is the map with
+// five figures under it. A panel on the right opens for a selected block, or for every figure of the
+// network, and is gone otherwise.
+
+/// Height of the header, and of the strip with the colours and buttons under the map.
+pub const AN_HEAD: f32 = 18.0f32
+pub const AN_ROW: f32 = 15.0f32
+/// Width of the panel on the right.
+priv const AN_SIDE: f32 = 130.0f32
+/// What is left free at the edges of every page.
+pub const AN_EDGE: f32 = 7.0f32
+
+/// What the mouse does in this frame.
+@derive(Copy)
+pub struct Mouse {
+    pub x: f32
+    pub y: f32
+    pub down: bool
+    pub wheel: f32
+    /// The part of `wheel` that Marrow's own lists did not get; see `Live.wheel`.
+    pub late: f32
+}
+
+/// The scroll position of a list `tall` high that shows in `area`, like
+/// `marrow.Ui.scroll_offset`, with the turn of the wheel that one misses.
+pub fn ink_scroll(m: Mouse, id: str, area: marrow.Rect, tall: f32, step: f32) -> f32 needs { marrow.Ui } {
+    let at: f32 = marrow.Ui.scroll_offset(id, area, tall, area.h, step)
+    if m.late == 0.0f32 || m.x < area.x || m.y < area.y || m.x >= area.x + area.w || m.y >= area.y + area.h {
+        return at
+    }
+    let to: f32 = (at - m.late * step).min(tall - area.h).max(0.0f32)
+    marrow.Ui.set_scroll_offset(id, to)
+    to
+}
+
+/// True when what is shown is no network but a block that needs none, like a Cell Workbench.
+pub fn Scan.alone(s: Scan) -> bool {
+    s.spots.len() == 1u64 && s.spots[0u64].kind.stands_alone()
+}
+
+/// The name of the network that is shown.
+pub fn Scan.title(s: Scan) -> str {
+    if s.alone() {
+        return s.spots[0u64].kind.label()
+    }
+    if s.summary.hearts == 0u64 { "Ad-hoc network" } else { "Controller network" }
+}
+
+/// The colour of the worst fault there is, or that of a sound network.
+pub fn Scan.worst_color(s: Scan) -> u32 {
+    if s.findings.is_empty() { LAY_FINE } else { trouble_color(s.findings[0u64].fault.kind.severity()) }
+}
+
+/// A button that is only a sign. Returns true when it was clicked.
+pub fn ink_button(p: Pixels, id: str, label: str, glyph: u64, x: f32, y: f32, on: bool) -> bool needs { marrow.Ui } {
+    let hit: marrow.Interaction = marrow.Ui.sense(id, marrow.UiRole.Button, label, marrow.rect(x, y, 12.0f32, 12.0f32))
+    if on || hit.hovered {
+        ink_plate(x, y, 12.0f32, 12.0f32, if on { 0x2B3242FFu32 } else { 0x1D222DFFu32 })
+    }
+    ink_sign(p, glyph, x + 2.0f32, y + 2.0f32, 8u64, if on || hit.hovered { INK_TEXT } else { INK_SOFT })
+    if hit.hovered {
+        ink_tip(p, label)
+    }
+    hit.clicked
+}
+
+/// One line of help beside the mouse.
+pub fn ink_tip(p: Pixels, s: str) needs { marrow.Ui } {
+    let sm: f32 = p.small()
+    let w: f32 = ink_width(s, sm) + 8.0f32
+    let r: marrow.Rect = marrow.Ui.begin_tooltip("bloodnet.an.tip", w, ink_row(sm) + 5.0f32)
+    ink_plate(r.x, r.y, r.w, r.h, 0x1D222DF5u32)
+    ink_text(s, r.x + 4.0f32, r.y + 3.0f32, sm, INK_TEXT)
+    marrow.Ui.pop_layer()
+}
+
+/// Width of the panel on the right in a window `w` wide.
+pub fn panel_width(p: Pixels, w: f32) -> f32 {
+    least_of(p.column(AN_SIDE), most_of(AN_SIDE, w * 0.31f32)).floor()
+}
+
+/// The analyser.
+pub fn draw_analyser(mut live: Live) needs { marrow.Core, marrow.Ui, marrow.Input } {
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
+    live.analyser.pixels.look(vw, vh, mx, my)
+    let wheel: f32 = marrow.Input.scroll_delta()
+    let late: f32 = if wheel == 0.0f32 { live.wheel } else { 0.0f32 }
+    let m: Mouse = Mouse { x: mx, y: my, down: (marrow.Input.mouse_buttons() & 1u32) != 0u32, wheel: wheel + late, late }
+    ui_rect(0.0f32, 0.0f32, vw, vh, INK_BACK)
+    marrow.Ui.capture_mouse()
+    if live.analyser.header(live.scan, vw) {
+        live.want_close = true
+    }
+    let one: f32 = live.analyser.pixels.one()
+    ink(0.0f32, AN_HEAD - one, vw, one, INK_RULE)
+    if !live.scan.ready {
+        ink_text("Looking at the network...", 10.0f32, AN_HEAD + 12.0f32, 1.0f32, INK_SOFT)
+        return
+    }
+    let page: marrow.Rect = marrow.rect(0.0f32, AN_HEAD, vw, vh - AN_HEAD)
+    match live.analyser.page {
+        .Map => draw_overview(mut live, page, m),
+        .Timeline => draw_timeline(mut live, page, m),
+        .Problems => draw_problems(mut live, page, m),
+    }
+}
+
+/// The map, the strip and the headlines under it, and the panel when there is something in it.
+priv fn draw_overview(mut live: Live, r: marrow.Rect, m: Mouse) needs { marrow.Core, marrow.Ui } {
+    let alone: bool = live.scan.alone()
+    let open: bool = alone || live.analyser.facts || live.analyser.picked is .Some(_)
+    let side: f32 = panel_width(live.analyser.pixels, r.w)
+    let w: f32 = if open { r.w - side } else { r.w }
+    // A block that needs no network has no figures to show.
+    let foot: f32 = if alone { 0.0f32 } else { headlines_h(live.analyser.pixels) }
+    draw_map_page(mut live, marrow.rect(r.x, r.y, w, r.h - foot), m)
+    if !alone {
+        ui_rect(r.x, r.y + r.h - foot, w, foot, INK_PANEL)
+        draw_headlines(mut live, marrow.rect(r.x, r.y + r.h - foot, w, foot))
+    }
+    if open {
+        ui_rect(r.x + w, r.y, side, r.h, INK_PANEL)
+        ink(r.x + w, r.y, live.analyser.pixels.one(), r.h, INK_RULE)
+        draw_details(mut live, marrow.rect(r.x + w, r.y, side, r.h), m)
+    }
+}
+
+/// The name of the network, how it is doing, and the pages. Returns true when it is to close.
+priv fn Analyser.header(mut a: Analyser, s: Scan, vw: f32) -> bool needs { marrow.Ui } {
+    let sm: f32 = a.pixels.small()
+    let up: bool = s.summary.online
+    ink_sign(a.pixels, if s.alone() { s.spots[0u64].kind.glyph() } else if s.summary.hearts == 0u64 { GLYPH_ROOT } else { GLYPH_HEART }, AN_EDGE, 5.0f32, 8u64, INK_TEXT)
+    let title: str = s.title()
+    ui_text("bloodnet.an.title", title, AN_EDGE + 12.0f32, 5.0f32, INK_TEXT)
+    let x: f32 = AN_EDGE + 12.0f32 + ui_text_w(title) + 8.0f32
+    if s.alone() {
+        ink_text("Needs no network", x, a.pixels.mid(9.0f32), sm, INK_SOFT)
+        x = vw
+    } else if s.ready {
+        ink_plate(x, 7.0f32, 4.0f32, 4.0f32, if up { LAY_FINE } else { LAY_BAD })
+        let state: str = if up { "Running" } else { "Stopped" }
+        if up && vw < 380.0f32 {
+            x = x + 7.0f32
+        } else {
+            ink_text(state, x + 7.0f32, a.pixels.mid(9.0f32), sm, if up { INK_SOFT } else { LAY_BAD })
+            x = x + 12.0f32 + ink_width(state, sm)
+        }
+    }
+    let close: bool = ink_button(a.pixels, "bloodnet.an.close", "Close", GLYPH_CLOSE, vw - 16.0f32, 3.0f32, false)
+    let right: f32 = vw - 26.0f32
+    let pages: Vec<Page> = all_pages()
+    let n: u64 = pages.len()
+    while n > 0u64 {
+        n = n - 1u64
+        let page: Page = pages[n]
+        let count: u64 = if page == Page.Problems { s.findings.len() } else { 0u64 }
+        let badge: str = if count > 0u64 { "${count}" } else { "" }
+        let label: str = page.label()
+        let w: f32 = ui_text_w(label)
+        let bw: f32 = if count > 0u64 { ink_width(badge, sm) + 6.0f32 } else { 0.0f32 }
+        let left: f32 = right - w - (if count > 0u64 { bw + 3.0f32 } else { 0.0f32 })
+        let hit: marrow.Interaction = marrow.Ui.sense("bloodnet.an.page.${n}", marrow.UiRole.Tab, label, marrow.rect(left - 5.0f32, 0.0f32, right - left + 10.0f32, AN_HEAD))
+        let on: bool = a.page == page
+        ink_text(label, left, 5.0f32, 1.0f32, if on || hit.hovered { INK_TEXT } else { INK_SOFT })
+        if count > 0u64 {
+            let c: u32 = s.worst_color()
+            ink_plate(right - bw, 4.0f32, bw, 9.0f32, faded(c, 0x38u32))
+            ink_text(badge, right - bw + 3.0f32, a.pixels.mid(8.5f32), sm, c)
+        }
+        if on {
+            ink(left - 1.0f32, AN_HEAD - 1.0f32, right - left + 1.0f32, 1.0f32, INK_TEXT)
+        }
+        if hit.clicked && !on {
+            a.page = page
+        }
+        right = left - 12.0f32
+    }
+    // How large the network is; a click opens every figure there is about it.
+    let facts: str = "${group(s.summary.blocks)} ${if s.summary.blocks == 1u64 { "block" } else { "blocks" }}, ${group(s.summary.devices)} ${if s.summary.devices == 1u64 { "device" } else { "devices" }}"
+    let wide: f32 = ink_width(facts, sm)
+    if !s.ready || s.alone() {
+        return close
+    }
+    if x + wide + 8.0f32 > right {
+        // In a small window a sign has to do.
+        let on: bool = a.facts && a.page == Page.Map && a.picked is .None
+        if x + 12.0f32 <= right && ink_button(a.pixels, "bloodnet.an.facts", "Every figure of the network", GLYPH_NOTE, x, 3.0f32, on) {
+            a.facts = !on
+            a.picked = .None
+            a.page = Page.Map
+        }
+        return close
+    }
+    let hit: marrow.Interaction = marrow.Ui.sense("bloodnet.an.facts", marrow.UiRole.Button, "Every figure of the network", marrow.rect(x, 2.0f32, wide + 8.0f32, AN_HEAD - 4.0f32))
+    let open: bool = a.facts && a.page == Page.Map && a.picked is .None
+    if open || hit.hovered {
+        ink_plate(x, 3.0f32, wide + 8.0f32, AN_HEAD - 7.0f32, if open { 0x2B3242FFu32 } else { 0x1D222DFFu32 })
+    }
+    ink_text(facts, x + 4.0f32, a.pixels.mid(9.0f32), sm, if open || hit.hovered { INK_TEXT } else { INK_SOFT })
+    if hit.hovered {
+        ink_tip(a.pixels, "Every figure of the network")
+    }
+    if hit.clicked {
+        a.facts = !open
+        a.picked = .None
+        a.page = Page.Map
+    }
+    close
+}

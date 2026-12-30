@@ -1,0 +1,243 @@
+namespace bloodnet
+
+// The upgrade cards of devices: which cards a device takes, those in it, and how they are saved.
+// Storage cells keep cards of their own, in `Cell`.
+
+/// A card that goes into a device.
+@derive(Copy, Eq)
+pub enum Upgrade {
+    /// Acceleration Card: the device works faster.
+    Speed,
+    /// Capacity Card: it has more filter slots.
+    Capacity,
+    /// Redstone Card: a redstone signal decides when it works.
+    Redstone,
+    /// Fuzzy Card: its filter also covers what `fuzzy.blood` counts as the same.
+    Fuzzy,
+    /// Inverter Card: its filter says what it leaves alone.
+    Inverter,
+    /// Crafting Card: it orders what is missing.
+    Crafting,
+    /// Energy Card: it makes or holds more energy.
+    Energy,
+    /// Overflow Destruction Card: what does not fit is destroyed.
+    Overflow,
+}
+
+/// How many kinds of cards there are.
+pub const UPGRADES: u64 = 8u64
+
+/// Every card, in the order of their numbers.
+pub fn all_upgrades() -> Vec<Upgrade> {
+    [Upgrade.Speed, Upgrade.Capacity, Upgrade.Redstone, Upgrade.Fuzzy, Upgrade.Inverter, Upgrade.Crafting, Upgrade.Energy, Upgrade.Overflow]
+}
+
+/// Stable number of the card, used in save data. Never reuse one.
+pub fn Upgrade.code(c: Upgrade) -> u64 {
+    match c {
+        .Speed => 0u64,
+        .Capacity => 1u64,
+        .Redstone => 2u64,
+        .Fuzzy => 3u64,
+        .Inverter => 4u64,
+        .Crafting => 5u64,
+        .Energy => 6u64,
+        .Overflow => 7u64,
+    }
+}
+
+/// Registry path of the card's item. Some cards go into storage cells too.
+pub fn Upgrade.path(c: Upgrade) -> str {
+    match c {
+        .Speed => "card_acceleration",
+        .Capacity => "card_capacity",
+        .Redstone => "card_redstone",
+        .Fuzzy => "card_fuzzy",
+        .Inverter => "card_inverter",
+        .Crafting => "card_crafting",
+        .Energy => "card_energy",
+        .Overflow => "card_overflow",
+    }
+}
+
+/// Name of the card's item.
+pub fn Upgrade.label(c: Upgrade) -> str {
+    match c {
+        .Speed => "Acceleration Card",
+        .Capacity => "Capacity Card",
+        .Redstone => "Redstone Card",
+        .Fuzzy => "Fuzzy Card",
+        .Inverter => "Inverter Card",
+        .Crafting => "Crafting Card",
+        .Energy => "Energy Card",
+        .Overflow => "Overflow Destruction Card",
+    }
+}
+
+/// The card items that storage cells do not add already.
+pub fn upgrade_items() -> Vec<ItemRow> {
+    [
+        ItemRow { path: c.path(), label: c.label(), stack: 64u16 }
+        for c in all_upgrades()
+        if !(c is .Fuzzy | .Inverter | .Overflow)
+    ]
+}
+
+/// The card that `item` is, if it is one.
+pub fn upgrade_of(item: u64) -> Option<Upgrade> {
+    for c in all_upgrades() {
+        if item == id_of(c.path()) {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+/// The cards a device takes.
+pub struct CardPlan {
+    /// How many it holds in all.
+    pub slots: u64
+    /// Each kind it takes, and how many of that kind at most.
+    pub most: Vec<(Upgrade, u64)>
+}
+
+/// A device that takes no cards.
+pub fn CardPlan.none() -> CardPlan {
+    CardPlan { slots: 0u64, most: Vec.new<(Upgrade, u64)>() }
+}
+
+/// How many cards of the kind `c` the device takes at most.
+pub fn CardPlan.limit(p: CardPlan, c: Upgrade) -> u64 {
+    for (kind, count) in p.most {
+        if kind == c {
+            return count
+        }
+    }
+    0u64
+}
+
+/// The cards that devices of kind `k` take. A device that learns to use a card gets it here.
+pub fn Kind.card_plan(k: Kind) -> CardPlan {
+    match k {
+        .Intake => CardPlan { slots: 5u64, most: [(Upgrade.Speed, 4u64), (Upgrade.Capacity, 5u64), (Upgrade.Redstone, 1u64), (Upgrade.Fuzzy, 1u64), (Upgrade.Inverter, 1u64)] },
+        .Outlet => CardPlan { slots: 5u64, most: [(Upgrade.Speed, 4u64), (Upgrade.Capacity, 5u64), (Upgrade.Redstone, 1u64), (Upgrade.Fuzzy, 1u64), (Upgrade.Crafting, 1u64)] },
+        .StorageBus => CardPlan { slots: 5u64, most: [(Upgrade.Capacity, 5u64), (Upgrade.Fuzzy, 1u64), (Upgrade.Inverter, 1u64), (Upgrade.Overflow, 1u64)] },
+        .IoPort => CardPlan { slots: 3u64, most: [(Upgrade.Speed, 3u64), (Upgrade.Redstone, 1u64)] },
+        .Burner => CardPlan { slots: 3u64, most: [(Upgrade.Speed, 3u64), (Upgrade.Energy, 3u64)] },
+        .Workcell => CardPlan { slots: 5u64, most: [(Upgrade.Speed, 5u64)] },
+        .Interface | .FlatInterface => CardPlan { slots: 1u64, most: [(Upgrade.Crafting, 1u64), (Upgrade.Fuzzy, 1u64)] },
+        .LevelEmitter => CardPlan { slots: 1u64, most: [(Upgrade.Fuzzy, 1u64), (Upgrade.Crafting, 1u64)] },
+        _ => CardPlan.none(),
+    }
+}
+
+/// The cards in a device.
+@derive(Copy)
+pub struct Upgrades {
+    /// How many of each kind, by the card's number.
+    pub held: [u8; 8]
+}
+
+/// A device without cards.
+pub fn Upgrades.none() -> Upgrades {
+    Upgrades { held: [0u8; 8] }
+}
+
+/// How many cards of the kind `c` are in the device.
+pub fn Upgrades.count(u: Upgrades, c: Upgrade) -> u64 {
+    u.held[c.code()].to_u64()
+}
+
+/// True when a card of the kind `c` is in the device.
+pub fn Upgrades.has(u: Upgrades, c: Upgrade) -> bool {
+    u.count(c) > 0u64
+}
+
+/// How many cards are in the device.
+pub fn Upgrades.total(u: Upgrades) -> u64 {
+    let sum: u64 = 0u64
+    for n in u.held {
+        sum = sum + n.to_u64()
+    }
+    sum
+}
+
+/// How many more cards of the kind `c` fit in a device that takes `plan`.
+pub fn Upgrades.room(u: Upgrades, plan: CardPlan, c: Upgrade) -> u64 {
+    least(minus(plan.slots, u.total()), minus(plan.limit(c), u.count(c)))
+}
+
+/// The cards one by one, as they sit in the slots on a screen.
+pub fn Upgrades.each(u: Upgrades) -> Vec<Upgrade> {
+    let out: Vec<Upgrade> = Vec.new<Upgrade>()
+    for c in all_upgrades() {
+        for _ in 0u64..u.count(c) {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// Notes that `count` cards of the kind `c` are in the device. For a block or part use
+/// `Node.set_cards`, which also does what follows from it.
+pub fn Upgrades.set(mut u: Upgrades, c: Upgrade, count: u64) {
+    u.held[c.code()] = count.to_u8()
+}
+
+/// The cards as they go into the save: the number of each kind, and how many.
+pub fn Upgrades.encode(u: Upgrades) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for c in all_upgrades() {
+        if u.has(c) {
+            out.push(c.code().to_u8())
+            out.push(u.count(c).to_u8())
+        }
+    }
+    out
+}
+
+/// Sets how many cards of the kind `c` are in this block or part, and what follows from it.
+pub fn Node.set_cards(mut n: Node, c: Upgrade, count: u64) {
+    n.upgrades.set(c, count)
+    n.level.vague = true
+    if n.kind.has_filter() {
+        if c == Upgrade.Capacity {
+            n.bus.resize(BUS_SLOTS + count * SLOTS_PER_CARD)
+        }
+        n.bus.stir()
+    }
+}
+
+/// Puts cards from a save into this block or part, as many as it takes.
+pub fn Node.restore_cards(mut n: Node, c: Upgrade, count: u64) {
+    let room: u64 = n.upgrades.room(n.kind.card_plan(), c)
+    if room > 0u64 && count > 0u64 {
+        let have: u64 = n.upgrades.count(c)
+        n.set_cards(c, have + least(count, room))
+    }
+}
+
+/// Reads back what `Upgrades.encode` wrote for a device that takes `plan`. A card this version does
+/// not know, or that does not fit, is left out.
+pub fn Upgrades.decode(data: [u8], plan: CardPlan) -> Option<Upgrades> {
+    let u: Upgrades = Upgrades.none()
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    let cards: Vec<Upgrade> = all_upgrades()
+    while r.remaining() > 0u64 {
+        let code: u64 = r.u8()?.to_u64()
+        let count: u64 = r.u8()?.to_u64()
+        if code < cards.len() {
+            u.set(cards[code], least(count, u.room(plan, cards[code])))
+        }
+    }
+    .Some(u)
+}
+
+/// Puts the cards that `Upgrades.encode` wrote into this block or part.
+pub fn Node.decode_cards(mut n: Node, data: [u8]) -> Option<bool> {
+    let u: Upgrades = Upgrades.decode(data, n.kind.card_plan())?
+    for c in all_upgrades() {
+        n.restore_cards(c, u.count(c))
+    }
+    .Some(true)
+}

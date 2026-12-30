@@ -1,0 +1,161 @@
+namespace bloodnet
+
+priv const MON_W: f32 = 348.0f32
+priv const MON_H: f32 = 228.0f32
+
+priv fn widget_title(names: Names, w: Widget) -> str {
+    if w.gauge.per_item() { "${w.gauge.label()}: ${names.label(w.item)}" } else { w.gauge.label() }
+}
+
+priv fn reading_text(rd: Reading) -> str {
+    if rd.full > 0u64 { "${short_count(rd.value)} / ${short_count(rd.full)}" } else { group(rd.value) }
+}
+
+priv fn draw_card(live: Live, online: bool, net: u64, w: Widget, i: u64, r: marrow.Rect, selected: bool) needs { marrow.Ui } {
+    marrow.Ui.surface(r, ui_fill(UI_WELL, if selected { UI_ACCENT } else { UI_LINE }))
+    ui_text("bloodnet.card.${i}.title", ui_fit(widget_title(live.names, w), r.w - 70.0f32), r.x + 4.0f32, r.y + 4.0f32, UI_DIM)
+    if !online {
+        ui_text("bloodnet.card.${i}.value", "offline", r.x + 4.0f32, r.y + 18.0f32, UI_BAD)
+        return
+    }
+    let rd: Reading = live.grid.read(net, w)
+    let color: u32 = if rd.alert { UI_BAD } else { UI_ACCENT }
+    let value: str = reading_text(rd)
+    match w.look {
+        .Number => {
+            marrow.Ui.glyph_run("bloodnet.card.${i}.value", value, r.x + 4.0f32, r.y + 17.0f32, 0u8, 2.0f32, if rd.alert { UI_BAD } else { UI_TEXT }, 0u8)
+        }
+        .Bar => {
+            ui_text_right("bloodnet.card.${i}.value", value, r.x + r.w - 4.0f32, r.y + 4.0f32, UI_TEXT)
+            ui_bar(marrow.rect(r.x + 4.0f32, r.y + 20.0f32, r.w - 8.0f32, 10.0f32), rd.value, rd.full, color)
+        }
+        .Chart => {
+            ui_text_right("bloodnet.card.${i}.value", value, r.x + r.w - 4.0f32, r.y + 4.0f32, UI_TEXT)
+            ui_spark(marrow.rect(r.x + 4.0f32, r.y + 15.0f32, r.w - 8.0f32, r.h - 19.0f32), rd.history, color)
+        }
+    }
+}
+
+/// The item after `item` in the network's stock, going round; 0 when storage is empty.
+priv fn next_stocked(ledger: Ledger, item: u64) -> u64 {
+    let n: u64 = ledger.stacks.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let at: u64 = if ledger.slot.lookup(item) is .Some(i) { (i + 1u64) % n } else { 0u64 }
+    ledger.stacks[at].item
+}
+
+/// The Monitor screen: its dashboard, and the controls that change it.
+pub fn draw_monitor(mut live: Live) needs { marrow.Ui } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else {
+        live.want_close = true
+        return
+    }
+    let .Some(bi) = live.grid.board_of.lookup(live.screen_pos) else {
+        live.want_close = true
+        return
+    }
+    let (ox, oy): (f32, f32) = ui_frame(th, "bloodnet.monitor", "Dashboard", MON_W, MON_H)
+    let online: bool = live.grid.graph.online(node)
+    let net: u64 = live.grid.graph.nodes[node].net
+    let count: u64 = live.grid.boards[bi].widgets.len()
+    if live.picked_widget >= count {
+        live.picked_widget = minus(count, 1u64)
+    }
+    for i in 0u64..count {
+        let w: Widget = live.grid.boards[bi].widgets[i]
+        let r: marrow.Rect = marrow.rect(ox + 8.0f32 + (i % 2u64).to_f32() * 168.0f32, oy + 20.0f32 + (i / 2u64).to_f32() * 42.0f32, 164.0f32, 38.0f32)
+        draw_card(live, online, net, w, i, r, i == live.picked_widget)
+        if marrow.Ui.sense("bloodnet.card.${i}", marrow.UiRole.Button, widget_title(live.names, w), r).clicked {
+            live.picked_widget = i
+        }
+    }
+    if count == 0u64 {
+        ui_text("bloodnet.monitor.empty", "This dashboard is empty. Add a tile below.", ox + 8.0f32, oy + 24.0f32, UI_DIM)
+    }
+
+    let by: f32 = oy + 190.0f32
+    let pick: u64 = live.picked_widget
+    if count > 0u64 {
+        let w: Widget = live.grid.boards[bi].widgets[pick]
+        if kit_vanilla.mc_button_sdk(th, "bloodnet.monitor.gauge", "Shows: ${w.gauge.label()}", true, marrow.rect(ox + 8.0f32, by, 112.0f32, 16.0f32)) {
+            let gauge: Gauge = w.gauge.next()
+            let item: u64 = if gauge.per_item() && w.item == 0u64 && online {
+                next_stocked(live.grid.states[live.grid.graph.nets[net].state].ledger, 0u64)
+            } else {
+                w.item
+            }
+            live.grid.boards[bi].widgets[pick] = Widget { gauge, look: w.look, item }
+            live.dirty = true
+        }
+        let look: str = match w.look {
+            .Number => "As: number",
+            .Bar => "As: bar",
+            .Chart => "As: chart",
+        }
+        if kit_vanilla.mc_button_sdk(th, "bloodnet.monitor.look", look, true, marrow.rect(ox + 124.0f32, by, 78.0f32, 16.0f32)) {
+            live.grid.boards[bi].widgets[pick] = Widget { gauge: w.gauge, look: w.look.next(), item: w.item }
+            live.dirty = true
+        }
+        let item_label: str = if w.gauge.per_item() { ui_fit(live.names.label(w.item), 120.0f32) } else { "All items" }
+        if kit_vanilla.mc_button_sdk(th, "bloodnet.monitor.item", item_label, w.gauge.per_item() && online, marrow.rect(ox + 206.0f32, by, 134.0f32, 16.0f32)) {
+            let item: u64 = next_stocked(live.grid.states[live.grid.graph.nets[net].state].ledger, w.item)
+            live.grid.boards[bi].widgets[pick] = Widget { gauge: w.gauge, look: w.look, item }
+            live.dirty = true
+        }
+    }
+    let by2: f32 = oy + 208.0f32
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.monitor.up", "Move up", count > 0u64 && pick > 0u64, marrow.rect(ox + 8.0f32, by2, 63.0f32, 16.0f32)) {
+        if live.grid.boards[bi].raise(pick) {
+            live.picked_widget = pick - 1u64
+            live.dirty = true
+        }
+    }
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.monitor.remove", "Remove", count > 0u64, marrow.rect(ox + 75.0f32, by2, 63.0f32, 16.0f32)) {
+        if live.grid.boards[bi].drop(pick) {
+            live.dirty = true
+        }
+    }
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.monitor.add", "Add tile", count < BOARD_WIDGETS_MAX, marrow.rect(ox + 142.0f32, by2, 63.0f32, 16.0f32)) {
+        if live.grid.boards[bi].add(Widget { gauge: Gauge.Storage, look: Look.Bar, item: 0u64 }) {
+            live.picked_widget = count
+            live.dirty = true
+        }
+    }
+    let pinned: bool = live.pinned && live.pin_pos == live.screen_pos
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.monitor.pin", if pinned { "Unpin" } else { "Pin to HUD" }, true, marrow.rect(ox + 209.0f32, by2, 64.0f32, 16.0f32)) {
+        live.pinned = !pinned
+        live.pin_pos = live.screen_pos
+    }
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.close", "Close", true, marrow.rect(ox + 277.0f32, by2, 63.0f32, 16.0f32)) {
+        live.want_close = true
+    }
+}
+
+/// The pinned dashboard: a Monitor's tiles as a short list in the corner of the HUD.
+pub fn draw_pinned(live: Live) needs { marrow.Ui } {
+    let .Some(node) = live.grid.graph.find(live.pin_pos) else { return }
+    let .Some(bi) = live.grid.board_of.lookup(live.pin_pos) else { return }
+    let count: u64 = live.grid.boards[bi].widgets.len()
+    if count == 0u64 {
+        return
+    }
+    let w: f32 = 132.0f32
+    ui_rect(4.0f32, 4.0f32, w, 6.0f32 + count.to_f32() * 11.0f32, 0x101216C8u32)
+    ui_rect(4.0f32, 4.0f32, 2.0f32, 6.0f32 + count.to_f32() * 11.0f32, UI_ACCENT)
+    let online: bool = live.grid.graph.online(node)
+    let net: u64 = live.grid.graph.nodes[node].net
+    for i in 0u64..count {
+        let wd: Widget = live.grid.boards[bi].widgets[i]
+        let y: f32 = 7.0f32 + i.to_f32() * 11.0f32
+        ui_text("bloodnet.pin.${i}.title", ui_fit(widget_title(live.names, wd), 74.0f32), 10.0f32, y, UI_DIM)
+        if online {
+            let rd: Reading = live.grid.read(net, wd)
+            ui_text_right("bloodnet.pin.${i}.value", reading_text(rd), w, y, if rd.alert { UI_BAD } else { UI_TEXT })
+        } else {
+            ui_text_right("bloodnet.pin.${i}.value", "offline", w, y, UI_BAD)
+        }
+    }
+}

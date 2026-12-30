@@ -1,0 +1,284 @@
+namespace bloodnet
+
+// Storage cells as items: which item is which cell, and how a cell gets from the save into a
+// player's hands and back. A new cell is a plain item with no record; it gets one the first time
+// it is put into a machine, and loses it again when it comes out blank.
+
+/// One item of the storage system.
+pub struct ItemRow {
+    /// Registry path, as in `bloodnet:<path>`.
+    pub path: str
+    /// Name shown to players.
+    pub label: str
+    /// How many fit in one slot.
+    pub stack: u16
+}
+
+/// Registry path of a storage component, which sets the size of the cell it is built into.
+pub fn component_path(tier: u8) -> str {
+    "cell_component_${cell_size(tier)}"
+}
+
+/// Every item the storage system adds.
+pub fn storage_items() -> Vec<ItemRow> {
+    let out: Vec<ItemRow> = [ItemRow { path: "cell_housing", label: "Cell Housing", stack: 64u16 }]
+    for tier in 0u8..CELL_TIERS {
+        out.push(ItemRow { path: component_path(tier), label: "${cell_size(tier)} Cell Component", stack: 64u16 })
+    }
+    for tier in 0u8..CELL_TIERS {
+        out.push(ItemRow { path: cell_path(tier, Stuff.Items), label: "${cell_size(tier)} Item Cell", stack: 1u16 })
+    }
+    for tier in 0u8..CELL_TIERS {
+        out.push(ItemRow { path: cell_path(tier, Stuff.Fluids), label: "${cell_size(tier)} Fluid Cell", stack: 1u16 })
+    }
+    out.push(ItemRow { path: VIEW_CELL_PATH, label: "View Cell", stack: 1u16 })
+    for card in all_cards() {
+        out.push(ItemRow { path: card.path(), label: card.label(), stack: 64u16 })
+    }
+    out
+}
+
+/// Registry path of the View Cell's item.
+pub const VIEW_CELL_PATH: str = "view_cell"
+
+/// The card that `item` is, if it is one.
+pub fn card_of(item: u64) -> Option<Card> {
+    for card in all_cards() {
+        if item == id_of(card.path()) {
+            return .Some(card)
+        }
+    }
+    .None
+}
+
+/// The size and use of the cell that `item` is, if it is one.
+pub fn cell_kind_of(item: u64) -> Option<(u8, Stuff)> {
+    for tier in 0u8..CELL_TIERS {
+        if item == id_of(cell_path(tier, Stuff.Items)) {
+            return .Some((tier, Stuff.Items))
+        }
+        if item == id_of(cell_path(tier, Stuff.Fluids)) {
+            return .Some((tier, Stuff.Fluids))
+        }
+    }
+    .None
+}
+
+/// The item that stands for this cell.
+pub fn Cell.item(c: Cell) -> u64 {
+    id_of(if c.view { VIEW_CELL_PATH } else { cell_path(c.tier, c.stuff) })
+}
+
+/// True for the items that stand for a cell: storage cells and View Cells.
+pub fn is_cell_item(item: u64) -> bool {
+    item == id_of(VIEW_CELL_PATH) || cell_kind_of(item) is .Some(_)
+}
+
+/// What a stack turned out to be when a machine asked for a cell.
+@derive(Copy, Eq)
+pub enum CellFound {
+    /// The cell with this id. A plain new cell got its record just now.
+    Cell { id: u64 },
+    /// Not a cell.
+    Other,
+    /// A cell whose data is not ours: renamed in an anvil, or from another world.
+    Unknown,
+}
+
+/// The storage cell or View Cell that the stack `h` stands for.
+pub fn Grid.cell_in(mut g: Grid, h: Held) -> CellFound {
+    if h.count == 0u64 || !is_cell_item(h.item) {
+        return .Other
+    }
+    if h.aux == 0u64 {
+        if cell_kind_of(h.item) is .Some((tier, stuff)) {
+            return .Cell { id: g.new_cell(tier, stuff) }
+        }
+        return .Cell { id: g.new_view() }
+    }
+    if g.known_cell(h) is .Some(id) { .Cell { id } } else { .Unknown }
+}
+
+/// The id of the used cell that the stack `h` stands for. Nothing for a plain new one.
+pub fn Grid.known_cell(g: Grid, h: Held) -> Option<u64> {
+    let .Some(c) = h.carried() else { return .None }
+    if c.what != CARRY_CELL {
+        return .None
+    }
+    let .Some(at) = g.cell_of.lookup(c.id) else { return .None }
+    if g.cells[at].item() == h.item { .Some(c.id) } else { .None }
+}
+
+/// True when the number `item` is that of a storage cell with something in it. As in AE2, such a
+/// cell does not go into a cell itself; an empty one does, whatever it is set to.
+pub fn Grid.is_loaded_cell(g: Grid, item: u64) -> bool {
+    let .Some(at) = g.specials.find(item) else { return false }
+    let .Some(c) = carried_in(g.specials.list[at].data.view_of()) else { return false }
+    let .Some(cell) = g.cell_of.lookup(c.id) else { return false }
+    c.what == CARRY_CELL && g.cells[cell].total > 0u64
+}
+
+/// What to say about a cell that `cell_in` could not place.
+pub const CELL_UNKNOWN: str = "This cell is not known in this world. If it has a name from an anvil, that has to come off first."
+
+/// How full the cell is, in the words shown wherever a cell is looked at. For a View Cell, how
+/// much it is set to.
+pub fn Cell.lines(c: Cell) -> Vec<str> {
+    if c.view {
+        let n: u64 = c.program.entries.len()
+        return [if n == 0u64 { "shows everything" } else if n == 1u64 { "1 line in its filter" } else { "${n} lines in its filter" }]
+    }
+    let kinds: str = if c.stuff == Stuff.Fluids { "fluids" } else { "types" }
+    ["${group(c.used())} of ${group(c.bytes())} bytes", "${c.stacks.len()} of ${c.types_max()} ${kinds}"]
+}
+
+/// Takes a cell's record away when nothing would be lost by it, so that it goes back to being a
+/// plain new cell. Returns true when it did.
+pub fn Grid.retire_blank(mut g: Grid, id: u64) -> bool {
+    let .Some(at) = g.cell_of.lookup(id) else { return false }
+    if !g.cells[at].is_blank() {
+        return false
+    }
+    g.drop_cell(id)
+    true
+}
+
+/// Puts the cell `id`, which is in no machine any more, into the player's slot `slot`.
+pub fn Live.cell_to_slot(mut live: Live, player: u32, slot: u16, id: u64) -> bool needs { marrow.WorldWrite } {
+    let .Some(at) = live.grid.cell_of.lookup(id) else { return false }
+    let item: u64 = live.grid.cells[at].item()
+    if live.grid.cells[at].is_blank() {
+        if !marrow.WorldWrite.set_player_slot(player, slot, stack_of(item, 1u64)) {
+            return false
+        }
+        live.grid.drop_cell(id)
+        live.dirty = true
+        return true
+    }
+    let c: Carried = Carried { what: CARRY_CELL, id }
+    if !c.teach() || !put_carried(player, slot, item, c) {
+        return false
+    }
+    live.dirty = true
+    true
+}
+
+/// Hands the cell `id` to the player, in the first empty slot. Returns false, and changes
+/// nothing, when there is none.
+pub fn Live.cell_to_player(mut live: Live, player: u32, id: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0u64..INV_SLOTS {
+        let slot: u16 = inv_slot(hand_order(i))
+        if held_of(marrow.WorldRead.player_slot_get(player, slot)).count == 0u64 {
+            return live.cell_to_slot(player, slot, id)
+        }
+    }
+    false
+}
+
+/// Drops the cell `id`, which is in no machine any more, at `pos` with everything in it.
+pub fn Live.cell_to_ground(mut live: Live, pos: Pos, id: u64) needs { marrow.WorldWrite } {
+    let .Some(at) = live.grid.cell_of.lookup(id) else { return }
+    let item: u64 = live.grid.cells[at].item()
+    live.dirty = true
+    if live.grid.retire_blank(id) {
+        drop_plain(pos, item, 1u64)
+        return
+    }
+    let c: Carried = Carried { what: CARRY_CELL, id }
+    let _: bool = c.teach()
+    drop_carried(pos, item, c)
+}
+
+/// Drops `count` of the item with the number `item` where `pos` is, in stacks that a slot can hold.
+/// When the game does not take its data just now it falls later.
+pub fn Grid.drop_stack(mut g: Grid, pos: Pos, item: u64, count: u64) needs { marrow.WorldWrite } {
+    if count == 0u64 {
+        return
+    }
+    let .Some(r) = g.real(item) else {
+        g.crafts.spill.push(Spill { pos, item, count })
+        return
+    }
+    let key: resource.ResourceKey = resource.key_new(.Item, content.canonical_fold_id28(r.item), r.meta)
+    let size: u64 = stack_max(g.crafts.sizes, item)
+    let left: u64 = count
+    while left > 0u64 {
+        let some: u64 = least(left, size)
+        let _: ai.EntityId = marrow.WorldWrite.drop_item(pos.dim, pos.drop_point(), resource.stack_new(key, to_delta(some)))
+        left = left - some
+    }
+}
+
+/// Drops `count` of a plain item where `pos` is.
+pub fn drop_plain(pos: Pos, item: u64, count: u64) needs { marrow.WorldWrite } {
+    let at: marrow.Vec3d = pos.drop_point()
+    let key: resource.ResourceKey = resource.key_new(.Item, content.canonical_fold_id28(item), 0u32)
+    let _: ai.EntityId = marrow.WorldWrite.drop_item(pos.dim, at, resource.stack_new(key, to_delta(count)))
+}
+
+/// The hotbar slot that a player holds `item` in: the one in their hand, or the first with the
+/// item when they have turned to another since the click.
+pub fn hand_slot(player: u32, item: u64) -> Option<u16> needs { marrow.WorldRead } {
+    let slots: Vec<u16> = [marrow.WorldRead.player_selected_slot(player.to_u64()).to_u16()]
+    for i in 0u16..9u16 {
+        slots.push(i)
+    }
+    for slot in slots {
+        let h: Held = held_of(marrow.WorldRead.player_slot_get(player, slot))
+        if h.count > 0u64 && h.item == item {
+            return .Some(slot)
+        }
+    }
+    .None
+}
+
+/// Ticks between looks at what the player holds.
+priv const HAND_EVERY: u64 = 4u64
+
+/// Notes which cell the player holds, so that the HUD can say how full it is.
+pub fn Live.watch_hand(mut live: Live) needs { marrow.WorldRead } {
+    if live.grid.tick % HAND_EVERY != 0u64 {
+        return
+    }
+    let slot: u16 = marrow.WorldRead.player_selected_slot(marrow.LOCAL_PLAYER_ID.to_u64()).to_u16()
+    live.hand_cell = live.grid.known_cell(held_of(marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, slot))) ?? 0u64
+}
+
+/// Above the hotbar: how full the cell in the player's hand is.
+pub fn draw_hand_cell(live: Live) needs { marrow.Ui } {
+    if live.hand_cell == 0u64 {
+        return
+    }
+    let .Some(at) = live.grid.cell_of.lookup(live.hand_cell) else { return }
+    let text: str = "${cell_label(live.grid.cells[at])}: "
+    for line in live.grid.cells[at].lines() {
+        text = if text.ends_with(": ") { "${text}${line}" } else { "${text}, ${line}" }
+    }
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    let w: f32 = ui_text_w(text)
+    let x: f32 = ((vw - w) * 0.5f32).floor()
+    let y: f32 = (vh - 58.0f32).floor()
+    marrow.Ui.surface(marrow.rect(x - 5.0f32, y - 3.0f32, w + 10.0f32, 16.0f32), ui_fill(0x101216D0u32, 0u32))
+    ui_text("bloodnet.hand", text, x, y, UI_TEXT)
+    if !live.grid.cells[at].view {
+        ui_bar(marrow.rect(x, y + 9.0f32, w, 2.0f32), live.grid.cells[at].used(), live.grid.cells[at].bytes(), light_color(live.grid.cells[at].light()))
+    }
+}
+
+/// Name of the cell's item.
+pub fn cell_label(c: Cell) -> str {
+    if c.view {
+        return "View Cell"
+    }
+    "${cell_size(c.tier)} ${if c.stuff == Stuff.Fluids { "Fluid" } else { "Item" }} Cell"
+}
+
+/// The colour of a cell's light on a screen.
+pub fn light_color(l: CellLight) -> u32 {
+    match l {
+        .Empty => UI_OK,
+        .Some => 0x4C9BE8FFu32,
+        .TypesFull => 0xF08A35FFu32,
+        .Full => UI_BAD,
+    }
+}

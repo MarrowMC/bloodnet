@@ -1,0 +1,38 @@
+namespace bloodnet
+
+test "the number on an item leads back to its record" {
+    let a: Carried = Carried { what: CARRY_CELL, id: 1u64 }
+    let b: Carried = Carried { what: CARRY_PATTERN, id: 1u64 }
+    let far: Carried = Carried { what: 7u8, id: CARRY_ID_MAX }
+    assert a.meta() != b.meta()
+    assert carried_by(a.meta().to_u64()) == .Some(a)
+    assert carried_by(b.meta().to_u64()) == .Some(b)
+    assert carried_by(far.meta().to_u64()) == .Some(far)
+}
+
+test "other data on a stack is not taken for a record" {
+    assert carried_by(0u64) == .None
+    // The game's own numbers count up from 1; other mods use the upper half.
+    assert carried_by(12345u64) == .None
+    assert carried_by(0x8000_0001u64) == .None
+    assert carried_by(0xC000_0001u64) == .None
+    assert carried_by(0x1_C800_0001u64) == .None
+}
+
+test "a record's number is written the way the game writes a repair cost" {
+    let w: Vec<u8> = Carried { what: CARRY_CELL, id: 0x2BCDEFu64 }.wire()
+    let head: Vec<u8> = [
+        0x4Du8, 0x43u8, 0x50u8, 0x31u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+        0xE7u8, 0x9Cu8, 0x4Du8, 0xE0u8, 0xF1u8, 0u8, 0x52u8, 0xA7u8, 0x15u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8,
+    ]
+    assert w.len() == 54u64
+    assert w.slice(0u64, 28u64) == head
+    assert w.slice(49u64, 54u64) == [3u8, 0x48u8, 0x2Bu8, 0xCDu8, 0xEFu8]
+}
+
+test "every cell is handed over when a world loads" {
+    let g: Grid = Grid.unmetered()
+    let a: u64 = g.new_cell(0u8, Stuff.Items)
+    let b: u64 = g.new_cell(1u8, Stuff.Fluids)
+    assert g.all_carried() == [Carried { what: CARRY_CELL, id: a }, Carried { what: CARRY_CELL, id: b }]
+}

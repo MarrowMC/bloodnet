@@ -1,0 +1,551 @@
+namespace bloodnet
+
+// The analyser's copy of one network: where every block is, how they are joined, and what each
+// is doing. It is made on the server tick, and only while somebody holds the Network Tool or
+// has the analyser open; the screens and the overlay in the world draw from it alone.
+
+/// Ticks between two refreshes of the figures.
+pub const SCAN_EVERY: u64 = 10u64
+/// Seconds that the figures for moving items are averaged over.
+pub const FLOW_SECONDS: u64 = 5u64
+
+/// One block or part of the network.
+@derive(Copy)
+pub struct Spot {
+    pub pos: Pos
+    pub kind: Kind
+    pub tint: u8
+    /// The fabrication line it is a machine of, as an index in `Fabs.lines`, or `NONE`.
+    pub line: u64
+    /// Its index in `Graph.nodes`, good for as long as `Scan.version` is that of the graph.
+    pub node: u64
+    /// The next block on the way to the root, as an index in `Scan.spots`, or `NONE`.
+    pub parent: u64
+    pub depth: u32
+    /// Energy it puts in and takes out, in thousandths of a BU a tick.
+    pub made: u64
+    pub used: u64
+    /// Items that pass here towards the root and away from it, in tenths of an item a second.
+    pub up: u64
+    pub down: u64
+    /// What most of them were.
+    pub item: u64
+    /// Channels that pass through it, its own included, and how many it can pass on: 0 for a
+    /// Controller, which has no limit of its own.
+    pub channels: u64
+    pub limit: u64
+    /// True for a device that works on a channel, and true for one that has none and stands still.
+    pub served: bool
+    pub starved: bool
+    /// For a Drive: bytes in use and bytes in all.
+    pub held: u64
+    pub room: u64
+    /// For a Drive: the cells in it, and how many of those are full.
+    pub cells: u64
+    pub packed: u64
+    /// The worst thing wrong here now, or `.None`.
+    pub trouble: Option<Severity>
+    /// The tick it last had a fault, or 0.
+    pub last_fault: u64
+}
+
+/// What one device or Drive moved in one second: items, or fluid by the eighth of a bucket.
+@derive(Copy)
+pub struct Tally {
+    pub spot: u64
+    pub item: u64
+    pub amount: u64
+    /// True towards the root.
+    pub up: bool
+}
+
+/// Something wrong, and since when.
+@derive(Copy)
+pub struct Finding {
+    pub fault: Fault
+    pub since: u64
+}
+
+/// The copy.
+pub struct Scan {
+    /// True while somebody looks.
+    pub on: bool
+    /// The block that was pointed at last. Its network is the one that is copied.
+    pub anchor: Option<Pos>
+    /// True once there is something to show.
+    pub ready: bool
+    /// The network's records, as an index in `Grid.states`.
+    pub state: u64
+    /// `Graph.version` the layout was copied at.
+    pub version: u64
+    /// Goes up whenever the layout is copied again, and whenever the figures are.
+    pub shape: u64
+    pub beat: u64
+    pub spots: Vec<Spot>
+    pub at: Map<Pos, u64>
+    /// Six per spot: the spot joined to it across each face, or `NONE`.
+    pub next: Vec<u64>
+    pub root: u64
+    pub summary: Summary
+    /// Channels a channel tunnel passes on, 0 for no limit.
+    pub tunnel_limit: u64
+    /// Fluids in storage, all kinds together, in thousandths of a bucket.
+    pub fluid: u64
+    pub findings: Vec<Finding>
+    /// How many there are of each kind, the most common first.
+    pub kinds: Vec<(Kind, u64)>
+    /// What moved in each of the last few seconds, newest last.
+    pub recent: Vec<Vec<Tally>>
+    /// `SERIES_LEN` per spot: items a second towards the root and away from it.
+    priv ups: Vec<u32>
+    priv downs: Vec<u32>
+    /// Seconds recorded in them.
+    pub seconds: u64
+    /// False until the first full second begins: what is counted before that is thrown away.
+    priv counting: bool
+    /// The largest figures of any spot, for the scale of the layers.
+    pub most_made: u64
+    pub most_used: u64
+    pub most_flow: u64
+    /// When the last fault was seen anywhere in the network; 0 when there was none.
+    pub last_fault: u64
+    /// The tick the copy was last refreshed at.
+    pub tick: u64
+}
+
+/// No network yet.
+pub fn Scan.new() -> Scan {
+    Scan {
+        on: false
+        anchor: .None
+        ready: false
+        state: NONE
+        version: 0u64
+        shape: 0u64
+        beat: 0u64
+        spots: Vec.new<Spot>()
+        at: Map.new<Pos, u64>()
+        next: Vec.new<u64>()
+        root: 0u64
+        summary: summary_none()
+        tunnel_limit: 0u64
+        fluid: 0u64
+        findings: Vec.new<Finding>()
+        kinds: Vec.new<(Kind, u64)>()
+        recent: Vec.new<Vec<Tally>>()
+        ups: Vec.new<u32>()
+        downs: Vec.new<u32>()
+        seconds: 0u64
+        counting: false
+        most_made: 0u64
+        most_used: 0u64
+        most_flow: 0u64, last_fault: 0u64
+        tick: 0u64
+    }
+}
+
+priv fn summary_none() -> Summary {
+    Summary {
+        online: false, hearts: 0u64, blocks: 0u64, cables: 0u64, devices: 0u64, cells: 0u64, capacity: 0u64, used: 0u64, stored: 0u64,
+        types: 0u64, max_depth: 0u32, flow: 0u64, channels: 0u64, wanted: 0u64, ad_hoc: 0u64, faults: 0u64, energy: 0u64, energy_cap: 0u64,
+        made: 0u64, spent: 0u64, endless: false,
+    }
+}
+
+/// The network to copy: that of the block pointed at, or, once that block is gone, the one that
+/// was copied before.
+priv fn Scan.pick(s: Scan, g: Grid) -> u64 {
+    if s.anchor is .Some(pos) {
+        if g.graph.find(pos) is .Some(node) {
+            return g.graph.nodes[node].net
+        }
+        for n in 0u64..g.graph.nets.len() {
+            if g.graph.nets[n].state == s.state {
+                return n
+            }
+        }
+    }
+    NONE
+}
+
+/// A block of the network that is copied: the one pointed at last, or its root if that is gone.
+pub fn Scan.home(s: Scan, g: Grid) -> Option<Pos> {
+    let net: u64 = s.pick(g)
+    if net == NONE {
+        return .None
+    }
+    if s.anchor is .Some(pos) {
+        if g.graph.find(pos) is .Some(_) {
+            return .Some(pos)
+        }
+    }
+    .Some(g.graph.nets[net].root_pos)
+}
+
+/// Starts looking, or keeps at it. Call once a tick while somebody looks, before anything moves.
+pub fn Scan.run(mut s: Scan, mut g: Grid) {
+    if g.graph.dirty {
+        return
+    }
+    let net: u64 = s.pick(g)
+    if net == NONE {
+        s.stop(mut g)
+        s.ready = false
+        return
+    }
+    let state: u64 = g.graph.nets[net].state
+    if !s.on || state != s.state {
+        s.on = true
+        g.trace.on = true
+        g.trace.moves.clear()
+        s.recent.clear()
+        s.seconds = 0u64
+        s.counting = false
+        s.ready = false
+    }
+    let fresh: bool = !s.ready || s.version != g.graph.version || state != s.state
+    if fresh {
+        s.copy_layout(g, net)
+        s.state = state
+        s.ready = true
+    }
+    let second: bool = g.tick % TICKS_PER_SECOND == 0u64
+    if second && s.counting {
+        s.close_second(mut g)
+    } else if second {
+        s.counting = true
+        g.trace.moves.clear()
+    }
+    if fresh || g.tick % SCAN_EVERY == 0u64 {
+        s.copy_figures(g, net, fresh || second)
+    }
+}
+
+/// Stops looking. What was copied stays, for the next time the tool is taken in hand.
+pub fn Scan.stop(mut s: Scan, mut g: Grid) {
+    if s.on {
+        s.on = false
+        g.trace.on = false
+        g.trace.moves.clear()
+    }
+}
+
+priv fn Scan.copy_layout(mut s: Scan, g: Grid, net: u64) {
+    let old: Map<Pos, u64> = move s.at
+    s.at = Map.new<Pos, u64>()
+    s.spots.clear()
+    s.next.clear()
+    s.kinds.clear()
+    let of_node: Vec<u64> = Vec.filled<u64>(g.graph.nodes.len(), NONE)
+    for i in 0u64..g.graph.nodes.len() {
+        if g.graph.nodes[i].net != net {
+            continue
+        }
+        let pos: Pos = g.graph.nodes[i].pos
+        let kind: Kind = g.graph.nodes[i].kind
+        of_node[i] = s.spots.len()
+        s.at.insert(pos, s.spots.len())
+        s.spots.push(Spot {
+            pos
+            kind
+            tint: g.graph.nodes[i].tint
+            line: g.fabs.line_of.lookup(pos) ?? NONE
+            node: i
+            parent: NONE
+            depth: g.graph.nodes[i].depth
+            made: 0u64
+            used: 0u64
+            up: 0u64
+            down: 0u64
+            item: 0u64
+            channels: g.graph.nodes[i].channels
+            limit: if kind == Kind.Heart { 0u64 } else { g.graph.tuning.channels_of(kind) }
+            served: kind.need() != Need.None && g.graph.nodes[i].fed
+            starved: !g.graph.nodes[i].fed
+            held: 0u64
+            room: 0u64
+            cells: 0u64
+            packed: 0u64
+            trouble: .None
+            last_fault: 0u64
+        })
+        let k: u64 = loop (k: u64 = 0u64) {
+            if k >= s.kinds.len() || s.kinds[k].0 == kind {
+                break k
+            }
+            continue(k + 1u64)
+        }
+        if k == s.kinds.len() {
+            s.kinds.push((kind, 1u64))
+        } else {
+            s.kinds[k].1 = s.kinds[k].1 + 1u64
+        }
+    }
+    // Devices before cables, and of each the most common first.
+    s.kinds.sort_by { (a: (Kind, u64), b: (Kind, u64)) -> std.Ordering => if a.0.is_cable() != b.0.is_cable() { if a.0.is_cable() { std.Ordering.Greater } else { std.Ordering.Less } } else if a.1 != b.1 { b.1.cmp(a.1) } else { a.0.code().cmp(b.0.code()) } }
+    s.root = of_node[g.graph.nets[net].root]
+    let count: u64 = s.spots.len()
+    for i in 0u64..count {
+        let node: u64 = s.spots[i].node
+        let up: u64 = g.graph.nodes[node].parent
+        s.spots[i].parent = if up == NONE { NONE } else { of_node[up] }
+        for face in 0u8..6u8 {
+            let there: u64 = g.graph.across(node, face)
+            s.next.push(if there == NONE { NONE } else { of_node[there] })
+        }
+    }
+    // Each block keeps the last minute it was seen moving items.
+    let ups: Vec<u32> = Vec.filled<u32>(count * SERIES_LEN, 0u32)
+    let downs: Vec<u32> = Vec.filled<u32>(count * SERIES_LEN, 0u32)
+    let moved_to: Vec<u64> = Vec.filled<u64>(old.len(), NONE)
+    for i in 0u64..count {
+        let .Some(was) = old.lookup(s.spots[i].pos) else { continue }
+        moved_to[was] = i
+        for t in 0u64..SERIES_LEN {
+            ups[i * SERIES_LEN + t] = s.ups[was * SERIES_LEN + t]
+            downs[i * SERIES_LEN + t] = s.downs[was * SERIES_LEN + t]
+        }
+    }
+    s.ups = move ups
+    s.downs = move downs
+    for r in 0u64..s.recent.len() {
+        let kept: Vec<Tally> = Vec.new<Tally>()
+        for t in s.recent[r] {
+            if t.spot < moved_to.len() && moved_to[t.spot] != NONE {
+                kept.push(Tally { spot: moved_to[t.spot], ..t })
+            }
+        }
+        s.recent[r] = move kept
+    }
+    s.version = g.graph.version
+    s.shape = s.shape + 1u64
+}
+
+/// Turns what was traced since the last call into tallies, and adds it to every block on the way
+/// between the device or Drive and the root.
+priv fn Scan.close_second(mut s: Scan, mut g: Grid) {
+    let drive_of: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0u64..s.spots.len() {
+        if s.spots[i].kind == Kind.Drive {
+            for id in g.graph.nodes[s.spots[i].node].slots {
+                if id != 0u64 {
+                    drive_of.insert(id, i)
+                }
+            }
+        }
+    }
+    let now: Vec<Tally> = Vec.new<Tally>()
+    g.trace.moves.for_each { k, amount =>
+        let spot: Option<u64> = if k.cell == 0u64 { s.at.lookup(k.pos) } else { drive_of.lookup(k.cell) }
+        if spot is .Some(i) {
+            // What a device brings in goes to the root; what goes into a Drive comes from there.
+            now.push(Tally { spot: i, item: k.item, amount: g.units(k.item, amount), up: k.outward == (k.cell != 0u64) })
+        }
+    }
+    g.trace.moves.clear()
+    let slot: u64 = s.seconds % SERIES_LEN
+    for i in 0u64..s.spots.len() {
+        s.ups[i * SERIES_LEN + slot] = 0u32
+        s.downs[i * SERIES_LEN + slot] = 0u32
+    }
+    for t in now {
+        let add: u32 = least(t.amount, 1000000u64).to_u32()
+        let at: u64 = t.spot
+        while at != NONE {
+            let cell: u64 = at * SERIES_LEN + slot
+            if t.up {
+                s.ups[cell] = s.ups[cell] + add
+            } else {
+                s.downs[cell] = s.downs[cell] + add
+            }
+            at = s.spots[at].parent
+        }
+    }
+    s.seconds = s.seconds + 1u64
+    if s.recent.len() >= FLOW_SECONDS {
+        for i in 1u64..s.recent.len() {
+            s.recent.swap(i - 1u64, i)
+        }
+        s.recent.truncate(s.recent.len() - 1u64)
+    }
+    s.recent.push(move now)
+}
+
+/// The seconds the figures for moving items are averaged over at the moment.
+priv fn Scan.span(s: Scan) -> u64 {
+    most(s.recent.len(), 1u64)
+}
+
+/// Works out from the last few seconds how much passes each block, and what most of it is.
+priv fn Scan.settle_flow(mut s: Scan, g: Grid) {
+    let count: u64 = s.spots.len()
+    let all: Vec<Tally> = Vec.new<Tally>()
+    for r in s.recent {
+        for t in r {
+            all.push(t)
+        }
+    }
+    all.sort_by { (a: Tally, b: Tally) -> std.Ordering => a.item.cmp(b.item) }
+    let ups: Vec<u64> = Vec.filled<u64>(count, 0u64)
+    let downs: Vec<u64> = Vec.filled<u64>(count, 0u64)
+    let of_item: Vec<u64> = Vec.filled<u64>(count, 0u64)
+    let best: Vec<u64> = Vec.filled<u64>(count, 0u64)
+    let costs: Vec<u64> = Vec.filled<u64>(count, 0u64)
+    let touched: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..count {
+        s.spots[i].item = 0u64
+    }
+    for n in 0u64..all.len() {
+        let t: Tally = all[n]
+        if s.spots[t.spot].kind != Kind.Drive {
+            costs[t.spot] = costs[t.spot] + least(t.amount, 1u64 << 40u64) * g.graph.tuning.per_item()
+        }
+        let at: u64 = t.spot
+        while at != NONE {
+            if t.up {
+                ups[at] = ups[at] + t.amount
+            } else {
+                downs[at] = downs[at] + t.amount
+            }
+            if of_item[at] == 0u64 {
+                touched.push(at)
+            }
+            of_item[at] = of_item[at] + t.amount
+            at = s.spots[at].parent
+        }
+        if n + 1u64 == all.len() || all[n + 1u64].item != t.item {
+            for i in touched {
+                if of_item[i] > best[i] {
+                    best[i] = of_item[i]
+                    s.spots[i].item = t.item
+                }
+                of_item[i] = 0u64
+            }
+            touched.clear()
+        }
+    }
+    let secs: u64 = s.span()
+    s.most_flow = 0u64
+    for i in 0u64..count {
+        s.spots[i].up = (ups[i] * 10u64 + secs / 2u64) / secs
+        s.spots[i].down = (downs[i] * 10u64 + secs / 2u64) / secs
+        s.spots[i].used = costs[i] / (secs * TICKS_PER_SECOND)
+        if i != s.root {
+            s.most_flow = most(s.most_flow, s.spots[i].up + s.spots[i].down)
+        }
+    }
+}
+
+priv fn Scan.copy_figures(mut s: Scan, g: Grid, net: u64, slow: bool) {
+    s.settle_flow(g)
+    s.summary = g.summary(net)
+    s.tunnel_limit = g.graph.tuning.tunnel_channels()
+    s.fluid = g.fluid_in(g.graph.nets[net].state)
+    let online: bool = s.summary.online
+    if slow {
+        s.findings.clear()
+        for fault in g.faults(net) {
+            let since: u64 = g.watch.since(fault.kind, fault.pos) ?? g.tick
+            s.findings.push(Finding { fault, since })
+        }
+    }
+    s.most_made = 0u64
+    s.most_used = 0u64
+    s.last_fault = 0u64
+    for i in 0u64..s.spots.len() {
+        let node: u64 = s.spots[i].node
+        let kind: Kind = s.spots[i].kind
+        let used: u64 = s.spots[i].used + (if online { g.own_draw(node) + g.fab_draw(s.spots[i].pos) } else { 0u64 })
+        let made: u64 = if kind is .Burner | .Pacemaker || kind.takes_power() { g.graph.nodes[node].out } else { 0u64 }
+        s.spots[i].used = used
+        s.spots[i].made = made
+        s.most_used = most(s.most_used, used)
+        s.most_made = most(s.most_made, made)
+        s.spots[i].trouble = .None
+        s.spots[i].last_fault = g.watch.last.lookup(s.spots[i].pos) ?? 0u64
+        s.last_fault = most(s.last_fault, s.spots[i].last_fault)
+        if kind == Kind.Drive {
+            let (held, room): (u64, u64) = g.drive_fill(node)
+            s.spots[i].held = held
+            s.spots[i].room = room
+            let (cells, packed): (u64, u64) = g.drive_cells(node)
+            s.spots[i].cells = cells
+            s.spots[i].packed = packed
+        }
+    }
+    // The worst comes first, so the first one found at a block is the one to show.
+    for f in s.findings {
+        if s.at.lookup(f.fault.pos) is .Some(i) {
+            if s.spots[i].trouble is .None {
+                s.spots[i].trouble = .Some(f.fault.kind.severity())
+            }
+            s.spots[i].last_fault = g.tick
+            s.last_fault = g.tick
+        }
+    }
+    s.tick = g.tick
+    s.beat = s.beat + 1u64
+}
+
+/// The last minute of spot `i`, one value a second and oldest first: items towards the root, and
+/// items away from it. Shorter when nobody has looked for a minute yet.
+pub fn Scan.minute(s: Scan, i: u64) -> (Vec<f32>, Vec<f32>) {
+    let up: Vec<f32> = Vec.new<f32>()
+    let down: Vec<f32> = Vec.new<f32>()
+    let have: u64 = least(s.seconds, SERIES_LEN)
+    for t in 0u64..have {
+        let slot: u64 = i * SERIES_LEN + (s.seconds - have + t) % SERIES_LEN
+        up.push(s.ups[slot].to_f32())
+        down.push(s.downs[slot].to_f32())
+    }
+    (up, down)
+}
+
+/// What passes spot `i` lately, the most first: item, and tenths a second towards the root and
+/// away from it.
+pub fn Scan.through(s: Scan, i: u64) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
+    for r in s.recent {
+        for t in r {
+            let at: u64 = t.spot
+            while at != NONE && at != i {
+                at = s.spots[at].parent
+            }
+            if at != i {
+                continue
+            }
+            let k: u64 = loop (k: u64 = 0u64) {
+                if k >= out.len() || out[k].0 == t.item {
+                    break k
+                }
+                continue(k + 1u64)
+            }
+            if k == out.len() {
+                out.push((t.item, 0u64, 0u64))
+            }
+            if t.up {
+                out[k].1 = out[k].1 + t.amount
+            } else {
+                out[k].2 = out[k].2 + t.amount
+            }
+        }
+    }
+    let secs: u64 = s.span()
+    for k in 0u64..out.len() {
+        out[k].1 = (out[k].1 * 10u64 + secs / 2u64) / secs
+        out[k].2 = (out[k].2 * 10u64 + secs / 2u64) / secs
+    }
+    out.sort_by { (a: (u64, u64, u64), b: (u64, u64, u64)) -> std.Ordering => (b.1 + b.2).cmp(a.1 + a.2) }
+    out
+}
+
+/// The way from spot `i` to the root, both ends included.
+pub fn Scan.route(s: Scan, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let at: u64 = i
+    while at != NONE && out.len() <= s.spots.len() {
+        out.push(at)
+        at = s.spots[at].parent
+    }
+    out
+}

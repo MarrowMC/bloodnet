@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "RQR",
+    "QUQ",
+    "RQR"
+  ],
+  "key": {
+    "R": "minecraft:redstone",
+    "Q": "minecraft:quartz",
+    "U": "bloodnet:cortex"
+  },
+  "result": {
+    "id": "bloodnet:craft_storage_1k",
+    "count": 1
+  }
+}

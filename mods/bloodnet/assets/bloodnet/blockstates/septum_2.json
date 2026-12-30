@@ -1,0 +1,22 @@
+{
+  "multipart": [
+    {
+      "when": {
+        "up": "true"
+      },
+      "apply": {
+        "model": "bloodnet:block/stand_in_screen",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "up": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/stand_in_pad",
+        "x": 270
+      }
+    }
+  ]
+}

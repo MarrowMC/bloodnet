@@ -1,0 +1,20 @@
+{
+  "type": "bloodnet:mask",
+  "design": "bloodnet:sensor",
+  "blank": "bloodnet:blank_mask",
+  "lays": "minecraft:amethyst_shard",
+  "costs": [
+    {
+      "id": "bloodnet:circuit_interface",
+      "count": 8
+    },
+    {
+      "id": "bloodnet:circuit_routing",
+      "count": 8
+    }
+  ],
+  "result": {
+    "id": "bloodnet:mask_sensor",
+    "count": 1
+  }
+}

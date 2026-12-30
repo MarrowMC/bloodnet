@@ -1,0 +1,76 @@
+namespace bloodnet
+
+priv const SP_SWORD: u64 = 5001u64
+priv const SP_BOW: u64 = 5002u64
+
+/// Teaches `g` an item with one byte of data, as if it had been read from a slot.
+pub fn learn_worn(mut g: Grid, item: u64, mark: u8, damage: u32, max_damage: u32) -> u64 {
+    g.learn(item, [mark, 7u8], Facts { size: 1u64, damage, max_damage, glint: false, name: "Worn ${mark.to_u32()}" })
+}
+
+test "an item with data has a number of its own, always the same" {
+    let g: Grid = Grid.unmetered()
+    let a: u64 = learn_worn(mut g, SP_SWORD, 1u8, 10u32, 100u32)
+    let b: u64 = learn_worn(mut g, SP_SWORD, 2u8, 20u32, 100u32)
+    assert a != b && a != SP_SWORD && learn_worn(mut g, SP_SWORD, 1u8, 10u32, 100u32) == a
+    // The same data on another item is something else.
+    assert learn_worn(mut g, SP_BOW, 1u8, 10u32, 100u32) != a
+    assert g.specials.list.len() == 3u64 && g.base(a) == SP_SWORD && g.base(SP_SWORD) == SP_SWORD
+    let other: Grid = Grid.unmetered()
+    assert learn_worn(mut other, SP_SWORD, 1u8, 10u32, 100u32) == a
+}
+
+test "what is behind a number survives the save" {
+    let g: Grid = Grid.unmetered()
+    let a: u64 = learn_worn(mut g, SP_SWORD, 1u8, 10u32, 100u32)
+    let b: u64 = learn_worn(mut g, SP_SWORD, 2u8, 20u32, 100u32)
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    let at: u64 = g.cell_of.lookup(id) ?? NONE
+    assert g.cells[at].insert(a, 3u64) == 3u64
+    let bytes: Vec<u8> = g.encode()
+    let back: Grid = Grid.decode(bytes.view_of()) ?? Grid.new()
+    // The second one is nowhere, so it is not saved, but it is still known for a while.
+    assert back.specials.list.len() == 1u64 && g.specials.list.len() == 2u64
+    let i: u64 = back.specials.find(a) ?? 0u64
+    assert back.specials.list[i].item == SP_SWORD && back.specials.list[i].facts.name == "Worn 1" && back.specials.list[i].facts.damage == 10u32
+    assert back.specials.list[i].data.len() == 2u64 && back.specials.list[i].data[0u64] == 1u8 && back.stack_size(a) == 1u64
+    assert back.specials.find(b) is .None && back.specials.bytes == 2u64
+    // Its number is the same when the item is seen again.
+    assert learn_worn(mut back, SP_SWORD, 1u8, 10u32, 100u32) == a && back.specials.list.len() == 1u64
+}
+
+test "an item with data that is gone is forgotten in the end" {
+    let g: Grid = Grid.unmetered()
+    let a: u64 = learn_worn(mut g, SP_SWORD, 1u8, 10u32, 100u32)
+    let b: u64 = learn_worn(mut g, SP_SWORD, 2u8, 20u32, 100u32)
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    let at: u64 = g.cell_of.lookup(id) ?? NONE
+    let _: u64 = g.cells[at].insert(b, 1u64)
+    g.tick = 30000u64
+    let _: Vec<u8> = g.encode()
+    assert g.specials.find(a) is .None && g.specials.find(b) == .Some(0u64) && g.specials.bytes == 2u64
+}
+
+test "too much data gets no number" {
+    let g: Grid = Grid.unmetered()
+    let big: Vec<u8> = Vec.filled<u8>(DATA_MAX + 1u64, 1u8)
+    assert g.learn(SP_SWORD, move big, Facts { size: 1u64, damage: 0u32, max_damage: 0u32, glint: false, name: "" }) == 0u64
+}
+
+test "every variant is a type of its own in a cell" {
+    let g: Grid = Grid.unmetered()
+    let c: Cell = Cell.new(1u64, 0u8, Stuff.Items)
+    for i in 0u8..70u8 {
+        let n: u64 = learn_worn(mut g, SP_SWORD, i, 1u32, 100u32)
+        assert c.insert(n, 1u64) == (if i < 63u8 { 1u64 } else { 0u64 })
+    }
+    assert c.stacks.len() == ITEM_TYPES_MAX
+}
+
+test "a stack bloodnet cannot number stays out of storage" {
+    let g: Grid = Grid.unmetered()
+    assert g.number_in(Held { item: SP_SWORD, count: 1u64, aux: 0u64 }) == SP_SWORD
+    assert g.number_in(Held { item: SP_SWORD, count: 1u64, aux: 9u64 }) == 0u64
+    g.specials.known.insert(Real { item: SP_SWORD, meta: 9u32 }, 77u64)
+    assert g.number_in(Held { item: SP_SWORD, count: 1u64, aux: 9u64 }) == 77u64
+}

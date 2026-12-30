@@ -1,0 +1,107 @@
+namespace bloodnet
+
+/// What a Storage Bus is set to besides its filter and its priority, and what it has in hand.
+pub struct Depot {
+    /// Whether the network may put things into what the bus faces, and take them out of it.
+    pub puts: bool
+    pub gets: bool
+    /// Whether the network also lists what it could not take out.
+    pub shows: bool
+    /// Whether the filter also decides what may be taken out.
+    pub strict: bool
+    /// What the network has given to the bus and is not in the container yet, or came out of it
+    /// and has not gone anywhere yet. Empty between ticks unless the container is full or gone.
+    pub hold: Vec<Stack>
+}
+
+/// The settings of a new block.
+pub fn Depot.new() -> Depot {
+    Depot { puts: true, gets: true, shows: false, strict: true, hold: Vec.new<Stack>() }
+}
+
+/// True when nothing was changed from how a new one is set.
+pub fn Depot.is_plain(d: Depot) -> bool {
+    d.puts && d.gets && !d.shows && d.strict
+}
+
+/// How many of `item` are in `stacks`.
+pub fn count_in(stacks: Vec<Stack>, item: u64) -> u64 {
+    for st in stacks {
+        if st.item == item {
+            return st.count
+        }
+    }
+    0u64
+}
+
+/// Adds `amount` of `item` to `stacks`.
+pub fn add_to(mut stacks: Vec<Stack>, item: u64, amount: u64) {
+    if amount == 0u64 || item == 0u64 {
+        return
+    }
+    for i in 0u64..stacks.len() {
+        if stacks[i].item == item {
+            stacks[i].count = stacks[i].count + amount
+            return
+        }
+    }
+    stacks.push(Stack { item, count: amount })
+}
+
+/// Takes up to `amount` of `item` out of `stacks` and returns how many came.
+pub fn take_from(mut stacks: Vec<Stack>, item: u64, amount: u64) -> u64 {
+    for i in 0u64..stacks.len() {
+        if stacks[i].item != item {
+            continue
+        }
+        let taken: u64 = least(amount, stacks[i].count)
+        stacks[i].count = stacks[i].count - taken
+        if stacks[i].count == 0u64 {
+            let last: u64 = stacks.len() - 1u64
+            stacks.swap(i, last)
+            stacks.truncate(last)
+        }
+        return taken
+    }
+    0u64
+}
+
+/// The four choices as one byte for the save.
+pub fn Depot.flags(d: Depot) -> u8 {
+    (if d.puts { 1u8 } else { 0u8 }) | (if d.gets { 2u8 } else { 0u8 }) | (if d.shows { 4u8 } else { 0u8 }) | (if d.strict { 8u8 } else { 0u8 })
+}
+
+/// Reads back what `Depot.flags` made.
+pub fn Depot.set_flags(mut d: Depot, flags: u8) {
+    d.puts = (flags & 1u8) != 0u8
+    d.gets = (flags & 2u8) != 0u8
+    d.shows = (flags & 4u8) != 0u8
+    d.strict = (flags & 8u8) != 0u8
+}
+
+/// Writes items and fluids with their amounts.
+pub fn write_stacks(stacks: Vec<Stack>, fluids: Map<u64, bool>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for st in stacks {
+        out.push(if fluids.contains(st.item) { 1u8 } else { 0u8 })
+        out.push_u64_le(st.item)
+        out.push_u64_le(st.count)
+    }
+    out
+}
+
+/// Reads back what `write_stacks` wrote, and notes the fluids in `fluids`.
+pub fn read_stacks(data: [u8], mut fluids: Map<u64, bool>) -> Option<Vec<Stack>> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    let out: Vec<Stack> = Vec.new<Stack>()
+    while r.remaining() > 0u64 {
+        let fluid: bool = r.u8()? == 1u8
+        let item: u64 = r.u64_le()?
+        let count: u64 = r.u64_le()?
+        if fluid {
+            fluids.insert(item, true)
+        }
+        out.push(Stack { item, count })
+    }
+    .Some(move out)
+}

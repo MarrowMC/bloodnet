@@ -1,0 +1,16 @@
+{
+  "type": "bloodnet:mask",
+  "design": "bloodnet:power",
+  "blank": "bloodnet:blank_mask",
+  "lays": "minecraft:coal",
+  "costs": [
+    {
+      "id": "bloodnet:lattice",
+      "count": 8
+    }
+  ],
+  "result": {
+    "id": "bloodnet:mask_power",
+    "count": 1
+  }
+}

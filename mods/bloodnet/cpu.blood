@@ -1,0 +1,332 @@
+namespace bloodnet
+
+// Crafting CPUs. A CPU is a solid box of Crafting Units, storage, helpers and monitors. It runs
+// one job at a time and holds everything the job uses and makes along the way.
+
+/// Whose requests a CPU takes on.
+@derive(Copy, Eq)
+pub enum Audience {
+    Anyone,
+    /// Only what players ask for.
+    Players,
+    /// Only what machines ask for.
+    Machines,
+}
+
+/// Stable number for an audience, used in save data.
+pub fn Audience.code(a: Audience) -> u8 {
+    match a {
+        .Anyone => 0u8,
+        .Players => 1u8,
+        .Machines => 2u8,
+    }
+}
+
+/// The audience saved as `code`.
+pub fn Audience.from_code(code: u8) -> Audience {
+    if code == 1u8 { Audience.Players } else if code == 2u8 { Audience.Machines } else { Audience.Anyone }
+}
+
+/// The name shown to players.
+pub fn Audience.label(a: Audience) -> str {
+    match a {
+        .Anyone => "Everyone",
+        .Players => "Players only",
+        .Machines => "Machines only",
+    }
+}
+
+/// Something being made.
+pub struct CraftJob {
+    pub id: u64
+    pub item: u64
+    pub amount: u64
+    /// How many of them reached storage so far.
+    pub done: u64
+    pub tasks: Vec<Task>
+    /// True when every task has to leave alone what those before it still need. See `Plan.in_turn`.
+    pub in_turn: bool = false
+    /// Crafts the job started out with.
+    pub crafts: u64
+    /// Bytes of crafting storage it takes.
+    pub bytes: u64
+    /// Server ticks it has been running.
+    pub age: u64
+    /// The player who ordered it, or `NOBODY`.
+    pub owner: (u64, u64)
+}
+
+/// One crafting CPU.
+pub struct Cpu {
+    /// The lowest and the highest corner of the box.
+    pub low: Pos
+    pub high: Pos
+    /// False while its blocks do not form a solid box. It then waits, and keeps what it holds.
+    pub whole: bool
+    /// Its network, as an index in `Grid.states`, or `NONE`.
+    pub home: u64
+    pub memory: u64
+    pub helpers: u64
+    pub audience: Audience
+    /// True while it has a job.
+    pub busy: bool
+    pub job: CraftJob
+    /// The items inside, and the ones it waits for.
+    pub held: Bag
+    pub due: Bag
+    /// Ticks of work its hands still have with the crafts they started. See `CRAFT_TICKS`.
+    pub owed: u64
+}
+
+/// Items that belong to no block any more and are to be dropped into the world.
+@derive(Copy)
+pub struct Spill {
+    pub pos: Pos
+    pub item: u64
+    pub count: u64
+}
+
+/// No job.
+pub fn CraftJob.none() -> CraftJob {
+    CraftJob { id: 0u64, item: 0u64, amount: 0u64, done: 0u64, tasks: Vec.new<Task>(), crafts: 0u64, bytes: 0u64, age: 0u64, owner: NOBODY }
+}
+
+/// Crafts still to start.
+pub fn CraftJob.left(j: CraftJob) -> u64 {
+    let sum: u64 = 0u64
+    for t in j.tasks {
+        sum = sum + t.left
+    }
+    sum
+}
+
+/// A CPU without a job.
+pub fn Cpu.new(low: Pos, high: Pos) -> Cpu {
+    Cpu {
+        low
+        high
+        whole: true
+        home: NONE
+        memory: 0u64
+        helpers: 0u64
+        audience: Audience.Anyone
+        busy: false
+        job: CraftJob.none()
+        held: Bag.new()
+        due: Bag.new()
+        owed: 0u64
+    }
+}
+
+/// True when the block at `pos` is inside the box from `low` to `high`.
+pub fn Cpu.covers(c: Cpu, pos: Pos) -> bool {
+    pos.dim == c.low.dim && !pos.is_part()
+        && pos.x >= c.low.x && pos.x <= c.high.x
+        && pos.y >= c.low.y && pos.y <= c.high.y
+        && pos.z >= c.low.z && pos.z <= c.high.z
+}
+
+/// True when it can take on a job.
+pub fn Cpu.idle(c: Cpu) -> bool {
+    c.whole && !c.busy && c.held.is_empty()
+}
+
+/// CPU blocks that touch each other.
+@derive(Copy)
+priv struct Clump {
+    pub low: Pos
+    pub high: Pos
+    pub blocks: u64
+    pub memory: u64
+    pub helpers: u64
+    /// The CPU it belongs to, once one is found.
+    pub cpu: u64
+}
+
+priv fn lower(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+priv fn higher(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+priv fn span(low: i32, high: i32) -> u64 {
+    (high.to_i64() - low.to_i64() + 1i64).to_u64()
+}
+
+/// A solid box with crafting storage in it is a CPU.
+priv fn Clump.whole(c: Clump) -> bool {
+    c.memory > 0u64 && c.blocks == span(c.low.x, c.high.x) * span(c.low.y, c.high.y) * span(c.low.z, c.high.z)
+}
+
+/// Finds the clumps of CPU blocks. `clump_of[i]` becomes the clump of node `i`, or `NONE`.
+priv fn find_clumps(g: Graph, mut clump_of: Vec<u64>) -> Vec<Clump> {
+    let out: Vec<Clump> = Vec.new<Clump>()
+    let queue: Vec<u64> = Vec.new<u64>()
+    for start in 0u64..g.nodes.len() {
+        if !g.nodes[start].kind.in_cpu() || clump_of[start] != NONE {
+            continue
+        }
+        let me: u64 = out.len()
+        let first: Pos = g.nodes[start].pos
+        let c: Clump = Clump { low: first, high: first, blocks: 0u64, memory: 0u64, helpers: 0u64, cpu: NONE }
+        clump_of[start] = me
+        queue.clear()
+        queue.push(start)
+        let next: u64 = 0u64
+        while next < queue.len() {
+            let at: u64 = queue[next]
+            next = next + 1u64
+            let pos: Pos = g.nodes[at].pos
+            let kind: Kind = g.nodes[at].kind
+            c.blocks = c.blocks + 1u64
+            c.memory = c.memory + kind.memory()
+            c.helpers = c.helpers + (if kind == Kind.CoProcessor { 1u64 } else { 0u64 })
+            c.low = Pos.at(pos.dim, lower(c.low.x, pos.x), lower(c.low.y, pos.y), lower(c.low.z, pos.z))
+            c.high = Pos.at(pos.dim, higher(c.high.x, pos.x), higher(c.high.y, pos.y), higher(c.high.z, pos.z))
+            for face in 0u8..6u8 {
+                if g.index.lookup(pos.step(face)) is .Some(other) {
+                    if g.nodes[other].kind.in_cpu() && clump_of[other] == NONE {
+                        clump_of[other] = me
+                        queue.push(other)
+                    }
+                }
+            }
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// The clump that has every block of the box of `cpu`, or `NONE` when one is gone.
+priv fn clump_under(g: Graph, clump_of: Vec<u64>, cpu: Cpu) -> u64 {
+    let clump: u64 = NONE
+    for x in cpu.low.x..cpu.high.x + 1i32 {
+        for y in cpu.low.y..cpu.high.y + 1i32 {
+            for z in cpu.low.z..cpu.high.z + 1i32 {
+                let .Some(at) = g.index.lookup(Pos.at(cpu.low.dim, x, y, z)) else { return NONE }
+                if clump_of[at] == NONE {
+                    return NONE
+                }
+                clump = clump_of[at]
+            }
+        }
+    }
+    clump
+}
+
+/// Works out again which blocks form CPUs, after blocks changed. A CPU that lost a block stops
+/// and gives back what it holds. One that got a block in a place that spoils the box waits until
+/// the box is whole again.
+pub fn Grid.refit_cpus(mut g: Grid) {
+    let clump_of: Vec<u64> = Vec.filled<u64>(g.graph.nodes.len(), NONE)
+    let clumps: Vec<Clump> = find_clumps(g.graph, mut clump_of)
+    let under: Vec<u64> = Vec.new<u64>()
+    for c in 0u64..g.crafts.cpus.len() {
+        under.push(clump_under(g.graph, clump_of, g.crafts.cpus[c]))
+    }
+    // Where two CPUs were joined into one, one that has a job goes on.
+    for pass in 0u64..2u64 {
+        for c in 0u64..under.len() {
+            if g.crafts.cpus[c].idle() == (pass == 1u64) && under[c] != NONE && clumps[under[c]].cpu == NONE && clumps[under[c]].whole() {
+                clumps[under[c]].cpu = c
+            }
+        }
+    }
+    let stay: Vec<bool> = Vec.new<bool>()
+    for c in 0u64..under.len() {
+        let k: u64 = under[c]
+        if k == NONE || (clumps[k].whole() && clumps[k].cpu != c) {
+            g.empty_cpu(c, true)
+            stay.push(false)
+        } else if clumps[k].whole() {
+            g.crafts.cpus[c].low = clumps[k].low
+            g.crafts.cpus[c].high = clumps[k].high
+            g.crafts.cpus[c].whole = true
+            g.crafts.cpus[c].memory = clumps[k].memory
+            g.crafts.cpus[c].helpers = clumps[k].helpers
+            stay.push(true)
+        } else {
+            g.crafts.cpus[c].whole = false
+            stay.push(g.crafts.cpus[c].busy || !g.crafts.cpus[c].held.is_empty())
+        }
+    }
+    let kept: Vec<Cpu> = Vec.new<Cpu>()
+    for c in 0u64..stay.len() {
+        if stay[c] {
+            kept.push(g.crafts.cpus[c].clone())
+        }
+    }
+    for k in clumps {
+        if k.cpu == NONE && k.whole() {
+            let fresh: Cpu = Cpu.new(k.low, k.high)
+            fresh.memory = k.memory
+            fresh.helpers = k.helpers
+            kept.push(move fresh)
+        }
+    }
+    g.crafts.cpus = move kept
+    for c in 0u64..g.crafts.cpus.len() {
+        let low: Pos = g.crafts.cpus[c].low
+        g.crafts.cpus[c].home = g.home_of(low)
+    }
+    for i in 0u64..g.graph.nodes.len() {
+        let fused: bool = clump_of[i] != NONE && clumps[clump_of[i]].whole()
+        if g.graph.nodes[i].fused != fused {
+            g.graph.nodes[i].fused = fused
+            let pos: Pos = g.graph.nodes[i].pos
+            g.crafts.restyle.push(pos)
+        }
+    }
+}
+
+/// The records of the network the block at `pos` is in, running or not; `NONE` without a block.
+pub fn Grid.home_of(g: Grid, pos: Pos) -> u64 {
+    if g.graph.find(pos) is .Some(at) { g.graph.nets[g.graph.nodes[at].net].state } else { NONE }
+}
+
+/// The CPU the block at `pos` is part of, as an index in `Crafts.cpus`.
+pub fn Grid.cpu_at(g: Grid, pos: Pos) -> Option<u64> {
+    for c in 0u64..g.crafts.cpus.len() {
+        if g.crafts.cpus[c].covers(pos) {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+/// Calls off the job of CPU `c` and puts what it holds into storage. What does not fit stays in
+/// the CPU and is tried again every second, or, when the CPU is `gone`, goes into the cells all
+/// the same or, without any, is dropped into the world.
+pub fn Grid.empty_cpu(mut g: Grid, c: u64, gone: bool) {
+    let home: u64 = g.crafts.cpus[c].home
+    let low: Pos = g.crafts.cpus[c].low
+    if g.crafts.cpus[c].busy {
+        let item: u64 = g.crafts.cpus[c].job.item
+        let short: u64 = minus(g.crafts.cpus[c].job.amount, g.crafts.cpus[c].job.done)
+        g.tell_end(c)
+        g.crafts.cpus[c].busy = false
+        g.crafts.cpus[c].job = CraftJob.none()
+        g.note(EventKind.JobFailed, low, item, short)
+    }
+    g.crafts.cpus[c].due = Bag.new()
+    let held: Bag = g.crafts.cpus[c].held.clone()
+    let kept: Bag = Bag.new()
+    let live: bool = home != NONE && home < g.states.len() && g.states[home].live
+    for st in held.stacks {
+        let rest: u64 = st.count
+        if live {
+            rest = g.store(home, st.item, st.count).refused
+            if gone && rest > 0u64 {
+                rest = g.restore(home, st.item, rest)
+            }
+        }
+        if gone && rest > 0u64 {
+            g.crafts.spill.push(Spill { pos: low, item: st.item, count: rest })
+        } else {
+            kept.add(st.item, rest)
+        }
+    }
+    g.crafts.cpus[c].held = move kept
+}

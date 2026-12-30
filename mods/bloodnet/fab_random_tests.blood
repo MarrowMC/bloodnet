@@ -1,0 +1,361 @@
+namespace bloodnet
+
+// Lines of any make, with any circuits, that are fed, robbed, cut off, taken apart, saved and moved at
+// random. No item may be lost or doubled, and no line may ever lock up.
+
+/// Random numbers that are the same in every run.
+priv struct FabDice {
+    pub seed: u64
+}
+
+/// From 0 up to but not including `n`.
+priv fn FabDice.roll(mut d: FabDice, n: u64) -> u64 {
+    d.seed = (d.seed * 6364136u64 + 1013904u64) % 2147483647u64
+    d.seed / 7u64 % n
+}
+
+/// True once in `n` times.
+priv fn FabDice.once(mut d: FabDice, n: u64) -> bool {
+    d.roll(n) == 0u64
+}
+
+/// Items of the random circuits: wafers, metals, Etchant, materials, masks and dies.
+priv const RF_WAFER: u64 = 1000u64
+priv const RF_METAL: u64 = 1010u64
+priv const RF_ETCHANT: u64 = 1020u64
+priv const RF_LAYS: u64 = 1030u64
+priv const RF_MASK: u64 = 1050u64
+priv const RF_DIE: u64 = 1070u64
+
+/// Up to nine designs, and up to five circuits of 1 to 16 layers. A metal may also be what a mask lays, and one
+/// material may be laid by several masks.
+priv fn rf_book(mut d: FabDice) -> FabBook {
+    let b: FabBook = FabBook.new()
+    b.ready = true
+    b.etchant = RF_ETCHANT
+    let designs: u64 = 1u64 + d.roll(9u64)
+    for i in 0u64..designs {
+        let lays: u64 = if d.once(5u64) { RF_METAL } else { RF_LAYS + d.roll(designs) }
+        b.masks.push(FabMask { design: i + 1u64, mask: RF_MASK + i, blank: 1u64, lays, costs: no_costs(), fits: 0u8 })
+    }
+    for i in 0u64..1u64 + d.roll(5u64) {
+        let layers: Vec<u64> = Vec.new<u64>()
+        for _ in 0u64..(if d.once(3u64) { 1u64 + d.roll(FAB_LAYERS) } else { 1u64 + d.roll(4u64) }) {
+            layers.push(1u64 + d.roll(designs))
+        }
+        b.recipes.push(FabRecipe { wafer: RF_WAFER + d.roll(2u64), optics: d.roll(3u64).to_u8(), metal: RF_METAL + d.roll(2u64), layers: move layers, gives: Stack { item: RF_DIE + i, count: 1u64 + d.roll(6u64) } })
+    }
+    b
+}
+
+priv fn rf_at(x: u64) -> Pos {
+    Pos.at(0i32, 0i32 - x.to_i32(), 64i32, 0i32)
+}
+
+priv fn rf_place(mut g: Grid, x: u64, kind: Kind) {
+    assert g.place(rf_at(x), kind) && g.set_front(g.graph.find(rf_at(x)) ?? NONE, FACE_NORTH)
+}
+
+/// One Lithography Machine and 1 to 5 of each of the others in any order, from place 1 on.
+priv fn rf_line(mut d: FabDice) -> Vec<Kind> {
+    let kinds: Vec<Kind> = [Kind.Litho]
+    for kind in [Kind.Etcher, Kind.Deposition] {
+        for _ in 0u64..1u64 + d.roll(5u64) {
+            kinds.push(kind)
+        }
+    }
+    for i in 1u64..kinds.len() {
+        kinds.swap(i, d.roll(i + 1u64))
+    }
+    kinds
+}
+
+/// Everything that went in, and the dies that were taken out.
+priv struct RfBooks {
+    pub put: Bag
+    pub got: Bag
+    /// The Power Circuits that are in it.
+    pub parts: u64
+}
+
+/// What went in is in the line, in its wafers, or became dies, to the last piece.
+priv fn rf_balanced(g: Grid, l: u64, b: RfBooks) -> bool {
+    let sum: Bag = Bag.of(g.fabs.lines[l].stock)
+    for w in g.fabs.lines[l].wafers {
+        for st in g.fabs.book.made_of(w) {
+            sum.add(st.item, st.count)
+        }
+    }
+    for i in 0u64..g.fabs.book.recipes.len() {
+        let die: u64 = g.fabs.book.recipes[i].gives.item
+        let dies: u64 = b.got.count(die) + count_in(g.fabs.lines[l].out, die)
+        let each: u64 = most(g.fabs.book.recipes[i].yields(g.fabs.lines[l].optics), 1u64)
+        if dies % each != 0u64 {
+            return false
+        }
+        for st in g.fabs.book.takes(i) {
+            sum.add(st.item, st.count * (dies / each))
+        }
+    }
+    if sum.total() != b.put.total() || !g.crafts.spill.is_empty() {
+        return false
+    }
+    for st in b.put.stacks {
+        if sum.count(st.item) != st.count {
+            return false
+        }
+    }
+    true
+}
+
+/// Every wafer has a machine of the right kind for itself, or none.
+priv fn rf_seated(l: FabLine) -> bool {
+    let used: Vec<bool> = Vec.filled<bool>(l.blocks.len(), false)
+    for w in l.wafers {
+        if w.at == NONE {
+            continue
+        }
+        if w.at >= l.blocks.len() || w.from >= l.blocks.len() || used[w.at] || l.kinds[w.at] != w.stage.kind() || w.work > w.stage.ticks() {
+            return false
+        }
+        used[w.at] = true
+    }
+    l.wafers.len() <= l.blocks.len() || l.wafers.len() <= LINE_MAX
+}
+
+/// Puts in what one craft of circuit `i` takes, or some of any item.
+priv fn rf_feed(mut g: Grid, l: u64, mut d: FabDice, mut b: RfBooks) {
+    let may: Vec<u64> = g.line_makes(l)
+    let i: u64 = if may.is_empty() || d.once(5u64) { d.roll(g.fabs.book.recipes.len()) } else { may[d.roll(may.len())] }
+    let batch: Vec<Stack> = g.fabs.book.takes(i)
+    if d.once(3u64) {
+        batch = [Stack { item: RF_WAFER + d.roll(60u64), count: 1u64 + d.roll(20u64) }]
+    }
+    if d.once(2u64) {
+        // Each is asked for by itself, and then all go in.
+        let fits: bool = true
+        for st in batch {
+            fits = fits && g.line_put(l, st.item, st.count, true) == st.count
+        }
+        assert g.line_put_all(l, batch, true) == fits
+        if fits {
+            for st in batch {
+                assert g.line_put(l, st.item, st.count, false) == st.count
+                b.put.add(st.item, st.count)
+            }
+        }
+        return
+    }
+    for st in batch {
+        let said: u64 = g.line_put(l, st.item, st.count, true)
+        let went: u64 = g.line_put(l, st.item, st.count, false)
+        assert went == said
+        b.put.add(st.item, went)
+    }
+}
+
+/// Takes out all dies, or some, and now and then an ingredient.
+priv fn rf_rob(mut g: Grid, l: u64, mut d: FabDice, mut b: RfBooks, all: bool) {
+    for st in g.fabs.lines[l].out.clone() {
+        let amount: u64 = if all { st.count } else { d.roll(st.count + 1u64) }
+        let said: u64 = g.line_pull(l, st.item, amount, true)
+        assert g.line_pull(l, st.item, amount, false) == said && said == amount
+        b.got.add(st.item, amount)
+    }
+    if !all && d.once(20u64) && !g.fabs.lines[l].stock.is_empty() {
+        let st: Stack = g.fabs.lines[l].stock[d.roll(g.fabs.lines[l].stock.len())]
+        let out: u64 = g.line_unload(l, st.item, 1u64 + d.roll(st.count), false)
+        assert b.put.sub(st.item, out) == out
+    }
+}
+
+/// The world saved and loaded, or the line lifted into a spatial cell and set down in the same place.
+priv fn rf_carry(mut g: Grid, lifted: bool) -> Grid {
+    let book: FabBook = g.fabs.book
+    let home: Bounds = Bounds { dim: 0i32, x: -20i32, y: 60i32, z: -2i32, w: 24i32, h: 8i32, d: 4i32 }
+    let crew: Crew = if lifted { g.take_crew(home) } else { Crew.none() }
+    let h: Grid = Grid.decode(g.encode().view_of()) ?? Grid.new()
+    if lifted {
+        let _: Vec<Pos> = h.put_crew(crew, home.bare(), home, 0u8)
+    }
+    h.fabs.book = book.clone()
+    h
+}
+
+/// What happened in all rounds, to be sure that the test sees what it is for.
+priv struct RfTally {
+    /// Wafers made, and the layers they got.
+    pub wafers: u64
+    pub layers: u64
+    /// Wafers whose machine was taken away.
+    pub unseated: u64
+    /// Ticks in which every machine of a line that works had a wafer.
+    pub full: u64
+    /// Times a line with wafers under way was saved or lifted.
+    pub carried: u64
+    /// Times a line was left with machines that lack their circuits.
+    pub idle: u64
+}
+
+/// A second Lithography Machine comes, in the row or away from it, and goes again after a few ticks.
+priv fn rf_double(mut g: Grid, home: Pos, mut d: FabDice) {
+    let x: u64 = d.roll(14u64)
+    if g.kind_at(rf_at(x)) is .Some(_) {
+        return
+    }
+    rf_place(mut g, x, Kind.Litho)
+    let l: u64 = g.fabs.line_of.lookup(home) ?? NONE
+    if g.line_state(l) == LineState.Doubled {
+        assert homeless(g.fabs.lines[l]) + 1u64 >= g.fabs.lines[l].wafers.len() && g.fabs.lines[l].blocks.len() == 1u64
+        g.begin_tick()
+        let out: Vec<Stack> = g.fabs.lines[l].out.clone()
+        let _: bool = g.run_fabs()
+        assert g.fabs.lines[l].out == out
+    }
+    assert g.fab_spill(rf_at(x)).is_empty() && g.remove(rf_at(x)) == .Some(Kind.Litho)
+}
+
+/// Runs one line for `ticks` ticks while everything happens to it, and then until nothing is left to do.
+priv fn rf_round(seed: u64, ticks: u64, mut all: RfTally) {
+    let d: FabDice = FabDice { seed }
+    let g: Grid = Grid.new()
+    g.fabs.book = rf_book(mut d)
+    let kinds: Vec<Kind> = rf_line(mut d)
+    for i in 0u64..kinds.len() {
+        rf_place(mut g, 1u64 + i, kinds[i])
+    }
+    let home: Pos = g.fabs.lines[0u64].pos
+    g.fabs.lines[0u64].optics = d.roll(4u64).to_u8()
+    for i in 0u64..g.fabs.book.masks.len() {
+        if !d.once(6u64) {
+            assert g.line_mask(0u64, i, RF_MASK + i) == .Some(0u64)
+        }
+    }
+    let b: RfBooks = RfBooks { put: Bag.new(), got: Bag.new(), parts: 0u64 }
+    let power: bool = true
+    for t in 0u64..ticks {
+        let l: u64 = g.fabs.line_of.lookup(home) ?? NONE
+        if d.once(4u64) {
+            rf_feed(mut g, l, mut d, mut b)
+        }
+        if d.once(12u64) {
+            rf_rob(mut g, l, mut d, mut b, false)
+        }
+        if d.once(60u64) {
+            power = !power
+        }
+        if d.once(150u64) {
+            g.line_only(l, if d.once(2u64) { 0u64 } else { RF_DIE + d.roll(5u64) })
+        }
+        if d.once(80u64) {
+            // Circuits for more machines, or for fewer of them, whatever is in those.
+            if d.once(2u64) {
+                b.parts = b.parts + g.line_fit(l, 1u64 + d.roll(40u64), false)
+            } else {
+                b.parts = b.parts - g.line_unfit(l, 1u64 + d.roll(24u64))
+            }
+            all.idle = all.idle + (if g.fabs.lines[l].fitted().contains(false) { 1u64 } else { 0u64 })
+        }
+        if d.once(150u64) {
+            // Another mask into any slot, or none.
+            let slot: u64 = d.roll(FAB_MASKS)
+            let was: u64 = g.fabs.lines[l].masks[slot]
+            let mask: u64 = if d.once(3u64) { 0u64 } else { RF_MASK + d.roll(g.fabs.book.masks.len()) }
+            let out: Option<u64> = g.line_mask(l, slot, mask)
+            assert out is .None || out == .Some(was)
+            assert g.fabs.lines[l].masks[slot] == (if out is .None { was } else { mask })
+        }
+        if d.once(90u64) {
+            // A machine goes, or one comes, anywhere in the row or beside it.
+            let x: u64 = d.roll(14u64)
+            if g.kind_at(rf_at(x)) is .Some(kind) {
+                if kind != Kind.Litho {
+                    let before: u64 = homeless(g.fabs.lines[l])
+                    assert g.fab_spill(rf_at(x)).is_empty() && g.remove(rf_at(x)) == .Some(kind)
+                    all.unseated = all.unseated + homeless(g.fabs.lines[0u64]) - before
+                }
+            } else {
+                rf_place(mut g, x, if d.once(2u64) { Kind.Etcher } else { Kind.Deposition })
+            }
+        }
+        if d.once(300u64) {
+            rf_double(mut g, home, mut d)
+            l = g.fabs.line_of.lookup(home) ?? NONE
+        }
+        if d.once(400u64) {
+            all.carried = all.carried + (if g.fabs.lines[l].wafers.is_empty() { 0u64 } else { 1u64 })
+            g = rf_carry(mut g, d.once(2u64))
+        }
+        l = g.fabs.line_of.lookup(home) ?? NONE
+        assert g.fabs.lines.len() == 1u64 && rf_seated(g.fabs.lines[l]) && g.fabs.lines[l].parts == b.parts
+        let s: u64 = g.home_of(home)
+        // Enough for every machine, or less than most of them need.
+        g.states[s].energy = if power { 5000u64 * MILLI } else { d.roll(9000u64) }
+        g.states[s].powered = true
+        g.graph.nets[g.graph.nodes[g.graph.find(home) ?? NONE].net].powered = true
+        g.begin_tick()
+        let under_way: bool = !g.fabs.lines[l].wafers.is_empty()
+        let done: bool = g.run_fabs()
+        // With energy and all its machines a line with wafers never stands still.
+        assert done || !under_way || !power || !g.fabs.lines[l].whole()
+        assert rf_seated(g.fabs.lines[l])
+        all.full = all.full + (if g.fabs.lines[l].wafers.len() >= least(g.fabs.lines[l].blocks.len(), 3u64 + g.fabs.lines[l].parts / MACHINE_COST) { 1u64 } else { 0u64 })
+        if t % 16u64 == 0u64 {
+            assert rf_balanced(g, l, b)
+        }
+    }
+    // Put right, and with nothing more coming in, it makes what it can and then stops.
+    g.free_power = true
+    for (x, kind) in [(0u64, Kind.Etcher), (14u64, Kind.Deposition)] {
+        let _: bool = g.place(rf_at(x), kind)
+    }
+    for x in 0u64..15u64 {
+        if g.kind_at(rf_at(x)) is .None {
+            rf_place(mut g, x, if x % 2u64 == 0u64 { Kind.Etcher } else { Kind.Deposition })
+        }
+        let _: bool = g.set_front(g.graph.find(rf_at(x)) ?? NONE, FACE_NORTH)
+    }
+    let l: u64 = g.fabs.line_of.lookup(home) ?? NONE
+    assert g.fabs.lines[l].whole() && g.fabs.lines[l].blocks.len() == 15u64
+    let idle: u64 = 0u64
+    let left: u64 = 400000u64
+    while idle < 30u64 {
+        assert left > 0u64
+        left = left - 1u64
+        g.begin_tick()
+        idle = if g.run_fabs() { 0u64 } else { idle + 1u64 }
+        rf_rob(mut g, l, mut d, mut b, true)
+    }
+    assert g.fabs.lines[l].wafers.is_empty() && rf_balanced(g, l, b)
+    for i in g.line_may(l) {
+        assert g.line_lacks(l, i) is .Some(_)
+    }
+    for i in 0u64..g.fabs.book.recipes.len() {
+        let made: u64 = b.got.count(RF_DIE + i) / most(g.fabs.book.recipes[i].yields(g.fabs.lines[l].optics), 1u64)
+        all.wafers = all.wafers + made
+        all.layers = all.layers + made * g.fabs.book.recipes[i].layers.len()
+    }
+    // Broken at the end, it gives back its masks, its optics and what is left.
+    let masks: u64 = if optics_item(g.fabs.lines[l].optics) == 0u64 { 0u64 } else { 1u64 }
+    for mask in g.fabs.lines[l].masks {
+        masks = masks + (if mask == 0u64 { 0u64 } else { 1u64 })
+    }
+    let rest: Bag = Bag.of(g.fab_spill(home))
+    assert g.remove(home) is .Some(_) && g.crafts.spill.is_empty() && g.fabs.lines.is_empty()
+    for st in b.put.stacks {
+        assert rest.count(st.item) <= st.count
+    }
+    let kept: u64 = 0u64
+    for st in rest.stacks {
+        kept = kept + (if st.item >= RF_MASK && st.item != machine_part() { st.count } else { 0u64 })
+    }
+    assert kept == masks && rest.count(machine_part()) == b.parts
+}
+
+test "random lines and circuits: nothing is lost or doubled, and no line ever locks up" {
+    let all: RfTally = RfTally { wafers: 0u64, layers: 0u64, unseated: 0u64, full: 0u64, carried: 0u64, idle: 0u64 }
+    for seed in 1u64..201u64 {
+        rf_round(seed * 7919u64, 5000u64, mut all)
+    }
+    assert all.wafers > 2500u64 && all.layers > 6000u64 && all.unseated > 400u64 && all.full > 100000u64 && all.carried > 400u64 && all.idle > 2000u64
+}

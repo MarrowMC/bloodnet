@@ -1,0 +1,251 @@
+namespace bloodnet
+
+// What the autocrafting screens ask for that touches items. Runs in the server's tick.
+
+/// `UiAction.kind`: put the written pattern in inventory slot `slot` into Provider `left`.
+pub const ACT_CARD_IN: u8 = 30u8
+/// `UiAction.kind`: hand the pattern in slot `slot` of Provider `left` to the player.
+pub const ACT_CARD_OUT: u8 = 31u8
+/// `UiAction.kind`: write the pattern on the encoding screen onto a blank one.
+pub const ACT_WRITE: u8 = 32u8
+/// `UiAction.kind`: craft what is in the crafting grid, once or a stack of it.
+pub const ACT_CRAFT: u8 = 33u8
+/// `UiAction.kind`: start the plan on the request screen on CPU `left`.
+pub const ACT_START: u8 = 34u8
+/// `UiAction.kind`: cancel the job with id `left`.
+pub const ACT_CANCEL: u8 = 35u8
+
+/// An empty slot in the player's inventory, hotbar first, as the game numbers it.
+priv fn Live.empty_slot(live: Live) -> Option<u16> needs { marrow.WorldRead } {
+    for i in 0u64..INV_SLOTS {
+        let ui: u64 = if i < 9u64 { INV_MAIN + i } else { i - 9u64 }
+        if held_of(marrow.WorldRead.player_slot_get(live.screen_player, inv_slot(ui))).count == 0u64 {
+            return .Some(inv_slot(ui))
+        }
+    }
+    .None
+}
+
+/// Gives the pattern with number `id` to the player as an item. Returns false when there is no
+/// room for it.
+pub fn Live.hand_pattern(live: Live, id: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(at) = live.grid.crafts.book.find(id) else { return false }
+    let .Some(slot) = live.empty_slot() else { return false }
+    let c: Carried = Carried { what: CARRY_PATTERN, id }
+    c.teach() && put_carried(live.screen_player, slot, live.grid.crafts.book.all[at].kind.item(), c)
+}
+
+/// Puts the pattern in inventory slot `ui` into the first empty slot of Provider `s`.
+priv fn Live.card_in(mut live: Live, s: u64, ui: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if s >= live.grid.crafts.supplies.len() || ui >= INV_SLOTS {
+        return
+    }
+    let slot: u16 = inv_slot(ui)
+    let h: Held = held_of(marrow.WorldRead.player_slot_get(live.screen_player, slot))
+    let .Some(at) = live.grid.crafts.book.of_stack(h) else { return }
+    let id: u64 = live.grid.crafts.book.all[at].id
+    let to: u64 = NONE
+    for i in 0u64..CARD_SLOTS {
+        if to == NONE && live.grid.crafts.supplies[s].cards[i] == 0u64 {
+            to = i
+        }
+    }
+    if to == NONE {
+        live.say("This Pattern Provider is full.")
+        return
+    }
+    // One pattern leaves the hand; the same pattern may lie there more than once.
+    let rest: marrow.StackHandle = if h.count > 1u64 {
+        marrow.StackHandle { key: resource.key_from_bits(h.item), amount: to_delta(h.count - 1u64), aux_val: h.aux }
+    } else {
+        marrow.stack_handle_empty()
+    }
+    if marrow.WorldWrite.set_player_slot(live.screen_player, slot, rest) {
+        live.grid.crafts.supplies[s].cards[to] = id
+        live.dirty = true
+    }
+}
+
+/// Hands the pattern in slot `card` of Provider `s` to the player.
+priv fn Live.card_out(mut live: Live, s: u64, card: u64, id: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if s >= live.grid.crafts.supplies.len() || card >= CARD_SLOTS || id == 0u64 || live.grid.crafts.supplies[s].cards[card] != id {
+        return
+    }
+    if live.hand_pattern(id) {
+        live.grid.crafts.supplies[s].cards[card] = 0u64
+        live.dirty = true
+    } else {
+        live.say("Your inventory has no room for the pattern.")
+    }
+}
+
+/// Takes one blank pattern, out of the player's inventory or else out of storage.
+priv fn Live.spend_blank(mut live: Live, state: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let blank: u64 = id_of("blank_pattern")
+    for ui in 0u64..INV_SLOTS {
+        let slot: u16 = inv_slot(ui)
+        let h: Held = held_of(marrow.WorldRead.player_slot_get(live.screen_player, slot))
+        if h.item == blank && h.aux == 0u64 && h.count > 0u64 {
+            return marrow.WorldWrite.set_player_slot(live.screen_player, slot, stack_of(blank, h.count - 1u64))
+        }
+    }
+    live.grid.ready_out(state, blank, 1u64)
+    state != NONE && live.grid.take(state, blank, 1u64, false) == 1u64
+}
+
+/// Writes the pattern on the encoding screen.
+priv fn Live.write_pattern(mut live: Live, state: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(p) = live.craft.draft.clone() else { return }
+    if live.empty_slot() is .None {
+        live.say("Your inventory has no room for the pattern.")
+        return
+    }
+    if live.blank_patterns(state) == 0u64 || !live.spend_blank(state) {
+        live.say("There is no blank pattern to write on.")
+        return
+    }
+    if live.craft.twin.clone() is .Some(plain) {
+        let _: u64 = live.grid.crafts.book.write(plain)
+    }
+    let id: u64 = live.grid.crafts.book.write(p)
+    if id == 0u64 || !live.hand_pattern(id) {
+        // Nothing was written: the blank one goes back.
+        let blank: u64 = id_of("blank_pattern")
+        if hand_over(mut live, blank, 1u64) == 0u64 {
+            live.grid.crafts.spill.push(Spill { pos: live.screen_pos, item: blank, count: 1u64 })
+        }
+        live.say("The pattern could not be written.")
+    }
+    live.dirty = true
+}
+
+/// Crafts `p` out of network `state` once: takes all the ingredients or none.
+pub fn Grid.craft_once(mut g: Grid, state: u64, p: Pattern) -> bool {
+    let got: Vec<Stack> = Vec.new<Stack>()
+    let short: bool = false
+    for l in p.inputs {
+        let n: u64 = g.take(state, l.item, l.count, false)
+        got.push(Stack { item: l.item, count: n })
+        if n < l.count {
+            short = true
+            break
+        }
+    }
+    if short {
+        for st in got {
+            let rest: u64 = g.restore(state, st.item, st.count)
+            if rest > 0u64 {
+                g.crafts.spill.push(Spill { pos: g.states[state].root, item: st.item, count: rest })
+            }
+        }
+    }
+    !short
+}
+
+/// Crafts what is in the crafting grid and hands it to the player: once, or up to a full stack.
+priv fn Live.craft_now(mut live: Live, state: u64, once: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(p) = live.craft.table_gives.clone() else { return }
+    if state == NONE {
+        return
+    }
+    let gives: Stack = p.outputs[0u64]
+    let size: u64 = stack_max(live.grid.crafts.sizes, gives.item)
+    let times: u64 = if once { 1u64 } else { most(size / most(gives.count, 1u64), 1u64) }
+    let made: u64 = 0u64
+    for l in p.inputs {
+        live.grid.ready_out(state, l.item, l.count * times)
+    }
+    for _ in 0u64..times {
+        if live.room_for_hand(gives.item) < gives.count {
+            if made == 0u64 {
+                live.say("Your inventory has no room for that item.")
+            }
+            break
+        }
+        if !live.grid.craft_once(state, p) {
+            if made == 0u64 {
+                live.say("The ingredients are not in storage.")
+            }
+            break
+        }
+        made = made + 1u64
+        let arrived: u64 = hand_over(mut live, gives.item, gives.count)
+        let extra: Vec<Stack> = p.outputs.clone()
+        extra[0u64] = Stack { item: gives.item, count: gives.count - arrived }
+        for st in extra {
+            if st.count > 0u64 {
+                live.grid.ready_in(state, st.item, st.count)
+                let r: Receipt = live.grid.store(state, st.item, st.count)
+                let rest: u64 = minus(st.count, r.stored + r.voided)
+                if rest > 0u64 {
+                    live.grid.crafts.spill.push(Spill { pos: live.screen_pos, item: st.item, count: rest })
+                }
+            }
+        }
+    }
+    live.grid.put_away(state)
+    if made > 0u64 {
+        live.dirty = true
+        live.stock.tick = 0u64
+    }
+}
+
+/// How many more of `item` fit into the player's inventory.
+priv fn Live.room_for_hand(live: Live, item: u64) -> u64 needs { marrow.WorldRead } {
+    let size: u64 = live.grid.stack_size(item)
+    let room: u64 = 0u64
+    for ui in 0u64..INV_SLOTS {
+        let h: Held = held_of(marrow.WorldRead.player_slot_get(live.screen_player, inv_slot(ui)))
+        if h.count == 0u64 {
+            room = room + size
+        } else if h.item == item && h.aux == 0u64 && h.count < size {
+            room = room + size - h.count
+        }
+    }
+    room
+}
+
+/// Carries out one request of an autocrafting screen.
+pub fn Live.craft_action(mut live: Live, a: UiAction) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let state: u64 = live.screen_state()
+    if a.kind == ACT_CARD_IN {
+        live.card_in(a.left, a.slot)
+    } else if a.kind == ACT_CARD_OUT {
+        live.card_out(a.left, a.slot, a.item)
+    } else if a.kind == ACT_WRITE {
+        live.write_pattern(state)
+    } else if a.kind == ACT_CRAFT {
+        live.craft_now(state, a.one)
+    } else if a.kind == ACT_START {
+        if live.craft.plan.is_empty() {
+            return
+        }
+        let plan: Plan = live.craft.plan[0u64].clone()
+        for u in plan.used {
+            live.grid.ready_out(state, u.item, u.count)
+        }
+        let no: Option<Refusal> = live.grid.start_job(a.left, plan)
+        live.grid.put_away(state)
+        if no is .Some(no) {
+            live.craft.note = no.text()
+        } else {
+            live.craft.shown = live.grid.crafts.cpus[a.left].low
+            live.grid.ordered_by(a.left, live.liking().who, live.liking().options.pins)
+            live.craft.drop_plan()
+            live.dirty = true
+            // On to the CPU, to watch it work.
+            live.go_to(Screen.Cpu)
+        }
+    } else if a.kind == ACT_CANCEL {
+        for c in 0u64..live.grid.crafts.cpus.len() {
+            if live.grid.crafts.cpus[c].busy && live.grid.crafts.cpus[c].job.id == a.left {
+                if live.grid.crafts.cpus[c].job.owner == live.liking().who {
+                    // No need to tell them what they just did.
+                    live.grid.crafts.cpus[c].job.owner = NOBODY
+                }
+                live.grid.cancel_job(c)
+                live.dirty = true
+            }
+        }
+    }
+}

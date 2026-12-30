@@ -1,0 +1,317 @@
+namespace bloodnet
+
+// The analyser's timeline: what the network stored, made, used and moved over the last while. Every
+// graph has its figure in large type on the left; what happened is marked over the graphs and listed
+// beside them.
+
+/// Things of the same sort that happened in a row, shown as one.
+@derive(Copy)
+pub struct Moment {
+    pub event: Event
+    pub count: u64
+}
+
+/// The events of network `net`, newest first. The same thing happening to several blocks within
+/// a few seconds becomes one moment, about the last of them.
+pub fn EventLog.moments(l: EventLog, net: u64) -> Vec<Moment> {
+    let out: Vec<Moment> = Vec.new<Moment>()
+    let n: u64 = l.filled
+    let last: u64 = 0u64
+    while n > 0u64 {
+        n = n - 1u64
+        let .Some(e) = l.at(n) else { continue }
+        if e.net != net {
+            continue
+        }
+        if !out.is_empty() {
+            let i: u64 = out.len() - 1u64
+            let same: bool = out[i].event.kind == e.kind && out[i].event.a == e.a && last < e.tick + 60u64
+            if same && e.kind is .Placed | .Removed | .Fault | .Cleared | .DriveFull {
+                out[i].count = out[i].count + 1u64
+                last = e.tick
+                continue
+            }
+        }
+        out.push(Moment { event: e, count: 1u64 })
+        last = e.tick
+    }
+    out
+}
+
+/// The moment in words.
+pub fn Moment.text(m: Moment, names: Names) -> str {
+    if m.count > 1u64 {
+        let kind: str = if Kind.from_code(m.event.a.to_u8()) is .Some(k) { k.label() } else { "Block" }
+        match m.event.kind {
+            .Placed => return "${m.count} x ${kind} placed",
+            .Removed => return "${m.count} x ${kind} removed",
+            .DriveFull => return "${m.count} Drives filled up",
+            _ => return "${m.event.text(names)} (${m.count})",
+        }
+    }
+    m.event.text(names)
+}
+
+/// The sign and the colour of an event.
+pub fn Event.sign(e: Event) -> (u64, u32) {
+    match e.kind {
+        .PowerLost | .Offline => (GLYPH_FAILURE, LAY_BAD),
+        .Fault => {
+            let severity: Severity = if FaultKind.from_code(e.a) is .Some(k) { k.severity() } else { Severity.Warning }
+            (if severity == Severity.Failure { GLYPH_FAILURE } else { GLYPH_WARNING }, trouble_color(severity))
+        }
+        .DriveFull => (GLYPH_DRIVE, LAY_WARN),
+        .JobFailed => (GLYPH_WARNING, LAY_WARN),
+        .PowerBack | .Online | .Cleared | .JobDone => (GLYPH_CHECK, LAY_FINE),
+        .Removed => (GLYPH_REMOVED, INK_SOFT),
+        .Placed => (GLYPH_PLUS, INK_FAINT),
+        .Voided => (GLYPH_MINUS, INK_SOFT),
+        _ => (GLYPH_NOTE, INK_SOFT),
+    }
+}
+
+/// How much an event matters beside others at the same time.
+pub fn Event.weight(e: Event) -> u64 {
+    match e.kind {
+        .PowerLost | .Offline => 5u64,
+        .Fault => if FaultKind.from_code(e.a) is .Some(k) && k.severity() == Severity.Failure { 4u64 } else { 3u64 },
+        .DriveFull | .JobFailed => 3u64,
+        .Removed => 2u64,
+        .PowerBack | .Online => 1u64,
+        _ => 0u64,
+    }
+}
+
+/// A sign over the graphs, for one or more moments.
+@derive(Copy)
+priv struct Mark {
+    pub x: f32
+    /// The one that matters most.
+    pub moment: u64
+    pub count: u64
+    pub on: bool
+}
+
+/// One graph of the page and the figures in it.
+priv struct Band {
+    pub title: str
+    pub lines: Vec<(Figure, str, u32)>
+    /// The value at the top; 0 to take it from the graph itself.
+    pub top: f32
+    pub unit: str
+}
+
+/// A value of `f` in words.
+priv fn figure_text(f: Figure, v: f32) -> str {
+    match f {
+        .Energy => "${short_count((v / 1000.0f32).to_u64())} BU",
+        .Made | .Used => "${bu_rate(v.to_u64())} BU/t",
+        .ItemsIn | .ItemsOut => "${rate_text((v * 10.0f32 + 0.5f32).to_u64())}/s",
+        .Storage => "${short_count(v.to_u64())} bytes",
+    }
+}
+
+/// The name of a value and what it is counted in, apart, so that the value can be large.
+pub fn split_unit(text: str) -> (str, str) {
+    for i in 0u64..text.len() {
+        if text.byte(i) == 32u8 {
+            return (text[0u64..i].clone(), text[i + 1u64..text.len()].clone())
+        }
+    }
+    (text.clone(), "")
+}
+
+/// What is left free between two graphs, for a line of small text.
+priv const BAND_GAP: f32 = 10.0f32
+
+/// Width of the figures to the left of the graphs.
+priv const FIGURES_WIDE: f32 = 66.0f32
+
+priv fn bands(s: Scan) -> Vec<Band> {
+    let m: Summary = s.summary
+    [
+        Band { title: "Energy stored", lines: [(Figure.Energy, "", LAY_KEEPS)], top: m.energy_cap.to_f32(), unit: "BU" },
+        Band { title: "BU a tick", lines: [(Figure.Made, "made", LAY_MAKES), (Figure.Used, "used", LAY_USES)], top: 0.0f32, unit: "BU/t" },
+        Band { title: "Items", lines: [(Figure.ItemsIn, "in", AN_IN), (Figure.ItemsOut, "out", AN_OUT)], top: 0.0f32, unit: "/s" },
+        Band { title: "Storage used", lines: [(Figure.Storage, "", AN_STORE)], top: m.capacity.to_f32(), unit: "bytes" },
+    ]
+}
+
+/// The timeline page.
+pub fn draw_timeline(mut live: Live, r: marrow.Rect, m: Mouse) needs { marrow.Ui } {
+    let px: Pixels = live.analyser.pixels.clone()
+    let sm: f32 = px.small()
+    let one: f32 = px.one()
+    let side: f32 = panel_width(px, r.w)
+    let figures: f32 = px.column(FIGURES_WIDE)
+    let gap: f32 = px.column(BAND_GAP) - (if sm < 1.0f32 { 0.0f32 } else { 3.0f32 })
+    if live.scan.state >= live.grid.states.len() {
+        return
+    }
+    let x: f32 = r.x + AN_EDGE + 3.0f32
+    for (reach, label) in [(Reach.Minute, "Last minute"), (Reach.TenMinutes, "10 minutes"), (Reach.Hour, "1 hour")] {
+        let w: f32 = ink_width(label, sm)
+        let on: bool = live.analyser.reach == reach
+        let hit: marrow.Interaction = marrow.Ui.sense("bloodnet.an.reach.${label}", marrow.UiRole.Tab, label, marrow.rect(x - 4.0f32, r.y, w + 8.0f32, AN_ROW + 4.0f32))
+        if on {
+            ink_plate(x - 4.0f32, r.y + 5.0f32, w + 8.0f32, 11.0f32, 0x2B3242FFu32)
+        }
+        ink_text(label, x, px.mid(r.y + 10.5f32), sm, if on || hit.hovered { INK_TEXT } else { INK_SOFT })
+        if hit.clicked {
+            live.analyser.reach = reach
+        }
+        x = x + w + 11.0f32
+    }
+    ui_rect(r.x + r.w - side, r.y, side, r.h, INK_PANEL)
+    ink(r.x + r.w - side, r.y, one, r.h, INK_RULE)
+
+    let reach: Reach = live.analyser.reach
+    let moments: Vec<Moment> = live.grid.log.moments(live.scan.state)
+    let edge: f32 = r.x + AN_EDGE
+    let left: f32 = edge + figures
+    let wide: f32 = r.w - side - figures - AN_EDGE * 2.0f32
+    let lane: f32 = r.y + 20.0f32
+    let first: f32 = lane + 10.0f32
+    let low: f32 = r.y + r.h - 12.0f32
+    let all: Vec<Band> = bands(live.scan)
+    let each: f32 = ((low - first) / all.len().to_f32()).floor()
+    let area: marrow.Rect = marrow.rect(left, lane, wide, low - lane)
+    let over: bool = marrow.Ui.hit_test(area)
+    let total: f32 = reach.seconds().to_f32()
+    let hot: u64 = draw_moments(mut live, marrow.rect(r.x + r.w - side, r.y, side, r.h), m, moments)
+
+    // Behind the graphs: when things happened. What is too close together for two signs shares one.
+    let marks: Vec<Mark> = Vec.new<Mark>()
+    for n in 0u64..moments.len() {
+        let e: Event = moments[n].event
+        let age: f32 = (live.grid.tick - least(e.tick, live.grid.tick)).to_f32() / TICKS_PER_SECOND.to_f32()
+        if age > total {
+            continue
+        }
+        let at: f32 = left + wide - age / total * wide
+        let on: bool = n == hot
+        let (_, rgba): (u64, u32) = e.sign()
+        if on || !(e.kind is .Placed | .Voided) {
+            for b in 0u64..all.len() {
+                // Only through the graphs, not between them.
+                let base: f32 = first + (b + 1u64).to_f32() * each - gap * 0.5f32
+                ink(at, base - each + gap, one, each - gap, faded(rgba, if on { 0xFFu32 } else { 0x60u32 }))
+            }
+        }
+        let k: u64 = if marks.is_empty() { 0u64 } else { marks.len() - 1u64 }
+        if !marks.is_empty() && marks[k].x - at < 9.0f32 {
+            marks[k].count = marks[k].count + 1u64
+            marks[k].on = marks[k].on || on
+            if e.weight() > moments[marks[k].moment].event.weight() {
+                marks[k].moment = n
+            }
+        } else {
+            marks.push(Mark { x: at, moment: n, count: 1u64, on })
+        }
+    }
+    for k in 0u64..marks.len() {
+        let e: Event = moments[marks[k].moment].event
+        let (glyph, rgba): (u64, u32) = e.sign()
+        let text: str = moments[marks[k].moment].text(live.names)
+        let more: str = if marks[k].count > 1u64 { " and ${marks[k].count - 1u64} more" } else { "" }
+        let hit: marrow.Interaction = marrow.Ui.sense("bloodnet.an.mark.${k}", marrow.UiRole.Button, text, marrow.rect(marks[k].x - 4.0f32, lane, 9.0f32, 9.0f32))
+        ink_sign(px, glyph, marks[k].x - 4.0f32, lane, 8u64, if marks[k].on || hit.hovered { INK_TEXT } else { rgba })
+        if hit.hovered {
+            ink_tip(px, "${text}${more}")
+        }
+        if hit.clicked {
+            live.analyser.show(e.pos)
+        }
+    }
+
+    let state: u64 = live.scan.state
+    for b in 0u64..all.len() {
+        let y: f32 = first + b.to_f32() * each
+        let base: f32 = y + each - gap * 0.5f32
+        let h: f32 = each - gap
+        let lines: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
+        let peak: f32 = 0.0f32
+        for (figure, _, _) in all[b].lines {
+            let vals: Vec<f32> = live.grid.states[state].meter.line(figure, reach)
+            let hi: f32 = highest(vals)
+            peak = if hi > peak { hi } else { peak }
+            lines.push(move vals)
+        }
+        let top: f32 = if all[b].top > 0.0f32 { all[b].top } else if all[b].unit == "BU/t" { round_top(peak / 1000.0f32, 1.0f32) * 1000.0f32 } else { round_top(peak, 5.0f32) }
+        ink(left, base - h, wide, one, 0x1A1E28FFu32)
+        let slots: u64 = reach.samples()
+        let cursor: u64 = if over && m.x >= left { least(((m.x - left) / wide * slots.to_f32()).to_u64(), slots - 1u64) } else { slots - 1u64 }
+        ink_text(all[b].title, edge, base - h, sm, INK_SOFT)
+        let single: bool = lines.len() == 1u64
+        for i in 0u64..lines.len() {
+            let (figure, name, rgba): (Figure, str, u32) = all[b].lines[i].clone()
+            draw_line(px, Plot { x: left, base, w: wide, h, slots, top, down: false }, lines[i], rgba)
+            // The value under the mouse, or the latest one.
+            let missing: u64 = slots - least(lines[i].len(), slots)
+            let (value, unit): (str, str) = split_unit(if cursor < missing { "-" } else { figure_text(figure, lines[i][cursor - missing]) })
+            let k: f32 = if single { px.large() } else { 1.0f32 }
+            let vy: f32 = base - h + ink_row(sm) + 1.0f32 + i.to_f32() * 11.0f32
+            // Two values in one graph are told apart by the colour of their lines.
+            let vx: f32 = if single { edge } else { edge + 7.0f32 }
+            if !single {
+                ink(edge, vy + 1.0f32, 2.0f32, 6.0f32, rgba)
+            }
+            ink_text(value, vx, vy, k, INK_TEXT)
+            ink_text(if name.len() > 0u64 { name } else { unit }, vx + ink_width(value, k) + 3.0f32, vy + (8.0f32 * k).floor() - 7.0f32, sm, INK_SOFT)
+        }
+        ink(left, base, wide, one, INK_RULE)
+        // Where there is nothing to show yet, say so.
+        let since: f32 = wide * (slots - least(lines[0u64].len(), slots)).to_f32() / slots.to_f32()
+        if b == 0u64 && since > 90.0f32 {
+            let words: str = "Not measured yet"
+            ink_text(words, left + (since - ink_width(words, sm)) * 0.5f32, base - h * 0.5f32 - 3.0f32, sm, INK_FAINT)
+        }
+        if top > 0.0f32 {
+            ink_text(figure_text(all[b].lines[0u64].0, top), left, base - h - gap + 3.0f32, sm, INK_FAINT)
+        }
+    }
+    if over && m.x >= left {
+        ink(whole_pixel(px, m.x), first, one, low - first, 0xFFFFFF50u32)
+    }
+    ink_text(if reach == Reach.Minute { "1 minute ago" } else if reach == Reach.TenMinutes { "10 minutes ago" } else { "1 hour ago" }, left, low + 2.0f32, sm, INK_FAINT)
+    let end: str = if over && m.x >= left { "${duration(((left + wide - m.x) / wide * total).to_u64())} ago" } else { "now" }
+    let _: f32 = ink_right(end, left + wide, low + 2.0f32, sm, if over { INK_TEXT } else { INK_FAINT })
+}
+
+/// The list of what happened, newest first. Returns the one under the mouse, or `NONE`.
+priv fn draw_moments(mut live: Live, r: marrow.Rect, m: Mouse, moments: Vec<Moment>) -> u64 needs { marrow.Ui } {
+    let px: Pixels = live.analyser.pixels.clone()
+    let sm: f32 = px.small()
+    ink_text("What happened", r.x + AN_EDGE, r.y + 7.0f32, 1.0f32, INK_TEXT)
+    if moments.is_empty() {
+        let _: f32 = ink_block("Nothing yet. Blocks that come and go, power cuts, faults and full Drives are listed here.", r.x + AN_EDGE, r.y + 22.0f32, r.w - AN_EDGE * 2.0f32, sm, INK_SOFT)
+        return NONE
+    }
+    let line: f32 = ink_row(sm)
+    let row: f32 = line * 2.0f32 + 4.0f32
+    let area: marrow.Rect = marrow.rect(r.x, r.y + 20.0f32, r.w, r.h - 20.0f32)
+    let at: f32 = ink_scroll(m, "bloodnet.an.moments", area, moments.len().to_f32() * row + 4.0f32, row * 3.0f32)
+    let hot: u64 = NONE
+    marrow.Ui.push_clip(area)
+    let first: u64 = (at / row).to_u64()
+    for i in first..least(moments.len(), first + (area.h / row).to_u64() + 2u64) {
+        let y: f32 = area.y + 2.0f32 + i.to_f32() * row - at
+        let e: Event = moments[i].event
+        let text: str = moments[i].text(live.names)
+        let hit: marrow.Interaction = marrow.Ui.sense("bloodnet.an.moment.${i}", marrow.UiRole.Button, text, marrow.rect(r.x + 2.0f32, y, r.w - 4.0f32, row))
+        if hit.hovered {
+            hot = i
+            ink_plate(r.x + 3.0f32, y, r.w - 6.0f32, row - 1.0f32, 0x1D222DFFu32)
+        }
+        let (glyph, rgba): (u64, u32) = e.sign()
+        ink_sign(px, glyph, r.x + AN_EDGE, y + 2.0f32, 8u64, rgba)
+        ink_text(ink_fit(text, r.w - 26.0f32, sm), r.x + 19.0f32, px.mid(y + 5.0f32), sm, INK_TEXT)
+        let when: str = ago(live.grid.tick, e.tick)
+        ink_text(ink_fit("${when}${if when == "now" { "" } else { " ago" }}, ${pos_text(e.pos)}", r.w - 26.0f32, sm), r.x + 19.0f32, px.mid(y + 5.0f32) + line, sm, INK_FAINT)
+        if hit.clicked {
+            live.analyser.show(e.pos)
+        }
+    }
+    marrow.Ui.pop_clip()
+    hot
+}

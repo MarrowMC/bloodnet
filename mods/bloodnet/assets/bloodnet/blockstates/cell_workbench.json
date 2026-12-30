@@ -1,0 +1,19 @@
+{
+  "variants": {
+    "facing=north": {
+      "model": "bloodnet:block/cell_workbench"
+    },
+    "facing=south": {
+      "model": "bloodnet:block/cell_workbench",
+      "y": 180
+    },
+    "facing=west": {
+      "model": "bloodnet:block/cell_workbench",
+      "y": 270
+    },
+    "facing=east": {
+      "model": "bloodnet:block/cell_workbench",
+      "y": 90
+    }
+  }
+}

@@ -1,0 +1,70 @@
+namespace bloodnet
+
+priv fn names_of(list: Vec<Entry>) -> str {
+    let out: str = ""
+    for e in list {
+        out = "${out}${match e.by { .Item => "i", .Tag => "t", .Mod => "m" }}:${e.name} "
+    }
+    out
+}
+
+test "the map gives each item an area that matches its bytes" {
+    let c: Cell = Cell.new(1u64, 4u8, Stuff.Items)
+    for i in 1u64..30u64 {
+        assert c.insert(i, i * i * 60u64) == i * i * 60u64
+    }
+    let tiles: Vec<Tile> = c.tiles(184.0f32, 86.0f32)
+    assert tiles.len() == 29u64 && tiles[0u64].item == 29u64
+    let bytes: u64 = 0u64
+    for t in tiles {
+        bytes = bytes + t.bytes
+    }
+    let area: f32 = 0.0f32
+    for t in tiles {
+        assert t.x > -0.01f32 && t.y > -0.01f32 && t.x + t.w < 184.1f32 && t.y + t.h < 86.1f32
+        let fair: f32 = 184.0f32 * 86.0f32 * t.bytes.to_f32() / bytes.to_f32()
+        assert t.w * t.h > fair * 0.98f32 && t.w * t.h < fair * 1.02f32
+        // Tiles, not strips.
+        assert t.w < t.h * 4.0f32 && t.h < t.w * 4.0f32
+        area = area + t.w * t.h
+    }
+    assert area > 184.0f32 * 86.0f32 * 0.99f32
+    assert Cell.new(2u64, 0u8, Stuff.Items).tiles(184.0f32, 86.0f32).is_empty()
+}
+
+test "a program can be made of what is in the cell" {
+    let c: Cell = Cell.new(1u64, 0u8, Stuff.Items)
+    assert c.program_of_contents().is_empty()
+    assert c.insert(7u64, 100u64) == 100u64 && c.insert(9u64, 1u64) == 1u64
+    let made: Vec<Entry> = c.program_of_contents()
+    assert made.len() == 2u64 && made[0u64].by == By.Item && made[0u64].key == 7u64 && made[1u64].key == 9u64
+    // As many lines as a cell can hold items.
+    let full: Cell = Cell.new(2u64, 4u8, Stuff.Items)
+    for i in 1u64..100u64 {
+        let _: u64 = full.insert(i, 1u64)
+    }
+    assert full.program_of_contents().len() == PROGRAM_MAX && full.stacks.len() == PROGRAM_MAX
+}
+
+test "the Workbench finds lines by text and by item" {
+    let c: Catalog = small_game(true)
+    assert names_of(c.search("#ing", true, false)) == "t:c:ingots "
+    assert names_of(c.search("@tec", true, false)) == "m:tech "
+    // A tag without a known name is found when it is typed in full.
+    assert names_of(c.search("#minecraft:soft", true, false)) == "t:minecraft:soft "
+    let tin: Vec<Entry> = c.search(" Tin", true, false)
+    assert tin.len() == 1u64 && tin[0u64].key == marrow.channel_hash("tech:tin_ingot")
+    // Fluids only for a fluid cell, and no item tags there.
+    let honey: Vec<Entry> = c.search("honey", false, true)
+    assert honey.len() == 1u64 && c.search("honey", true, false).is_empty() && c.search("ingots", false, true).is_empty()
+    assert c.search("#", true, true).is_empty() && c.search("", true, true).is_empty()
+
+    let red: Vec<Entry> = c.lines_for(5u64, marrow.channel_hash("minecraft:red_wool"))
+    assert names_of(red) == "i: t:minecraft:wool m:minecraft "
+    c.add_thing("create:honey_bucket", "Honey Bucket", false)
+    assert c.fluid_of_bucket(marrow.channel_hash("create:honey_bucket")) == marrow.channel_hash("create:honey")
+    assert c.fluid_of_bucket(marrow.channel_hash("minecraft:dirt")) == 0u64
+    // A fluid shows as its bucket, an item as itself.
+    assert c.icon_of(marrow.channel_hash("create:honey")) == marrow.channel_hash("create:honey_bucket")
+    assert c.icon_of(marrow.channel_hash("minecraft:red_wool")) == marrow.channel_hash("minecraft:red_wool")
+}

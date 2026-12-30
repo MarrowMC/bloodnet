@@ -1,0 +1,33 @@
+namespace bloodnet
+
+/// A part file without boxes: one frame of two pixels in two dyes. The first pixel is dark; the
+/// second is a light when `light` says so.
+priv fn two_pixels(light: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let marks: u32 = if light { 2u32 } else { 0u32 }
+    let head: Vec<u32> = [PART_MAGIC, 2u32, 1u32, 1u32, 1u32, marks, 0u32, 2u32, 2u32]
+    for n in head {
+        out.push_u32_le(n)
+    }
+    // Each dye has its two colours, here told apart by all four bytes being the same number.
+    for c in [1u8, 2u8, 3u8, 4u8] {
+        for _ in 0u8..4u8 {
+            out.push(c)
+        }
+    }
+    out.push_u16_le(0u16)
+    out.push_u16_le(if light { 0x8001u16 } else { 1u16 })
+    out
+}
+
+test "the lights of a part have a half of the picture to themselves" {
+    let .Some(plain) = PartFile.decode(two_pixels(false).view_of()) else { assert false; return }
+    assert !plain.lights && plain.tints == 2u32
+    let first: Vec<u8> = [plain.pixels[i * 4u64] for i in 0u64..plain.pixels.len() / 4u64]
+    assert first == [1u8, 2u8, 3u8, 4u8]
+
+    let .Some(lit) = PartFile.decode(two_pixels(true).view_of()) else { assert false; return }
+    assert lit.lights
+    let second: Vec<u8> = [lit.pixels[i * 4u64] for i in 0u64..lit.pixels.len() / 4u64]
+    assert second == [1u8, 2u8, 3u8, 4u8, 0u8, 2u8, 0u8, 4u8]
+}

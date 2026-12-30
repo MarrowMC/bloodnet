@@ -1,0 +1,12 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "misc",
+  "ingredients": [
+    "bloodnet:die_memory",
+    "bloodnet:chip_carrier"
+  ],
+  "result": {
+    "id": "bloodnet:circuit_memory",
+    "count": 1
+  }
+}

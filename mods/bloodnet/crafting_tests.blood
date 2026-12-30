@@ -1,0 +1,860 @@
+namespace bloodnet
+
+priv const CT_LOG: u64 = 101u64
+priv const CT_PLANK: u64 = 102u64
+priv const CT_STICK: u64 = 103u64
+priv const CT_ORE: u64 = 104u64
+priv const CT_IRON: u64 = 105u64
+priv const CT_LADDER: u64 = 106u64
+
+priv const CT_HOME: Pos = Pos { dim: 0i32, x: 0i32, y: 64i32, z: 0i32, side: 6u8 }
+
+priv fn cw(x: i32, y: i32, z: i32) -> Pos {
+    Pos.at(0i32, x, 64i32 + y, z)
+}
+
+priv fn ct_card(mut g: Grid, supply: Pos, slot: u64, kind: PatternKind, inputs: Vec<Stack>, gives: Vec<Stack>) -> u64 {
+    let id: u64 = g.crafts.book.write(Pattern { id: 0u64, kind, slots: inputs.clone(), swaps: false, inputs: lines_of(inputs, []), outputs: gives.clone() })
+    let s: u64 = g.crafts.supply_of.lookup(supply) ?? NONE
+    g.crafts.supplies[s].cards[slot] = id
+    id
+}
+
+/// A free network with a Drive of one 64k cell, a 1k CPU, and two Providers: the one above the
+/// cable has an Assembler on top of it and the one below has nothing.
+priv fn ct_grid() -> Grid {
+    let g: Grid = Grid.unmetered()
+    assert g.place(cw(0i32, 0i32, 0i32), Kind.Heart)
+    assert g.place(cw(1i32, 0i32, 0i32), Kind.Vein)
+    assert g.place(cw(-1i32, 0i32, 0i32), Kind.Drive)
+    assert g.place(cw(2i32, 0i32, 0i32), Kind.Memory1k)
+    assert g.place(cw(1i32, 1i32, 0i32), Kind.Provider)
+    assert g.place(cw(1i32, 2i32, 0i32), Kind.Workcell)
+    assert g.place(cw(1i32, -1i32, 0i32), Kind.Provider)
+    let .Some(drive) = g.graph.find(cw(-1i32, 0i32, 0i32)) else { assert false; return g }
+    let cell: u64 = g.new_cell(3u8, Stuff.Items)
+    assert g.slot_put(drive, 0u64, cell) != 0u64
+    let _: u64 = ct_card(mut g, cw(1i32, 1i32, 0i32), 0u64, PatternKind.Crafting, [Stack { item: CT_LOG, count: 1u64 }], [Stack { item: CT_PLANK, count: 4u64 }])
+    let _: u64 = ct_card(mut g, cw(1i32, 1i32, 0i32), 1u64, PatternKind.Crafting, [Stack { item: CT_PLANK, count: 1u64 }, Stack { item: CT_PLANK, count: 1u64 }], [Stack { item: CT_STICK, count: 4u64 }])
+    let _: u64 = ct_card(mut g, cw(1i32, -1i32, 0i32), 0u64, PatternKind.Processing, [Stack { item: CT_ORE, count: 1u64 }], [Stack { item: CT_IRON, count: 1u64 }])
+    let _: u64 = ct_card(mut g, cw(1i32, 1i32, 0i32), 2u64, PatternKind.Crafting, [Stack { item: CT_IRON, count: 2u64 }, Stack { item: CT_STICK, count: 1u64 }], [Stack { item: CT_LADDER, count: 1u64 }])
+    g
+}
+
+priv fn ct_state(g: Grid) -> u64 {
+    g.state_at(CT_HOME) ?? 0u64
+}
+
+priv fn ct_count(g: Grid, item: u64) -> u64 {
+    g.states[ct_state(g)].ledger.count(item)
+}
+
+priv fn ct_plan(g: Grid, item: u64, amount: u64) -> Plan {
+    let p: Planner = g.plan_for(ct_state(g), item, amount)
+    while !p.run(1000u64) {
+    }
+    p.plan(g.fluids)
+}
+
+/// Every one of `item` there is: in storage, in CPUs, in Providers, in Assemblers and dropped.
+priv fn ct_all(g: Grid, item: u64) -> u64 {
+    let sum: u64 = ct_count(g, item)
+    for c in g.crafts.cpus {
+        sum = sum + c.held.count(item)
+    }
+    for s in g.crafts.supplies {
+        sum = sum + s.back.count(item)
+        for p in s.out {
+            sum = sum + (if p.item == item { p.count } else { 0u64 })
+        }
+    }
+    for b in g.crafts.benches {
+        sum = sum + Bag.of(b.batch).count(item)
+    }
+    for st in g.crafts.spill {
+        sum = sum + (if st.item == item { st.count } else { 0u64 })
+    }
+    sum
+}
+
+/// A furnace of sorts beside the lower Provider: it takes everything that is handed out and
+/// turns one ore into iron every eighth tick.
+priv struct CtFurnace {
+    pub inside: Bag
+}
+
+priv fn CtFurnace.tick(mut f: CtFurnace, mut g: Grid) -> Vec<Dock> {
+    let .Some(s) = g.crafts.supply_of.lookup(cw(1i32, -1i32, 0i32)) else { return Vec.new<Dock>() }
+    for p in g.crafts.supplies[s].out {
+        f.inside.add(p.item, p.count)
+    }
+    g.crafts.supplies[s].out.clear()
+    if g.tick % 8u64 == 0u64 && f.inside.sub(CT_ORE, 1u64) == 1u64 {
+        g.crafts.supplies[s].back.add(CT_IRON, 1u64)
+        g.result_out(g.crafts.supplies[s].pos.step(FACE_DOWN), CT_IRON, 1u64, s)
+    }
+    let room: Bag = Bag.new()
+    room.add(CT_ORE, 64u64 - f.inside.count(CT_ORE))
+    [Dock { pos: cw(1i32, -1i32, 0i32), face: 0u8, fits: room.clone(), blanks: 0u64, room: move room, held: f.inside.clone() }]
+}
+
+priv fn ct_run(mut g: Grid, mut f: CtFurnace, ticks: u64) {
+    for _ in 0u64..ticks {
+        g.begin_tick()
+        let docks: Vec<Dock> = f.tick(mut g)
+        g.run_crafts(mut docks)
+    }
+}
+
+test "an Assembler crafts step after step until the job is done" {
+    let g: Grid = ct_grid()
+    let f: CtFurnace = CtFurnace { inside: Bag.new() }
+    assert g.store(ct_state(g), CT_LOG, 10u64).stored == 10u64
+    let plan: Plan = ct_plan(g, CT_STICK, 20u64)
+    assert plan.ready()
+    assert g.start_job(0u64, plan) is .None
+    // The logs left storage at once. A second job has to wait for another CPU.
+    assert ct_count(g, CT_LOG) == 7u64
+    assert g.start_job(0u64, plan) == .Some(Refusal.NoCpu)
+    ct_run(mut g, mut f, 200u64)
+    assert !g.crafts.cpus[0u64].busy && g.crafts.cpus[0u64].held.is_empty()
+    assert ct_count(g, CT_STICK) == 20u64
+    // 3 logs gave 12 planks, 10 of them went into sticks.
+    assert ct_count(g, CT_PLANK) == 2u64 && ct_count(g, CT_LOG) == 7u64
+}
+
+test "sixty-four sticks from logs are a job of 37 bytes, as the README says" {
+    let g: Grid = ct_grid()
+    assert g.store(ct_state(g), CT_LOG, 8u64).stored == 8u64
+    let plan: Plan = ct_plan(g, CT_STICK, 64u64)
+    assert plan.ready() && plan.bytes == 37u64
+}
+
+test "one craft in an Assembler takes ten ticks" {
+    let g: Grid = ct_grid()
+    let f: CtFurnace = CtFurnace { inside: Bag.new() }
+    assert g.store(ct_state(g), CT_LOG, 1u64).stored == 1u64
+    assert g.start_job(0u64, ct_plan(g, CT_PLANK, 4u64)) is .None
+    ct_run(mut g, mut f, 10u64)
+    assert ct_count(g, CT_PLANK) == 0u64
+    ct_run(mut g, mut f, 1u64)
+    assert ct_count(g, CT_PLANK) == 4u64
+}
+
+test "with Acceleration Cards one craft takes 8, 6, 5, 4 or 2 ticks, and 1,000 BU divided by those" {
+    for (cards, ticks, energy) in [(0u64, 10u64, 100000u64), (1u64, 8u64, 125000u64), (2u64, 6u64, 166666u64), (3u64, 5u64, 200000u64), (4u64, 4u64, 250000u64), (5u64, 2u64, 500000u64)] {
+        let g: Grid = ct_grid()
+        let f: CtFurnace = CtFurnace { inside: Bag.new() }
+        let node: u64 = g.graph.find(cw(1i32, 2i32, 0i32)) ?? NONE
+        g.graph.nodes[node].set_cards(Upgrade.Speed, cards)
+        assert g.graph.nodes[node].bench_ticks(g.graph.tuning) == ticks && g.graph.nodes[node].bench_energy(g.graph.tuning) == energy
+        assert g.store(ct_state(g), CT_LOG, 1u64).stored == 1u64
+        assert g.start_job(0u64, ct_plan(g, CT_PLANK, 4u64)) is .None
+        ct_run(mut g, mut f, ticks)
+        assert ct_count(g, CT_PLANK) == 0u64
+        ct_run(mut g, mut f, 1u64)
+        assert ct_count(g, CT_PLANK) == 4u64
+    }
+}
+
+test "machines and Assemblers work on one job together" {
+    let g: Grid = ct_grid()
+    let f: CtFurnace = CtFurnace { inside: Bag.new() }
+    assert g.store(ct_state(g), CT_LOG, 10u64).stored == 10u64
+    assert g.store(ct_state(g), CT_ORE, 100u64).stored == 100u64
+    let plan: Plan = ct_plan(g, CT_LADDER, 30u64)
+    assert plan.ready()
+    assert g.start_job(0u64, plan) is .None
+    ct_run(mut g, mut f, 1500u64)
+    assert !g.crafts.cpus[0u64].busy
+    assert ct_count(g, CT_LADDER) == 30u64
+    assert ct_count(g, CT_ORE) == 40u64 && ct_count(g, CT_IRON) == 0u64
+    assert ct_count(g, CT_STICK) == 2u64
+}
+
+test "co-processors start more crafts at a time" {
+    // Six Assemblers would keep up; what limits the CPU is how many crafts it may start.
+    let slow: u64 = 0u64
+    for helpers in 0u64..2u64 {
+        let g: Grid = ct_grid()
+        if helpers == 1u64 {
+            assert g.place(cw(3i32, 0i32, 0i32), Kind.CoProcessor)
+        }
+        let f: CtFurnace = CtFurnace { inside: Bag.new() }
+        assert g.store(ct_state(g), CT_ORE, 100u64).stored == 100u64
+        assert g.start_job(0u64, ct_plan(g, CT_IRON, 40u64)) is .None
+        let ticks: u64 = 0u64
+        while g.crafts.cpus[0u64].job.left() > 0u64 {
+            ct_run(mut g, mut f, 1u64)
+            ticks = ticks + 1u64
+        }
+        if helpers == 0u64 {
+            // One craft every fourth tick.
+            assert ticks == 157u64
+            slow = ticks
+        } else {
+            assert ticks < slow / 2u64 + 4u64
+        }
+    }
+}
+
+test "calling a job off gives everything back, and late results go to storage" {
+    let g: Grid = ct_grid()
+    let f: CtFurnace = CtFurnace { inside: Bag.new() }
+    assert g.store(ct_state(g), CT_ORE, 50u64).stored == 50u64
+    assert g.start_job(0u64, ct_plan(g, CT_IRON, 50u64)) is .None
+    ct_run(mut g, mut f, 40u64)
+    assert f.inside.count(CT_ORE) > 0u64
+    g.cancel_job(0u64)
+    assert !g.crafts.cpus[0u64].busy && g.crafts.cpus[0u64].idle()
+    assert ct_all(g, CT_ORE) + ct_all(g, CT_IRON) + f.inside.total() == 50u64
+    ct_run(mut g, mut f, 200u64)
+    assert ct_count(g, CT_ORE) + ct_count(g, CT_IRON) == 50u64
+    assert f.inside.is_empty()
+}
+
+test "a job does not start when storage changed since it was planned" {
+    let g: Grid = ct_grid()
+    assert g.store(ct_state(g), CT_LOG, 3u64).stored == 3u64
+    assert g.store(ct_state(g), CT_ORE, 10u64).stored == 10u64
+    let plan: Plan = ct_plan(g, CT_LADDER, 4u64)
+    assert plan.ready()
+    assert g.take(ct_state(g), CT_ORE, 5u64, false) == 5u64
+    assert g.start_job(0u64, plan) == .Some(Refusal.StockChanged)
+    assert ct_count(g, CT_LOG) == 3u64 && ct_count(g, CT_ORE) == 5u64
+    assert g.crafts.cpus[0u64].idle()
+}
+
+test "a job too big for its CPU does not start" {
+    let g: Grid = ct_grid()
+    assert g.store(ct_state(g), CT_LOG, 5000u64).stored == 5000u64
+    let plan: Plan = ct_plan(g, CT_PLANK, 8000u64)
+    assert plan.bytes > 1024u64
+    assert g.pick_cpu(ct_state(g), plan.bytes, false) is .None
+    assert g.start_job(0u64, plan) == .Some(Refusal.TooSmall)
+    // The smallest CPU that will do is picked, and one set to machines only is left out.
+    assert g.place(cw(0i32, 0i32, 1i32), Kind.Memory64k)
+    assert g.place(cw(0i32, 0i32, -1i32), Kind.Memory16k)
+    let .Some(best) = g.pick_cpu(ct_state(g), plan.bytes, false) else { assert false; return }
+    assert g.crafts.cpus[best].memory == 16384u64
+    g.crafts.cpus[best].audience = Audience.Machines
+    let .Some(next) = g.pick_cpu(ct_state(g), plan.bytes, false) else { assert false; return }
+    assert g.crafts.cpus[next].memory == 65536u64
+}
+
+test "with storage full the results wait in the Provider and nothing is lost" {
+    let g: Grid = ct_grid()
+    let f: CtFurnace = CtFurnace { inside: Bag.new() }
+    let state: u64 = ct_state(g)
+    assert g.store(state, CT_LOG, 5u64).stored == 5u64
+    assert g.start_job(0u64, ct_plan(g, CT_STICK, 8u64)) is .None
+    // The plan allows no sticks at all: planks, which the CPU needs, still come in.
+    g.states[state].ledger.set_rule(Rule { limit: 3u64, ..Rule.of(CT_STICK) })
+    ct_run(mut g, mut f, 100u64)
+    assert g.crafts.cpus[0u64].busy
+    assert ct_count(g, CT_STICK) == 3u64 && ct_all(g, CT_STICK) == 8u64
+    let _: bool = g.states[state].ledger.clear_rule(CT_STICK)
+    ct_run(mut g, mut f, 5u64)
+    assert !g.crafts.cpus[0u64].busy && ct_count(g, CT_STICK) == 8u64
+}
+
+/// Fills the cells of the network with `item` and returns how many went in.
+priv fn ct_stuff_full(mut g: Grid, item: u64) -> u64 {
+    let state: u64 = ct_state(g)
+    let put: u64 = g.store(state, item, 1000000000u64).stored
+    assert g.room_for(state, item) == 0u64
+    put
+}
+
+test "a job takes its ingredients out of the cells and goes on when they are full" {
+    let g: Grid = ct_grid()
+    let f: CtFurnace = CtFurnace { inside: Bag.new() }
+    let state: u64 = ct_state(g)
+    // The logs lie in two cells, and the job needs some of both.
+    let .Some(drive) = g.graph.find(cw(-1i32, 0i32, 0i32)) else { assert false; return }
+    assert g.store(state, CT_LOG, 1u64).stored == 1u64
+    let more: u64 = g.new_cell(0u8, Stuff.Items)
+    let at: u64 = g.cells.len() - 1u64
+    assert g.cells[at].insert(CT_LOG, 2u64) == 2u64
+    assert g.slot_put(drive, 1u64, more) != 0u64
+    state = ct_state(g)
+    assert g.start_job(0u64, ct_plan(g, CT_STICK, 24u64)) is .None
+    for c in g.cells {
+        assert c.count(CT_LOG) == 0u64
+    }
+    let junk: u64 = ct_stuff_full(mut g, CT_ORE)
+    ct_run(mut g, mut f, 150u64)
+    // The planks reached the CPU all the same. Only the sticks have nowhere to go, and wait.
+    assert g.crafts.cpus[0u64].busy && ct_count(g, CT_STICK) == 0u64
+    assert ct_all(g, CT_STICK) + (ct_all(g, CT_PLANK) + ct_all(g, CT_LOG) * 4u64) * 2u64 == 24u64
+    assert ct_count(g, CT_ORE) == junk
+    assert g.take(state, CT_ORE, 800u64, false) == 800u64
+    ct_run(mut g, mut f, 150u64)
+    assert !g.crafts.cpus[0u64].busy
+    let sticks: u64 = 0u64
+    for c in g.cells {
+        sticks = sticks + c.count(CT_STICK)
+    }
+    assert sticks == 24u64 && ct_all(g, CT_STICK) == 24u64 && ct_count(g, CT_ORE) == junk - 800u64
+}
+
+test "a job called off while the cells are full keeps what it holds until there is room" {
+    let g: Grid = ct_grid()
+    let f: CtFurnace = CtFurnace { inside: Bag.new() }
+    let state: u64 = ct_state(g)
+    assert g.store(state, CT_LOG, 6u64).stored == 6u64
+    assert g.start_job(0u64, ct_plan(g, CT_STICK, 48u64)) is .None
+    let junk: u64 = ct_stuff_full(mut g, CT_ORE)
+    g.empty_cpu(0u64, false)
+    ct_run(mut g, mut f, 20u64)
+    assert !g.crafts.cpus[0u64].busy && ct_count(g, CT_LOG) == 0u64 && ct_all(g, CT_LOG) == 6u64
+    // 100 bytes are not enough: a new kind of item takes 512 of a 64k cell before the first one.
+    assert g.take(state, CT_ORE, 800u64, false) == 800u64
+    ct_run(mut g, mut f, 20u64)
+    assert ct_count(g, CT_LOG) == 0u64 && ct_all(g, CT_LOG) == 6u64
+    assert g.take(state, CT_ORE, 4000u64, false) == 4000u64
+    ct_run(mut g, mut f, 20u64)
+    assert ct_count(g, CT_LOG) == 6u64 && ct_all(g, CT_LOG) == 6u64 && ct_count(g, CT_ORE) == junk - 4800u64
+}
+
+test "a blocking Provider waits until its machine has used up the ingredients" {
+    let g: Grid = ct_grid()
+    let f: CtFurnace = CtFurnace { inside: Bag.new() }
+    let .Some(s) = g.crafts.supply_of.lookup(cw(1i32, -1i32, 0i32)) else { assert false; return }
+    g.crafts.supplies[s].blocking = true
+    assert g.store(ct_state(g), CT_ORE, 10u64).stored == 10u64
+    assert g.start_job(0u64, ct_plan(g, CT_IRON, 10u64)) is .None
+    for _ in 0u64..120u64 {
+        ct_run(mut g, mut f, 1u64)
+        assert f.inside.count(CT_ORE) <= 1u64
+    }
+    assert ct_count(g, CT_IRON) == 10u64
+}
+
+test "taking away a Provider or an Assembler drops what is in it" {
+    let g: Grid = ct_grid()
+    let f: CtFurnace = CtFurnace { inside: Bag.new() }
+    assert g.store(ct_state(g), CT_LOG, 5u64).stored == 5u64
+    assert g.start_job(0u64, ct_plan(g, CT_PLANK, 20u64)) is .None
+    ct_run(mut g, mut f, 3u64)
+    assert g.crafts.benches[0u64].pattern != 0u64
+    assert g.remove(cw(1i32, 2i32, 0i32)) is .Some(_)
+    assert g.crafts.spill.len() == 1u64 && g.crafts.spill[0u64].item == CT_LOG
+    assert ct_all(g, CT_LOG) == 5u64
+    assert g.remove(cw(1i32, 1i32, 0i32)) is .Some(_)
+    assert g.crafts.loose.len() == 3u64
+    assert g.crafts.supplies.len() == 1u64
+}
+
+test "Providers with the same pattern take turns, and priority comes first" {
+    let g: Grid = ct_grid()
+    let a: Pos = cw(1i32, 1i32, 0i32)
+    let b: Pos = cw(1i32, 0i32, 1i32)
+    assert g.place(b, Kind.Provider)
+    assert g.place(b.step(FACE_SOUTH), Kind.Workcell)
+    let same: u64 = ct_card(mut g, b, 0u64, PatternKind.Crafting, [Stack { item: CT_LOG, count: 1u64 }], [Stack { item: CT_PLANK, count: 4u64 }])
+    assert same == 1u64
+    let home: u64 = ct_state(g)
+    assert g.makers_of(home, same).len() == 2u64
+    let first: u64 = g.makers_of(home, same)[0u64]
+    g.crafts.turn = g.crafts.turn + 1u64
+    let later: Vec<u64> = g.makers_of(home, same)
+    g.crafts.turn = g.crafts.turn + 1u64
+    assert g.makers_of(home, same)[0u64] != first || later[0u64] != first
+    let .Some(node) = g.graph.find(b) else { assert false; return }
+    g.set_rank(node, 5i32)
+    let .Some(best) = g.crafts.supply_of.lookup(b) else { assert false; return }
+    for _ in 0u64..3u64 {
+        g.crafts.turn = g.crafts.turn + 1u64
+        assert g.makers_of(home, same)[0u64] == best
+    }
+    let _: Pos = a
+}
+
+test "a chest takes a batch only when all of it fits" {
+    let sizes: Map<u64, u64> = Map.new<u64, u64>()
+    sizes.insert(CT_IRON, 16u64)
+    let d: Dock = Dock { pos: CT_HOME, face: 0u8, fits: Bag.new(), blanks: 2u64, room: Bag.new(), held: Bag.new() }
+    d.room.add(CT_ORE, 10u64)
+    d.fits.add(CT_ORE, 138u64)
+    d.fits.add(CT_IRON, 32u64)
+    let one: Vec<Stack> = [Stack { item: CT_ORE, count: 10u64 }, Stack { item: CT_IRON, count: 32u64 }]
+    assert d.accepts(one, sizes)
+    assert !d.accepts([Stack { item: CT_ORE, count: 11u64 }, Stack { item: CT_IRON, count: 32u64 }], sizes)
+    d.put([Stack { item: CT_IRON, count: 20u64 }], sizes)
+    assert d.blanks == 0u64 && d.room.count(CT_IRON) == 12u64 && d.held.count(CT_IRON) == 20u64
+    assert d.fits.count(CT_IRON) == 12u64
+    // Logs were never said to fit.
+    assert !d.accepts([Stack { item: CT_LOG, count: 1u64 }], sizes)
+    assert d.accepts([Stack { item: CT_IRON, count: 12u64 }], sizes)
+}
+
+test "two ingredients do not go into a furnace that has one slot for them" {
+    let sizes: Map<u64, u64> = Map.new<u64, u64>()
+    let d: Dock = Dock { pos: CT_HOME, face: 0u8, fits: Bag.new(), blanks: 1u64, room: Bag.new(), held: Bag.new() }
+    d.fits.add(CT_ORE, 64u64)
+    d.fits.add(CT_LOG, 64u64)
+    assert !d.accepts([Stack { item: CT_ORE, count: 1u64 }, Stack { item: CT_LOG, count: 1u64 }], sizes)
+    d.put([Stack { item: CT_ORE, count: 1u64 }], sizes)
+    assert !d.accepts([Stack { item: CT_LOG, count: 1u64 }], sizes)
+    assert d.accepts([Stack { item: CT_ORE, count: 63u64 }], sizes) && !d.accepts([Stack { item: CT_ORE, count: 64u64 }], sizes)
+}
+
+test "a job goes on where it was after the world is saved and read" {
+    let g: Grid = ct_grid()
+    let f: CtFurnace = CtFurnace { inside: Bag.new() }
+    assert g.store(ct_state(g), CT_LOG, 10u64).stored == 10u64
+    assert g.store(ct_state(g), CT_ORE, 100u64).stored == 100u64
+    assert g.start_job(0u64, ct_plan(g, CT_LADDER, 30u64)) is .None
+    g.crafts.cpus[0u64].audience = Audience.Players
+    let .Some(s) = g.crafts.supply_of.lookup(cw(1i32, -1i32, 0i32)) else { assert false; return }
+    g.crafts.supplies[s].blocking = true
+    let rounds: u64 = 0u64
+    while g.crafts.cpus[0u64].busy && rounds < 100u64 {
+        // Saved at a different point of the work every time.
+        ct_run(mut g, mut f, 17u64)
+        let tick: u64 = g.tick
+        let bytes: Vec<u8> = g.encode()
+        let .Some(next) = Grid.decode(bytes.view_of()) else { assert false; return }
+        assert ct_all(next, CT_LOG) == ct_all(g, CT_LOG) && ct_all(next, CT_ORE) == ct_all(g, CT_ORE)
+        assert ct_all(next, CT_STICK) == ct_all(g, CT_STICK) && ct_all(next, CT_IRON) == ct_all(g, CT_IRON)
+        g = move next
+        g.free_power = true
+        g.tick = tick
+        rounds = rounds + 1u64
+    }
+    assert rounds > 5u64 && rounds < 100u64
+    assert ct_count(g, CT_LADDER) == 30u64 && ct_count(g, CT_ORE) == 40u64
+    assert g.crafts.cpus[0u64].audience == Audience.Players
+    assert g.crafts.supplies[g.crafts.supply_of.lookup(cw(1i32, -1i32, 0i32)) ?? 0u64].blocking
+    assert g.crafts.book.all.len() == 4u64 && g.crafts.book.next == 5u64
+}
+
+test "a job whose things depend on each other in a ring leaves alone what earlier crafts need, after a save too" {
+    // Dust gives ore and slag, slag gives dust again, and that makes iron. All the dust there is has to
+    // go into the first of these.
+    let (dust, ore, slag, iron, hopper): (u64, u64, u64, u64, u64) = (201u64, 202u64, 203u64, 204u64, 205u64)
+    let one: Vec<Stack> = [Stack { item: x, count: 1u64 } for x in [dust, ore, slag, iron, hopper]]
+    for careful in [true, false] {
+        let g: Grid = ct_grid()
+        let f: CtFurnace = CtFurnace { inside: Bag.new() }
+        let up: Pos = cw(1i32, 1i32, 0i32)
+        let _: u64 = ct_card(mut g, up, 3u64, PatternKind.Crafting, [one[0u64]], [one[1u64], one[2u64]])
+        let _: u64 = ct_card(mut g, up, 4u64, PatternKind.Crafting, [one[2u64]], [one[0u64]])
+        let _: u64 = ct_card(mut g, up, 5u64, PatternKind.Crafting, [one[0u64]], [one[3u64]])
+        let _: u64 = ct_card(mut g, up, 6u64, PatternKind.Crafting, [one[1u64], one[3u64]], [one[4u64]])
+        assert g.store(ct_state(g), dust, 3u64).stored == 3u64
+        let plan: Plan = ct_plan(g, hopper, 3u64)
+        assert plan.ready() && plan.in_turn
+        if !careful {
+            // The same crafts without that care, the iron before what brings back the dust.
+            plan.in_turn = false
+            plan.tasks = [plan.tasks[plan.tasks.len() - 1u64 - i].clone() for i in 0u64..plan.tasks.len()]
+        }
+        assert g.start_job(0u64, plan) is .None
+        for _ in 0u64..100u64 {
+            ct_run(mut g, mut f, 7u64)
+            let tick: u64 = g.tick
+            let .Some(next) = Grid.decode(g.encode()) else { assert false; return }
+            assert next.crafts.cpus[0u64].job.in_turn == g.crafts.cpus[0u64].job.in_turn
+            g = move next
+            g.free_power = true
+            g.tick = tick
+        }
+        assert g.crafts.cpus[0u64].busy != careful && (ct_count(g, hopper) == 3u64) == careful
+        if careful {
+            assert g.crafts.cpus[0u64].held.is_empty() && ct_count(g, dust) == 0u64 && ct_count(g, slag) == 0u64
+        }
+    }
+}
+
+test "patterns and what lies about survive a save" {
+    let g: Grid = ct_grid()
+    let id: u64 = g.crafts.book.write(Pattern {
+        id: 0u64
+        kind: PatternKind.Stonecutting
+        slots: [Stack { item: 7u64, count: 1u64 }]
+        swaps: true
+        inputs: [Line { item: 7u64, count: 1u64, others: [8u64, 9u64] }]
+        outputs: [Stack { item: 10u64, count: 2u64 }]
+    })
+    assert g.remove(cw(1i32, 1i32, 0i32)) is .Some(_)
+    g.crafts.spill.push(Spill { pos: CT_HOME, item: 5u64, count: 6u64 })
+    let bytes: Vec<u8> = g.encode()
+    let .Some(h) = Grid.decode(bytes.view_of()) else { assert false; return }
+    let .Some(at) = h.crafts.book.find(id) else { assert false; return }
+    assert h.crafts.book.all[at].kind == PatternKind.Stonecutting && h.crafts.book.all[at].swaps
+    assert h.crafts.book.all[at].inputs[0u64].others == [8u64, 9u64]
+    assert h.crafts.loose.len() == 3u64 && h.crafts.spill.len() == 1u64 && h.crafts.spill[0u64].count == 6u64
+}
+
+test "a CPU that loses its channel waits, and goes on when it has one again" {
+    let g: Grid = ct_grid()
+    let f: CtFurnace = CtFurnace { inside: Bag.new() }
+    for z in 1i32..4i32 {
+        assert g.place(cw(1i32, 0i32, z), Kind.Vein)
+    }
+    assert g.place(cw(1i32, 0i32, 4i32), Kind.Memory4k)
+    assert g.store(ct_state(g), CT_LOG, 10u64).stored == 10u64
+    assert g.store(ct_state(g), CT_ORE, 100u64).stored == 100u64
+    let .Some(c) = g.crafts.cpu_from(cw(1i32, 0i32, 4i32)) else { assert false; return }
+    assert g.start_job(c, ct_plan(g, CT_LADDER, 30u64)) is .None
+    ct_run(mut g, mut f, 60u64)
+    let ladders: u64 = ct_count(g, CT_LADDER)
+    // Five more devices nearer to the Controller use up the cable's eight channels.
+    let extra: Vec<Pos> = [cw(1i32, 0i32, -1i32), cw(2i32, 0i32, 1i32), cw(1i32, 1i32, 1i32), cw(1i32, -1i32, 1i32), cw(1i32, 1i32, 2i32)]
+    for p in extra {
+        assert g.place(p, Kind.Drive)
+    }
+    let .Some(cpu) = g.crafts.cpu_from(cw(1i32, 0i32, 4i32)) else { assert false; return }
+    assert g.state_at(cw(1i32, 0i32, 4i32)) is .None && g.state_at(CT_HOME) is .Some(_)
+    assert g.crafts.cpus[cpu].busy
+    let left: u64 = g.crafts.cpus[cpu].job.left()
+    ct_run(mut g, mut f, 400u64)
+    // Nothing new was started; what machines still gave back is in the CPU.
+    assert g.crafts.cpus[cpu].busy && g.crafts.cpus[cpu].job.left() == left && f.inside.is_empty()
+    for p in extra {
+        assert g.remove(p) is .Some(_)
+    }
+    ct_run(mut g, mut f, 1500u64)
+    assert !g.crafts.cpus[g.crafts.cpu_from(cw(1i32, 0i32, 4i32)) ?? 0u64].busy
+    assert ladders < 30u64 && ct_count(g, CT_LADDER) == 30u64
+    assert ct_count(g, CT_ORE) == 40u64 && ct_count(g, CT_IRON) == 0u64 && ct_count(g, CT_STICK) == 2u64
+}
+
+test "blocks of one CPU share a channel, and a Provider takes its own" {
+    let g: Grid = ct_grid()
+    let net: u64 = g.graph.nodes[g.graph.find(CT_HOME) ?? 0u64].net
+    // The Drive, two Providers and the CPU.
+    assert g.graph.nets[net].channels == 4u64
+    assert g.place(cw(3i32, 0i32, 0i32), Kind.CoProcessor)
+    assert g.place(cw(4i32, 0i32, 0i32), Kind.Cortex)
+    assert g.graph.nets[g.graph.nodes[g.graph.find(CT_HOME) ?? 0u64].net].channels == 4u64
+}
+
+/// Hands the pattern in slot `slot` of the upper Provider to its Assembler, if it takes it.
+priv fn ct_hand(mut g: Grid, slot: u64, batch: Vec<Stack>) -> bool {
+    let s: u64 = g.crafts.supply_of.lookup(cw(1i32, 1i32, 0i32)) ?? NONE
+    let at: u64 = g.crafts.book.find(g.crafts.supplies[s].cards[slot]) ?? NONE
+    let docks: Vec<Dock> = Vec.new<Dock>()
+    g.hand_out(s, at, batch, mut docks)
+}
+
+priv fn ct_free(mut g: Grid) {
+    g.crafts.benches[0u64] = Assembler.new(g.crafts.benches[0u64].pos)
+}
+
+test "a Provider locks while redstone is on or off, as it is set" {
+    let g: Grid = ct_grid()
+    let s: u64 = g.crafts.supply_of.lookup(cw(1i32, 1i32, 0i32)) ?? NONE
+    let log: Vec<Stack> = [Stack { item: CT_LOG, count: 1u64 }]
+    for (lock, on, runs) in [(Lock.Never, true, true), (Lock.Never, false, true), (Lock.WhileOn, true, false), (Lock.WhileOn, false, true), (Lock.WhileOff, true, true), (Lock.WhileOff, false, false)] {
+        g.crafts.supplies[s].set_lock(lock)
+        let _: bool = g.crafts.supplies[s].hear(on)
+        assert g.crafts.supplies[s].is_locked() == !runs
+        assert ct_hand(mut g, 0u64, log) == runs
+        assert !g.crafts.supplies[s].is_locked() == runs
+        ct_free(mut g)
+    }
+}
+
+test "a Provider that waits for a pulse hands out one craft for each" {
+    let g: Grid = ct_grid()
+    let s: u64 = g.crafts.supply_of.lookup(cw(1i32, 1i32, 0i32)) ?? NONE
+    let log: Vec<Stack> = [Stack { item: CT_LOG, count: 1u64 }]
+    g.crafts.supplies[s].set_lock(Lock.UntilPulse)
+    // The first one needs no pulse.
+    assert ct_hand(mut g, 0u64, log)
+    ct_free(mut g)
+    assert !ct_hand(mut g, 0u64, log) && !g.crafts.supplies[s].hear(false)
+    assert g.crafts.supplies[s].hear(true) && ct_hand(mut g, 0u64, log)
+    ct_free(mut g)
+    // The signal is still on: only a new one counts.
+    assert !g.crafts.supplies[s].hear(true) && !ct_hand(mut g, 0u64, log)
+    assert !g.crafts.supplies[s].hear(false) && !ct_hand(mut g, 0u64, log)
+    assert g.crafts.supplies[s].hear(true) && ct_hand(mut g, 0u64, log)
+    ct_free(mut g)
+    // One that is on when the world is opened again is not new either.
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    assert back.crafts.supplies[s].hold == Hold.Signal && !back.crafts.supplies[s].hear(true) && back.crafts.supplies[s].is_locked()
+    // Setting the lock again forgets what it waited for.
+    g.crafts.supplies[s].set_lock(Lock.Never)
+    assert !g.crafts.supplies[s].is_locked()
+}
+
+test "a Provider that waits for the result does one craft after the other, in an Assembler and in a machine" {
+    for (made, from, amount) in [(CT_PLANK, CT_LOG, 40u64), (CT_IRON, CT_ORE, 10u64)] {
+        let g: Grid = ct_grid()
+        let f: CtFurnace = CtFurnace { inside: Bag.new() }
+        for s in 0u64..g.crafts.supplies.len() {
+            g.crafts.supplies[s].set_lock(Lock.UntilResult)
+        }
+        assert g.store(ct_state(g), from, 10u64).stored == 10u64
+        assert g.start_job(0u64, ct_plan(g, made, amount)) is .None
+        let held: u64 = 0u64
+        for _ in 0u64..240u64 {
+            ct_run(mut g, mut f, 1u64)
+            assert g.crafts.cpus[0u64].due.count(made) <= amount / 10u64
+            held = most(held, g.crafts.cpus[0u64].due.count(made))
+        }
+        assert held == amount / 10u64 && ct_count(g, made) == amount && !g.crafts.cpus[0u64].busy
+        for s in g.crafts.supplies {
+            assert !s.is_locked()
+        }
+    }
+}
+
+test "a result that comes back in pieces unlocks its Provider with the last one" {
+    let s: Supply = Supply.new(CT_HOME)
+    s.set_lock(Lock.UntilResult)
+    s.handed_out(Stack { item: CT_PLANK, count: 4u64 })
+    assert s.came_back(CT_STICK, 9u64) == 0u64
+    assert s.came_back(CT_PLANK, 3u64) == 3u64
+    assert s.is_locked() && s.hold == Hold.Back(CT_PLANK, 1u64)
+    assert s.came_back(CT_PLANK, 5u64) == 1u64 && !s.is_locked()
+    // Nothing is waited for any more.
+    assert s.came_back(CT_PLANK, 5u64) == 0u64
+}
+
+test "a result counts for the Providers of its machine, whatever takes it out" {
+    let g: Grid = ct_grid()
+    // Two Providers with one block between them, and a third elsewhere.
+    let mid: Pos = cw(1i32, 5i32, 0i32)
+    assert g.place(mid.step(FACE_UP), Kind.Provider) && g.place(mid.step(FACE_DOWN), Kind.Provider) && g.place(cw(9i32, 5i32, 0i32), Kind.Provider)
+    let a: u64 = g.crafts.supply_of.lookup(mid.step(FACE_UP)) ?? NONE
+    let b: u64 = g.crafts.supply_of.lookup(mid.step(FACE_DOWN)) ?? NONE
+    let c: u64 = g.crafts.supply_of.lookup(cw(9i32, 5i32, 0i32)) ?? NONE
+    let wait: Hold = Hold.Back(CT_IRON, 2u64)
+    for (by, count, holds) in [
+        // The other Provider or a bus takes it.
+        (b, 2u64, (Hold.Nothing, Hold.Nothing, wait)),
+        (NONE, 2u64, (Hold.Nothing, Hold.Nothing, wait)),
+        (NONE, 1u64, (Hold.Back(CT_IRON, 1u64), Hold.Nothing, wait)),
+        // The third finds it where it does not send to, and has it only if nobody else waits.
+        (c, 2u64, (Hold.Nothing, Hold.Nothing, wait)),
+        (c, 3u64, (Hold.Nothing, Hold.Nothing, Hold.Back(CT_IRON, 1u64))),
+    ] {
+        g.crafts.supplies[a].hold = wait
+        g.crafts.supplies[b].hold = Hold.Nothing
+        g.crafts.supplies[c].hold = wait
+        g.result_out(mid, CT_IRON, count, by)
+        assert g.crafts.supplies[a].hold == holds.0 && g.crafts.supplies[b].hold == holds.1 && g.crafts.supplies[c].hold == holds.2
+    }
+    // Two that wait at one machine take turns, the one that took it first.
+    g.crafts.supplies[a].hold = wait
+    g.crafts.supplies[b].hold = wait
+    g.result_out(mid, CT_IRON, 3u64, b)
+    assert g.crafts.supplies[b].hold == Hold.Nothing && g.crafts.supplies[a].hold == Hold.Back(CT_IRON, 1u64)
+    // One that sends to another side has no part in it.
+    assert g.set_front(g.graph.find(mid.step(FACE_UP)) ?? NONE, FACE_UP)
+    g.result_out(mid, CT_IRON, 1u64, NONE)
+    assert g.crafts.supplies[a].hold == Hold.Back(CT_IRON, 1u64)
+}
+
+test "the lock of a Provider and what it waits for survive a save" {
+    for lock in all_locks() {
+        for hold in [Hold.Nothing, Hold.Signal, Hold.Back(CT_PLANK, 3u64)] {
+            let g: Grid = ct_grid()
+            let s: u64 = g.crafts.supply_of.lookup(cw(1i32, 1i32, 0i32)) ?? NONE
+            g.crafts.supplies[s].lock = lock
+            g.crafts.supplies[s].hold = hold
+            g.crafts.supplies[s].blocking = true
+            let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+            let at: u64 = back.crafts.supply_of.lookup(cw(1i32, 1i32, 0i32)) ?? NONE
+            assert back.crafts.supplies[at].lock == lock && back.crafts.supplies[at].hold == hold
+            assert back.crafts.supplies[at].blocking && back.crafts.supplies[at].listed
+            assert back.crafts.supplies[at].cards == g.crafts.supplies[s].cards
+        }
+    }
+}
+
+test "a Provider set to one side sends only there, and joins no network on that side" {
+    let g: Grid = ct_grid()
+    let upper: Pos = cw(1i32, 1i32, 0i32)
+    let log: Vec<Stack> = [Stack { item: CT_LOG, count: 1u64 }]
+    let s: u64 = g.crafts.supply_of.lookup(upper) ?? NONE
+    let node: u64 = g.graph.find(upper) ?? NONE
+    assert g.sides_of(s).len() == 6u64
+    // The Assembler is on top and gets its network through the Provider.
+    assert g.state_at(cw(1i32, 2i32, 0i32)) == .Some(ct_state(g))
+    assert g.set_front(node, FACE_NORTH)
+    assert g.sides_of(s) == [FACE_NORTH] && !ct_hand(mut g, 0u64, log)
+    assert g.graph.online(node)
+    assert g.set_front(node, FACE_UP)
+    assert ct_hand(mut g, 0u64, log)
+    assert g.graph.across(node, FACE_UP) == NONE
+    let far: u64 = g.graph.find(cw(1i32, 2i32, 0i32)) ?? NONE
+    assert g.graph.nodes[far].net != g.graph.nodes[node].net
+    // It is in the save, and towards its cable it takes the Provider off the network.
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    assert back.graph.nodes[back.graph.find(upper) ?? NONE].front == FACE_UP
+    assert g.set_front(node, FACE_DOWN) && g.state_at(upper) != .Some(ct_state(g))
+    assert g.set_front(node, SIDE_WHOLE) && g.state_at(upper) == .Some(ct_state(g)) && g.sides_of(s).len() == 6u64
+}
+
+test "the sides of a Provider come round in turn" {
+    let face: u8 = SIDE_WHOLE
+    let seen: Vec<u8> = Vec.new<u8>()
+    for _ in 0u64..7u64 {
+        face = next_side(face)
+        assert !seen.contains(face)
+        seen.push(face)
+    }
+    assert face == SIDE_WHOLE
+}
+
+/// The network of `ct_grid` with a flat Provider on the east side of a cable at x = 5, an Assembler
+/// against it, and another Assembler on top of that cable. Gives the place of the Provider.
+priv fn ct_flat(mut g: Grid) -> Pos {
+    for x in 3i32..6i32 {
+        assert g.place(cw(x, 0i32, 0i32), Kind.Vein)
+    }
+    let flat: Pos = cw(5i32, 0i32, 0i32).on(FACE_EAST)
+    assert g.place(flat, Kind.FlatProvider)
+    assert g.place(cw(6i32, 0i32, 0i32), Kind.Workcell)
+    assert g.place(cw(5i32, 1i32, 0i32), Kind.Workcell)
+    // A part takes up its face, so this Assembler gets its energy from the other side.
+    assert g.place(cw(6i32, 1i32, 0i32), Kind.Vein)
+    let _: u64 = ct_card(mut g, flat, 0u64, PatternKind.Crafting, [Stack { item: CT_LOG, count: 1u64 }], [Stack { item: CT_PLANK, count: 4u64 }])
+    flat
+}
+
+test "a flat Provider works with what it sits against and nothing else" {
+    let g: Grid = ct_grid()
+    let flat: Pos = ct_flat(mut g)
+    let s: u64 = g.crafts.supply_of.lookup(flat) ?? NONE
+    assert g.graph.online(g.graph.find(flat) ?? NONE)
+    assert g.sides_of(s) == [FACE_EAST] && g.crafts.supplies[s].returns() == [FACE_EAST]
+    assert g.goes_in(cw(6i32, 0i32, 0i32), CT_LOG) && !g.goes_in(cw(5i32, 1i32, 0i32), CT_LOG)
+    // Only it has a pattern for planks now.
+    let other: u64 = g.crafts.supply_of.lookup(cw(1i32, 1i32, 0i32)) ?? NONE
+    g.crafts.supplies[other].cards[0u64] = 0u64
+    let f: CtFurnace = CtFurnace { inside: Bag.new() }
+    assert g.store(ct_state(g), CT_LOG, 5u64).stored == 5u64
+    assert g.start_job(0u64, ct_plan(g, CT_PLANK, 20u64)) is .None
+    let near: u64 = g.crafts.bench_of.lookup(cw(6i32, 0i32, 0i32)) ?? NONE
+    let above: u64 = g.crafts.bench_of.lookup(cw(5i32, 1i32, 0i32)) ?? NONE
+    for _ in 0u64..80u64 {
+        ct_run(mut g, mut f, 1u64)
+        assert g.crafts.benches[above].pattern == 0u64
+        assert ct_all(g, CT_LOG) * 4u64 + ct_all(g, CT_PLANK) == 20u64
+            || g.crafts.benches[near].pattern != 0u64
+    }
+    assert ct_count(g, CT_PLANK) == 20u64 && !g.crafts.cpus[0u64].busy
+}
+
+test "a flat Provider is in the save, and drops its patterns when it is taken off" {
+    let g: Grid = ct_grid()
+    let flat: Pos = ct_flat(mut g)
+    g.crafts.supplies[g.crafts.supply_of.lookup(flat) ?? NONE].set_lock(Lock.UntilResult)
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    let s: u64 = back.crafts.supply_of.lookup(flat) ?? NONE
+    assert back.kind_at(flat) == .Some(Kind.FlatProvider) && back.crafts.supplies[s].cards[0u64] != 0u64
+    assert back.crafts.supplies[s].lock == Lock.UntilResult
+    let count: u64 = back.crafts.supplies.len()
+    assert back.remove(flat) is .Some(_)
+    assert back.crafts.loose.len() == 1u64 && back.crafts.supplies.len() == count - 1u64
+}
+
+test "a pattern takes the fluid instead of a full bucket, and buckets once the fluid runs out" {
+    let g: Grid = ct_grid()
+    let f: CtFurnace = CtFurnace { inside: Bag.new() }
+    let c: Catalog = Catalog.empty()
+    c.add_thing("minecraft:water", "Water", true)
+    c.add_thing("minecraft:water_bucket", "Water Bucket", false)
+    let water: u64 = marrow.channel_hash("minecraft:water")
+    let full: u64 = marrow.channel_hash("minecraft:water_bucket")
+    let slots: Vec<Stack> = [Stack { item: full, count: 1u64 }, Stack { item: 0u64, count: 0u64 }, Stack { item: CT_ORE, count: 1u64 }]
+    let made: Stack = Stack { item: CT_LADDER, count: 1u64 }
+    let plain: Pattern = Pattern { id: 0u64, kind: PatternKind.Crafting, slots: slots.clone(), swaps: false, inputs: lines_of(slots, []), outputs: [made, Stack { item: empty_bucket(), count: 1u64 }] }
+    let .Some(pours) = plain.poured(c) else { assert false; return }
+    assert pours.pours() && !plain.pours() && pours.poured(c) is .None
+    assert pours.outputs == [made]
+    assert pours.inputs[0u64].item == water && pours.inputs[0u64].count == BUCKET && pours.inputs[1u64].item == CT_ORE
+    let old: u64 = g.crafts.book.write(plain.clone())
+    let id: u64 = g.crafts.book.write(pours.clone())
+    assert old != id && g.crafts.book.write(plain) == old && g.crafts.book.write(pours) == id
+    // Two buckets of water and two water buckets for four crafts.
+    g.fluids.insert(water, true)
+    let tank: u64 = g.new_cell(3u8, Stuff.Fluids)
+    assert g.slot_put(g.graph.find(cw(-1i32, 0i32, 0i32)) ?? NONE, 1u64, tank) != 0u64
+    assert g.store(ct_state(g), water, 2500u64).stored == 2500u64 && g.store(ct_state(g), full, 2u64).stored == 2u64
+    assert g.store(ct_state(g), CT_ORE, 9u64).stored == 9u64
+    let s: u64 = g.crafts.supply_of.lookup(cw(1i32, 1i32, 0i32)) ?? NONE
+    g.crafts.supplies[s].cards = Vec.filled<u64>(CARD_SLOTS, 0u64)
+    g.crafts.supplies[s].cards[0u64] = id
+    // The book finds the pair again in a save.
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    back.free_power = true
+    assert !ct_plan(back, CT_LADDER, 5u64).ready()
+    let plan: Plan = ct_plan(back, CT_LADDER, 4u64)
+    assert plan.ready() && plan.used.len() == 3u64
+    assert back.start_job(0u64, plan) is .None
+    ct_run(mut back, mut f, 200u64)
+    assert !back.crafts.cpus[0u64].busy
+    assert ct_count(back, CT_LADDER) == 4u64 && ct_count(back, water) == 500u64 && ct_count(back, full) == 0u64
+    assert ct_count(back, empty_bucket()) == 2u64 && ct_count(back, CT_ORE) == 5u64
+}
+
+test "a Pattern Access Terminal shows listed Providers, those with room, or all" {
+    let g: Grid = ct_grid()
+    let here: Vec<Pos> = Vec.new<Pos>()
+    let names: Names = Names.empty()
+    let s: u64 = g.crafts.supply_of.lookup(cw(1i32, 1i32, 0i32)) ?? NONE
+    let state: u64 = ct_state(g)
+    let every: u64 = g.listed_supplies(state, "", names, Roster.All, here).len()
+    assert g.listed_supplies(state, "", names, Roster.Listed, here).contains(s)
+    assert g.listed_supplies(state, "", names, Roster.Roomy, here).contains(s)
+    g.crafts.supplies[s].cards = Vec.filled<u64>(CARD_SLOTS, 1u64)
+    assert !g.listed_supplies(state, "", names, Roster.Roomy, here).contains(s)
+    // One that filled up while the player watched stays.
+    assert g.listed_supplies(state, "", names, Roster.Roomy, [g.crafts.supplies[s].pos]).contains(s)
+    g.crafts.supplies[s].listed = false
+    assert !g.listed_supplies(state, "", names, Roster.Listed, here).contains(s)
+    assert !g.listed_supplies(state, "", names, Roster.Roomy, [g.crafts.supplies[s].pos]).contains(s)
+    assert g.listed_supplies(state, "", names, Roster.All, here).len() == every
+}
+
+test "of several items that fit, the grid takes what there is most of, a pattern what can be crafted" {
+    let g: Grid = ct_grid()
+    let state: u64 = ct_state(g)
+    let craft: Map<u64, bool> = g.craftables(state)
+    g.states[state].ledger.add(CT_ORE, 5u64)
+    let fits: Vec<u64> = [CT_LOG, CT_ORE, CT_PLANK]
+    assert g.fitting(state, fits, craft, false) == CT_ORE
+    assert g.fitting(state, fits, craft, true) == CT_PLANK
+    // Nothing of it in the network: the first, and one that can be crafted before that.
+    assert g.fitting(state, [CT_LOG, 999u64], craft, false) == CT_LOG
+    assert g.fitting(state, [CT_LOG, CT_PLANK], craft, false) == CT_PLANK
+    assert g.fitting(NONE, fits, Map.new<u64, bool>(), true) == CT_LOG
+    assert g.fitting(state, [], craft, true) == 0u64
+}
+
+test "a job waits for what a Level Emitter calls for" {
+    let g: Grid = ct_grid()
+    let f: CtFurnace = CtFurnace { inside: Bag.new() }
+    let side: Pos = cw(1i32, 0i32, 0i32).on(FACE_SOUTH)
+    assert g.place(side, Kind.LevelEmitter)
+    g.rebuild()
+    let e: u64 = g.graph.find(side) ?? NONE
+    g.count_for(e, CT_LOG)
+    g.graph.nodes[e].set_cards(Upgrade.Crafting, 1u64)
+    assert !ct_plan(g, CT_PLANK, 8u64).ready() && !g.can_make(ct_state(g), CT_LOG)
+    g.graph.nodes[e].level.calls = true
+    assert g.can_make(ct_state(g), CT_LOG) && g.craftables(ct_state(g)).contains(CT_LOG) && !g.emits(e)
+    assert g.start_job(0u64, ct_plan(g, CT_PLANK, 8u64)) is .None
+    ct_run(mut g, mut f, 30u64)
+    assert g.emits(e) && g.crafts.cpus[0u64].busy
+    // The logs come in one by one from outside, and the redstone stops with the last.
+    assert g.receive(e, CT_LOG, 1u64) == 0u64 && g.emits(e)
+    assert g.receive(e, CT_LOG, 1u64) == 0u64 && !g.emits(e)
+    ct_run(mut g, mut f, 40u64)
+    assert !g.crafts.cpus[0u64].busy && ct_count(g, CT_PLANK) == 8u64 && ct_count(g, CT_LOG) == 0u64
+    // Asked for on its own, it goes into storage.
+    assert g.start_job(0u64, ct_plan(g, CT_LOG, 5u64)) is .None && g.emits(e)
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    assert back.graph.nodes[back.graph.find(side) ?? NONE].level.calls && back.crafts.cpus[0u64].due.count(CT_LOG) == 5u64
+    assert g.receive(e, CT_LOG, 5u64) == 0u64
+    ct_run(mut g, mut f, 2u64)
+    assert !g.emits(e) && !g.crafts.cpus[0u64].busy && ct_count(g, CT_LOG) == 5u64
+}

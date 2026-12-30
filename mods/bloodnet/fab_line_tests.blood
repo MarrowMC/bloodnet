@@ -1,0 +1,614 @@
+namespace bloodnet
+
+priv fn fab_at(x: i32) -> Pos {
+    Pos.at(0i32, x, 64i32, 0i32)
+}
+
+/// A row that looks north, from its left to its right: from the block at `x` towards the west. Its network runs
+/// without energy unless `metered`.
+priv fn fab_row(kinds: Vec<Kind>, metered: bool) -> Grid {
+    let g: Grid = if metered { Grid.new() } else { Grid.unmetered() }
+    g.fabs.book = FabBook.sample()
+    for i in 0u64..kinds.len() {
+        let pos: Pos = fab_at(0i32 - i.to_i32())
+        assert g.place(pos, kinds[i]) && g.set_front(g.graph.find(pos) ?? NONE, FACE_NORTH)
+    }
+    g
+}
+
+priv fn fab_mc(path: str) -> u64 {
+    marrow.channel_hash("minecraft:${path}")
+}
+
+/// The Power Circuits that all machines of line 0 take.
+priv fn fab_fit(mut g: Grid) {
+    let all: u64 = g.fabs.lines[0u64].wants_parts()
+    assert g.line_fit(0u64, all, false) == all && g.line_fit(0u64, 1u64, true) == 0u64
+}
+
+/// Ingredients for `n` wafers of circuit `i` into line 0.
+priv fn fab_feed(mut g: Grid, i: u64, n: u64) {
+    for st in g.fabs.book.takes(i) {
+        assert g.line_put(0u64, st.item, st.count * n, false) == st.count * n
+    }
+}
+
+priv fn fab_ticks(mut g: Grid, n: u64) {
+    for _ in 0u64..n {
+        g.begin_tick()
+        let _: bool = g.run_fabs()
+    }
+}
+
+/// Wafers without a machine.
+priv fn homeless(l: FabLine) -> u64 {
+    let sum: u64 = 0u64
+    for w in l.wafers {
+        sum = sum + (if w.at == NONE { 1u64 } else { 0u64 })
+    }
+    sum
+}
+
+/// What a machine that is gone dropped.
+priv fn fab_dropped(g: Grid) -> Vec<Stack> {
+    let out: Vec<Stack> = Vec.new<Stack>()
+    for s in g.crafts.spill {
+        add_to(mut out, s.item, s.count)
+    }
+    out
+}
+
+priv const F_LOGIC: u64 = 0u64
+priv const F_MEMORY: u64 = 1u64
+priv const F_ARRAY: u64 = 6u64
+
+test "machines side by side that look the same way are one line, from left to right" {
+    let g: Grid = fab_row([Kind.Etcher, Kind.Litho, Kind.Deposition, Kind.Deposition], false)
+    assert g.fabs.lines.len() == 1u64 && g.fabs.line_of.len() == 4u64
+    assert g.fabs.lines[0u64].blocks == [fab_at(0i32), fab_at(-1i32), fab_at(-2i32), fab_at(-3i32)]
+    assert g.fabs.lines[0u64].kinds == [Kind.Etcher, Kind.Litho, Kind.Deposition, Kind.Deposition]
+    assert g.fabs.lines[0u64].whole() && g.line_lit(0u64) && g.fabs.lines[0u64].front == FACE_NORTH
+    // One that looks another way is not in it.
+    assert g.set_front(g.graph.find(fab_at(0i32)) ?? NONE, FACE_SOUTH)
+    assert g.fabs.lines[0u64].blocks.len() == 3u64 && g.fabs.lines[0u64].missing == [Kind.Etcher]
+    assert g.line_state(0u64) == LineState.Needs(Kind.Etcher) && !g.line_lit(0u64)
+    assert !g.fabs.line_of.contains(fab_at(0i32)) && g.machine_state(fab_at(0i32)) == LineState.Needs(Kind.Litho)
+}
+
+test "a row with two Lithography Machines or too many machines is no line, and loses nothing" {
+    let g: Grid = fab_row([Kind.Litho, Kind.Etcher, Kind.Deposition], false)
+    assert g.line_mask(0u64, 0u64, id_of("mask_logic")) == .Some(0u64)
+    fab_feed(mut g, F_LOGIC, 3u64)
+    assert g.place(fab_at(-3i32), Kind.Litho) && g.set_front(g.graph.find(fab_at(-3i32)) ?? NONE, FACE_NORTH)
+    assert g.fabs.lines.len() == 2u64
+    for l in 0u64..2u64 {
+        assert g.line_state(l) == LineState.Doubled && !g.fabs.lines[l].whole() && g.fabs.lines[l].blocks == [g.fabs.lines[l].pos]
+    }
+    assert !g.fabs.line_of.contains(fab_at(-1i32)) && g.machine_state(fab_at(-1i32)) == LineState.Doubled
+    assert g.remove(fab_at(-3i32)) == .Some(Kind.Litho)
+    assert g.fabs.lines.len() == 1u64 && g.fabs.lines[0u64].whole() && count_in(g.fabs.lines[0u64].stock, fab_mc("redstone")) == 3u64
+    let kinds: Vec<Kind> = Vec.filled<Kind>(LINE_MAX, Kind.Etcher)
+    kinds[7u64] = Kind.Litho
+    kinds[9u64] = Kind.Deposition
+    let h: Grid = fab_row(kinds, false)
+    assert h.fabs.lines[0u64].whole() && h.fabs.lines[0u64].blocks.len() == LINE_MAX
+    assert h.place(fab_at(-16i32), Kind.Etcher) && h.set_front(h.graph.find(fab_at(-16i32)) ?? NONE, FACE_NORTH)
+    assert h.line_state(0u64) == LineState.TooLong && h.fabs.line_of.len() == 1u64
+}
+
+test "a line takes what the circuits it can make are made of, up to a stack of each" {
+    let g: Grid = fab_row([Kind.Litho, Kind.Etcher, Kind.Deposition], false)
+    let (wafer, copper, dust): (u64, u64, u64) = (id_of("silicon_wafer"), fab_mc("copper_ingot"), fab_mc("redstone"))
+    assert g.line_makes(0u64).is_empty() && g.line_put(0u64, wafer, 5u64, false) == 0u64
+    assert g.line_mask(0u64, 0u64, id_of("blank_mask")) is .None && g.line_mask(0u64, FAB_MASKS, id_of("mask_logic")) is .None
+    assert g.line_mask(0u64, 4u64, id_of("mask_logic")) == .Some(0u64)
+    assert g.line_makes(0u64) == [F_LOGIC]
+    assert g.line_put(0u64, fab_mc("quartz"), 5u64, false) == 0u64 && g.line_put(0u64, fab_mc("gold_ingot"), 5u64, false) == 0u64
+    // What is said before anything goes in stays true for each item while the others go in.
+    let craft: Vec<Stack> = g.fabs.book.takes(F_LOGIC)
+    for st in craft {
+        assert g.line_put(0u64, st.item, st.count * 64u64, true) == st.count * 64u64
+    }
+    for st in craft {
+        assert g.line_put(0u64, st.item, st.count * 64u64, false) == st.count * 64u64
+    }
+    assert g.line_put(0u64, dust, 1u64, true) == 0u64 && !g.line_put_all(0u64, craft, false)
+    assert g.line_unload(0u64, dust, 2u64, false) == 2u64 && g.line_put(0u64, dust, 9u64, true) == 2u64 && g.line_put(0u64, dust, 9u64, false) == 2u64
+    // The same item twice in one batch counts twice.
+    assert g.line_unload(0u64, copper, 63u64, false) == 63u64
+    assert !g.line_put_all(0u64, [Stack { item: copper, count: 32u64 }, Stack { item: copper, count: 32u64 }], true)
+    assert g.line_put_all(0u64, [Stack { item: copper, count: 32u64 }, Stack { item: copper, count: 31u64 }], false)
+    assert count_in(g.fabs.lines[0u64].stock, copper) == 64u64
+    // With a second mask it takes that one's material too, until only the first is asked for.
+    assert g.line_mask(0u64, 0u64, id_of("mask_memory")) == .Some(0u64) && g.line_put(0u64, fab_mc("quartz"), 5u64, true) == 5u64
+    g.line_only(0u64, id_of("die_logic"))
+    assert g.line_put(0u64, fab_mc("quartz"), 5u64, true) == 0u64 && g.line_makes(0u64) == [F_LOGIC, F_MEMORY]
+    // The one with three layers needs its masks and better optics.
+    assert g.line_mask(0u64, 1u64, id_of("mask_routing")) == .Some(0u64) && !g.line_makes(0u64).contains(F_ARRAY)
+    g.fabs.lines[0u64].optics = 2u8
+    assert g.line_makes(0u64).contains(F_ARRAY)
+}
+
+test "breaking the Lithography Machine gives back everything, breaking another machine nothing" {
+    for asked in [true, false] {
+        let g: Grid = fab_row([Kind.Litho, Kind.Etcher, Kind.Deposition], false)
+        assert g.line_mask(0u64, 0u64, id_of("mask_logic")) == .Some(0u64)
+        fab_feed(mut g, F_LOGIC, 5u64)
+        fab_ticks(mut g, 1300u64)
+        assert g.fabs.lines[0u64].wafers.len() == 3u64 && g.fabs.lines[0u64].out == [Stack { item: id_of("die_logic"), count: 2u64 }]
+        assert g.fab_spill(fab_at(-1i32)).is_empty()
+        assert g.remove(fab_at(-1i32)) is .Some(_) && g.crafts.spill.is_empty() && g.fabs.lines[0u64].wafers.len() == 3u64
+        let out: Vec<Stack> = if asked { g.fab_spill(fab_at(0i32)) } else { Vec.new<Stack>() }
+        assert g.remove(fab_at(0i32)) is .Some(_)
+        if !asked {
+            out = fab_dropped(g)
+        } else {
+            assert g.crafts.spill.is_empty()
+        }
+        assert g.fabs.lines.is_empty() && g.fabs.line_of.len() == 0u64
+        assert count_in(out, id_of("mask_logic")) == 1u64 && count_in(out, id_of("die_logic")) == 2u64
+        for st in g.fabs.book.takes(F_LOGIC) {
+            assert count_in(out, st.item) == 4u64 * st.count
+        }
+    }
+}
+
+test "a mask that a wafer under way still needs stays in the line" {
+    let g: Grid = fab_row([Kind.Litho, Kind.Etcher, Kind.Deposition], false)
+    g.fabs.lines[0u64].optics = 2u8
+    for (slot, name) in [(0u64, "mask_memory"), (1u64, "mask_routing")] {
+        assert g.line_mask(0u64, slot, id_of(name)) == .Some(0u64)
+    }
+    fab_feed(mut g, F_ARRAY, 1u64)
+    fab_ticks(mut g, 1u64)
+    assert g.line_mask(0u64, 0u64, 0u64) is .None && g.line_mask(0u64, 1u64, id_of("mask_logic")) is .None
+    // With a second one of the same design either may go.
+    assert g.line_mask(0u64, 2u64, id_of("mask_memory")) == .Some(0u64) && g.line_mask(0u64, 0u64, 0u64) == .Some(id_of("mask_memory"))
+    // The second layer is exposed after 1,400 ticks; then nothing needs that mask any more.
+    fab_ticks(mut g, 1398u64)
+    assert g.line_mask(0u64, 2u64, 0u64) is .None
+    fab_ticks(mut g, 2u64)
+    assert g.line_mask(0u64, 2u64, 0u64) == .Some(id_of("mask_memory")) && g.line_mask(0u64, 1u64, 0u64) is .None
+    fab_ticks(mut g, 2200u64)
+    assert g.fabs.lines[0u64].wafers.is_empty() && g.fabs.lines[0u64].out == [Stack { item: id_of("die_memory_array"), count: 2u64 }]
+    assert g.line_mask(0u64, 1u64, 0u64) == .Some(id_of("mask_routing"))
+}
+
+test "a Mask Writer writes one mask of a design and waits until that is taken out" {
+    let g: Grid = Grid.unmetered()
+    g.fabs.book = FabBook.sample()
+    assert g.place(fab_at(0i32), Kind.MaskWriter)
+    let (blank, logic, power): (u64, u64, u64) = (id_of("blank_mask"), id_of("mask_logic"), id_of("mask_power"))
+    assert g.desk_put(0u64, id_of("mask_logic"), 1u64, false) == 0u64
+    assert g.desk_put(0u64, blank, 40u64, true) == DESK_BLANKS && g.desk_put(0u64, blank, 3u64, false) == 3u64
+    assert g.desk_state(0u64) == DeskState.NoChoice
+    g.desk_want(0u64, blank)
+    assert g.fabs.desks[0u64].want == 0u64
+    g.desk_want(0u64, logic)
+    fab_ticks(mut g, 600u64)
+    // Another choice starts anew on the same blank.
+    g.desk_want(0u64, power)
+    assert g.fabs.desks[0u64].work == 0u64 && g.fabs.desks[0u64].blank.count == 3u64
+    fab_ticks(mut g, 1199u64)
+    assert g.fabs.desks[0u64].out.is_empty() && g.fabs.desks[0u64].blank.count == 3u64
+    fab_ticks(mut g, 1u64)
+    assert g.fabs.desks[0u64].out == [Stack { item: power, count: 1u64 }] && g.fabs.desks[0u64].blank.count == 2u64
+    fab_ticks(mut g, 1300u64)
+    assert g.desk_state(0u64) == DeskState.Full && g.fabs.desks[0u64].blank.count == 2u64
+    g.desk_want(0u64, logic)
+    fab_ticks(mut g, 1200u64)
+    assert g.desk_pull(0u64, logic, 5u64, true) == 1u64 && g.desk_pull(0u64, power, 5u64, false) == 1u64
+    let out: Vec<Stack> = g.fab_spill(fab_at(0i32))
+    assert count_in(out, logic) == 1u64 && count_in(out, blank) == 1u64
+    assert g.remove(fab_at(0i32)) is .Some(_) && g.crafts.spill.is_empty() && g.fabs.desks.is_empty()
+}
+
+test "nothing about lines is kept in a world without machines" {
+    let g: Grid = Grid.unmetered()
+    assert g.place(fab_at(0i32), Kind.Vein) && g.fabs.lines.is_empty() && g.fabs.desks.is_empty()
+    fab_ticks(mut g, 3u64)
+}
+
+/// Dies that came out of line 0 while it ran for `n` ticks with as many ingredients for circuit `i` as it takes.
+priv fn fab_yield(mut g: Grid, i: u64, n: u64) -> u64 {
+    let sum: u64 = 0u64
+    let die: u64 = g.fabs.book.recipes[i].gives.item
+    for _ in 0u64..n {
+        for st in g.fabs.book.takes(i) {
+            let _: u64 = g.line_put(0u64, st.item, LINE_STOCK, false)
+        }
+        fab_ticks(mut g, 1u64)
+        sum = sum + g.line_pull(0u64, die, LINE_OUT, false)
+    }
+    sum
+}
+
+test "one machine of each makes a wafer every 600 ticks, and one, two and three of them one every 200" {
+    let (e, d, l): (Kind, Kind, Kind) = (Kind.Etcher, Kind.Deposition, Kind.Litho)
+    // Ticks for each wafer of one layer, and of one with three.
+    let rows: Vec<Vec<Kind>> = [[l, e, d], [l, e, e, d, d, d], [d, e, d, l, e, d], [e, l, d, d], [l, e, e, e, e, e, d, d, d, d, d]]
+    for (row, each, thrice) in [(0u64, 600u64, 1800u64), (1u64, 200u64, 600u64), (2u64, 200u64, 600u64), (3u64, 400u64, 1200u64), (4u64, 200u64, 600u64)] {
+        let kinds: Vec<Kind> = rows[row].clone()
+        let g: Grid = fab_row(kinds, false)
+        fab_fit(mut g)
+        for (slot, name) in [(0u64, "mask_logic"), (1u64, "mask_memory"), (2u64, "mask_routing")] {
+            assert g.line_mask(0u64, slot, id_of(name)) == .Some(0u64)
+        }
+        g.line_only(0u64, id_of("die_logic"))
+        // The first one takes 1,200 ticks and the one in which it was put in.
+        assert fab_yield(mut g, F_LOGIC, 1200u64) == 0u64 && fab_yield(mut g, F_LOGIC, 1u64) == 2u64
+        let _: u64 = fab_yield(mut g, F_LOGIC, 2999u64)
+        assert fab_yield(mut g, F_LOGIC, each * 10u64) == 20u64
+        g.fabs.lines[0u64].optics = 2u8
+        g.line_only(0u64, id_of("die_memory_array"))
+        let _: u64 = fab_yield(mut g, F_ARRAY, 12000u64)
+        // They come out in bunches, as many as there are machines, so this counts whole rounds.
+        let wafers: u64 = kinds.len() * 6u64
+        assert fab_yield(mut g, F_ARRAY, thrice * wafers) == wafers * 2u64
+    }
+}
+
+test "circuits for which everything is there take turns" {
+    let g: Grid = fab_row([Kind.Litho, Kind.Etcher, Kind.Deposition], false)
+    for (slot, name) in [(0u64, "mask_logic"), (1u64, "mask_power"), (2u64, "mask_memory")] {
+        assert g.line_mask(0u64, slot, id_of(name)) == .Some(0u64)
+    }
+    for i in [F_LOGIC, 4u64] {
+        fab_feed(mut g, i, 10u64)
+    }
+    // For the third one nothing of its own is there.
+    fab_ticks(mut g, 1201u64 + 11u64 * 600u64)
+    assert count_in(g.fabs.lines[0u64].out, id_of("die_logic")) == 12u64 && count_in(g.fabs.lines[0u64].out, id_of("die_power")) == 12u64
+    fab_ticks(mut g, 6000u64)
+    assert g.fabs.lines[0u64].stock.is_empty() && g.fabs.lines[0u64].wafers.is_empty()
+    assert g.line_state(0u64) == LineState.Empty
+}
+
+test "a wafer costs exactly its energy, and one that waits costs nothing" {
+    let g: Grid = fab_row([Kind.Litho, Kind.Etcher, Kind.Deposition], true)
+    // The steps of a stage are not all alike, but add up.
+    for (energy, ticks) in [(100001u64, 400u64), (7u64, 600u64), (200000u64, 600u64), (0u64, 200u64), (50000000u64, 200u64)] {
+        let sum: u64 = 0u64
+        for work in 0u64..ticks {
+            sum = sum + step_cost(energy, work, ticks)
+        }
+        assert sum == energy
+    }
+    assert g.line_mask(0u64, 0u64, id_of("mask_logic")) == .Some(0u64)
+    fab_feed(mut g, F_LOGIC, 1u64)
+    let s: u64 = g.home_of(fab_at(0i32))
+    g.graph.nets[0u64].powered = true
+    g.states[s].energy = 5005u64 * MILLI
+    fab_ticks(mut g, 1201u64)
+    assert g.fabs.lines[0u64].out.len() == 1u64 && g.states[s].energy == 5u64 * MILLI
+    // With too little it stands still where it is, and goes on when there is more.
+    fab_feed(mut g, F_LOGIC, 1u64)
+    fab_ticks(mut g, 50u64)
+    assert g.states[s].energy == 5u64 * MILLI && g.fabs.lines[0u64].wafers[0u64].work == 0u64 && g.line_state(0u64) == LineState.NoEnergy
+    g.states[s].energy = 25u64 * MILLI
+    fab_ticks(mut g, 50u64)
+    assert g.states[s].energy == 5u64 * MILLI && g.fabs.lines[0u64].wafers[0u64].work == 2u64
+    g.states[s].energy = 10000u64 * MILLI
+    fab_ticks(mut g, 1198u64)
+    assert g.fabs.lines[0u64].out == [Stack { item: id_of("die_logic"), count: 4u64 }] && g.states[s].energy == 5020u64 * MILLI
+    // Full optics cost more, and give more dies.
+    g.fabs.lines[0u64].optics = 1u8
+    fab_feed(mut g, F_LOGIC, 1u64)
+    g.states[s].energy = 13000u64 * MILLI
+    fab_ticks(mut g, 1201u64)
+    assert count_in(g.fabs.lines[0u64].out, id_of("die_logic")) == 8u64 && g.states[s].energy == 0u64
+}
+
+test "a line says the one thing that keeps it from working" {
+    let g: Grid = fab_row([Kind.Litho, Kind.Etcher, Kind.Deposition], false)
+    let logic: u64 = id_of("mask_logic")
+    assert g.line_state(0u64) == LineState.Empty
+    assert g.line_mask(0u64, 0u64, logic) == .Some(0u64) && g.line_state(0u64) == LineState.Empty
+    assert g.line_put(0u64, id_of("silicon_wafer"), 1u64, false) == 1u64
+    assert g.line_state(0u64) == LineState.Lacks(fab_mc("copper_ingot"))
+    fab_feed(mut g, F_LOGIC, 1u64)
+    assert g.line_state(0u64) == LineState.Working
+    assert g.line_mask(0u64, 0u64, 0u64) == .Some(logic) && g.line_state(0u64) == LineState.NoMask(logic)
+    g.line_only(0u64, id_of("die_memory_array"))
+    assert g.line_state(0u64) == LineState.TooFine(id_of("die_memory_array"))
+    g.fabs.lines[0u64].optics = 3u8
+    assert g.line_state(0u64) == LineState.NoMask(id_of("mask_memory"))
+    g.line_only(0u64, 0u64)
+    assert g.line_mask(0u64, 0u64, logic) == .Some(0u64)
+    // Sixteen dies a wafer with these optics: four wafers fill the line.
+    fab_feed(mut g, F_LOGIC, 6u64)
+    fab_ticks(mut g, 10000u64)
+    assert g.fabs.lines[0u64].out == [Stack { item: id_of("die_logic"), count: 64u64 }] && g.line_state(0u64) == LineState.Full
+    assert g.line_pull(0u64, id_of("die_logic"), 16u64, false) == 16u64 && g.line_state(0u64) == LineState.Working
+    // A network that does not run, and one without energy.
+    g.free_power = false
+    g.graph.nets[0u64].powered = false
+    assert g.line_state(0u64) == LineState.NoEnergy && !g.line_lit(0u64)
+    g.graph.nodes[g.graph.find(fab_at(0i32)) ?? NONE].fed = false
+    assert g.line_state(0u64) == LineState.Offline
+}
+
+/// How far a wafer is, in ticks of its whole way through the line.
+priv fn WaferShow.far(s: WaferShow) -> f32 {
+    let before: u64 = match s.stage { .Expose => 0u64, .Etch => 200u64, .Deposit => 600u64 } + s.layer * 1200u64
+    before.to_f32() + s.way * TRAVEL_TICKS.to_f32() + s.done * (s.stage.ticks() - TRAVEL_TICKS).to_f32()
+}
+
+priv fn near(a: f32, b: f32) -> bool {
+    a - b < 0.01f32 && b - a < 0.01f32
+}
+
+test "what is shown of a line and a Mask Writer never jumps, whatever happens to the energy" {
+    let g: Grid = fab_row([Kind.Litho, Kind.Etcher, Kind.Deposition, Kind.Etcher, Kind.Deposition], true)
+    g.fabs.lines[0u64].optics = 2u8
+    for (slot, name) in [(0u64, "mask_memory"), (1u64, "mask_routing")] {
+        assert g.line_mask(0u64, slot, id_of(name)) == .Some(0u64)
+    }
+    g.line_only(0u64, id_of("die_memory_array"))
+    let s: u64 = g.home_of(fab_at(0i32))
+    g.graph.nets[0u64].powered = true
+    let seen: u64 = 0u64
+    let before: LineShow = g.line_show(0u64, 1.0f32)
+    assert before.blocks[2u64] == (fab_at(-2i32), Kind.Deposition) && before.front == FACE_NORTH && before.wafers.is_empty()
+    for t in 0u64..20000u64 {
+        g.states[s].energy = if t % 97u64 < 20u64 { t % 7u64 * MILLI } else { 900u64 * MILLI }
+        if t == 5u64 {
+            fab_feed(mut g, F_ARRAY, 6u64)
+        }
+        g.begin_tick()
+        let busy: bool = g.run_fabs()
+        let start: LineShow = g.line_show(0u64, 0.0f32)
+        assert start.busy == busy && start.lit
+        for w in start.wafers {
+            // It is where some wafer was at the end of the last tick, or just comes in.
+            let known: bool = near(w.far(), 0.0f32)
+            for old in before.wafers {
+                known = known || (near(old.far(), w.far()) && old.die == w.die && (old.at == w.at || old.at == w.from))
+            }
+            assert known && w.layers == 3u64 && w.mask == id_of(if w.layer < 2u64 { "mask_memory" } else { "mask_routing" })
+            assert g.fabs.lines[0u64].kinds[w.at] == w.stage.kind()
+            seen = seen + 1u64
+        }
+        before = g.line_show(0u64, 1.0f32)
+        for i in 0u64..start.wafers.len() {
+            let went: f32 = before.wafers[i].far() - start.wafers[i].far()
+            assert before.wafers[i].at == start.wafers[i].at && (near(went, 0.0f32) || near(went, 1.0f32))
+            for k in 0u64..i {
+                assert start.wafers[k].at != start.wafers[i].at || start.wafers[i].way < 1.0f32 || start.wafers[k].way < 1.0f32
+            }
+        }
+    }
+    assert seen > 2000u64 && g.fabs.lines[0u64].wafers.is_empty()
+    let h: Grid = Grid.unmetered()
+    h.fabs.book = FabBook.sample()
+    assert h.place(fab_at(0i32), Kind.MaskWriter) && h.desk_put(0u64, id_of("blank_mask"), 1u64, false) == 1u64
+    assert h.desk_show(0u64, 0.5f32).plate == id_of("blank_mask") && h.desk_show(0u64, 0.5f32).writes == 0u64
+    h.desk_want(0u64, id_of("mask_logic"))
+    let last: f32 = 0.0f32
+    for _ in 0u64..DESK_TICKS {
+        fab_ticks(mut h, 1u64)
+        let (a, b): (DeskShow, DeskShow) = (h.desk_show(0u64, 0.0f32), h.desk_show(0u64, 1.0f32))
+        assert near(a.done, last) && a.busy && a.plate == id_of("blank_mask") && a.writes == id_of("mask_logic")
+        last = b.done
+    }
+    assert near(last, 1.0f32)
+    fab_ticks(mut h, 1u64)
+    assert h.desk_show(0u64, 0.5f32).plate == id_of("mask_logic") && h.desk_show(0u64, 0.5f32).writes == 0u64 && !h.desk_show(0u64, 0.5f32).busy
+}
+
+test "a wafer whose machine was taken away gets another one, however much comes in" {
+    let g: Grid = fab_row([Kind.Etcher, Kind.Deposition, Kind.Litho, Kind.Etcher], false)
+    fab_fit(mut g)
+    assert g.line_mask(0u64, 0u64, id_of("mask_logic")) == .Some(0u64)
+    let _: u64 = fab_yield(mut g, F_LOGIC, 5000u64)
+    // Every machine has a wafer. The one in the last Etcher then waits in the Lithography Machine.
+    assert g.fabs.lines[0u64].wafers.len() == 4u64 && g.remove(fab_at(-3i32)) is .Some(_)
+    assert homeless(g.fabs.lines[0u64]) == 1u64 && g.crafts.spill.is_empty()
+    let ticks: u64 = 0u64
+    while homeless(g.fabs.lines[0u64]) > 0u64 {
+        let _: u64 = fab_yield(mut g, F_LOGIC, 1u64)
+        ticks = ticks + 1u64
+        assert ticks < 2000u64
+    }
+    // With one of each it makes a wafer every 600 ticks from then on.
+    let _: u64 = fab_yield(mut g, F_LOGIC, 3000u64)
+    assert fab_yield(mut g, F_LOGIC, 6000u64) == 20u64
+}
+
+test "recipes that change while wafers are under way stop nothing and lose nothing" {
+    let g: Grid = fab_row([Kind.Litho, Kind.Etcher, Kind.Deposition], false)
+    g.fabs.lines[0u64].optics = 2u8
+    for (slot, name) in [(0u64, "mask_memory"), (1u64, "mask_routing")] {
+        assert g.line_mask(0u64, slot, id_of(name)) == .Some(0u64)
+    }
+    g.line_only(0u64, id_of("die_memory_array"))
+    fab_feed(mut g, F_ARRAY, 3u64)
+    fab_ticks(mut g, 2000u64)
+    assert g.fabs.lines[0u64].wafers.len() == 3u64
+    // The second layer now has a design whose mask is not there: those wafers wait and say so.
+    g.fabs.book.recipes[F_ARRAY].layers[1u64] = id_of("logic")
+    g.fabs.book.recipes[F_ARRAY].layers[2u64] = id_of("logic")
+    fab_ticks(mut g, 10000u64)
+    assert g.fabs.lines[0u64].wafers.len() == 3u64 && g.line_state(0u64) == LineState.NoMask(id_of("mask_logic"))
+    assert g.line_mask(0u64, 2u64, id_of("mask_logic")) == .Some(0u64) && g.line_state(0u64) == LineState.Working
+    fab_ticks(mut g, 1000u64)
+    // Fewer layers than a wafer has already: it is done. No such circuit any more: the wafer itself comes back.
+    let was: u64 = g.fabs.lines[0u64].wafers.len()
+    assert was == 3u64
+    g.fabs.book.recipes[F_ARRAY].layers.truncate(1u64)
+    fab_ticks(mut g, 4000u64)
+    assert g.fabs.lines[0u64].wafers.is_empty() && g.fabs.lines[0u64].out == [Stack { item: id_of("die_memory_array"), count: 6u64 }]
+    let h: Grid = fab_row([Kind.Litho, Kind.Etcher, Kind.Deposition], false)
+    assert h.line_mask(0u64, 0u64, id_of("mask_logic")) == .Some(0u64)
+    fab_feed(mut h, F_LOGIC, 3u64)
+    fab_ticks(mut h, 700u64)
+    let count: u64 = h.fabs.lines[0u64].wafers.len()
+    h.fabs.book.recipes.clear()
+    fab_ticks(mut h, 1u64)
+    assert count > 1u64 && h.fabs.lines[0u64].wafers.is_empty() && h.fabs.lines[0u64].out == [Stack { item: id_of("silicon_wafer"), count }]
+}
+
+test "a mask costs exactly its energy, and a Mask Writer says what it lacks" {
+    let g: Grid = Grid.new()
+    g.fabs.book = FabBook.sample()
+    g.fabs.book.masks[5u64].blank = 99u64
+    assert g.place(fab_at(0i32), Kind.MaskWriter) && g.place(fab_at(1i32), Kind.EnergyCell)
+    let s: u64 = g.home_of(fab_at(0i32))
+    assert g.desk_state(0u64) == DeskState.NoEnergy
+    g.graph.nets[0u64].powered = true
+    g.states[s].energy = 300u64 * MILLI
+    g.desk_want(0u64, id_of("mask_logic"))
+    assert g.desk_state(0u64) == DeskState.NoBlank && g.desk_put(0u64, 99u64, 1u64, true) == 0u64
+    assert g.desk_put(0u64, id_of("blank_mask"), 2u64, false) == 2u64 && g.desk_state(0u64) == DeskState.Working
+    fab_ticks(mut g, 150u64)
+    // 300 BU are enough for 120 of 1,200 ticks.
+    assert g.fabs.desks[0u64].work == 120u64 && g.states[s].energy == 0u64 && g.desk_state(0u64) == DeskState.NoEnergy
+    g.states[s].energy = 2701u64 * MILLI
+    fab_ticks(mut g, 1080u64)
+    assert g.fabs.desks[0u64].out.len() == 1u64 && g.states[s].energy == 1u64 * MILLI
+    g.states[s].energy = 100u64 * MILLI
+    g.desk_want(0u64, id_of("mask_sensor"))
+    assert g.desk_state(0u64) == DeskState.WrongBlank(99u64) && g.desk_unload(0u64, id_of("blank_mask"), 5u64, false) == 1u64
+    assert g.desk_put(0u64, 99u64, 1u64, false) == 1u64 && g.desk_state(0u64) == DeskState.Working
+    // Its blank taken away, it has to begin again.
+    fab_ticks(mut g, 10u64)
+    assert g.desk_unload(0u64, 99u64, 1u64, false) == 1u64
+    fab_ticks(mut g, 1u64)
+    assert g.fabs.desks[0u64].work == 0u64 && g.fabs.desks[0u64].blank.count == 0u64
+}
+
+/// A Mask Writer with free energy that knows what masks cost.
+priv fn dear_desk() -> Grid {
+    let g: Grid = Grid.unmetered()
+    g.fabs.book = FabBook.sample_tiers()
+    assert g.place(fab_at(0i32), Kind.MaskWriter)
+    g
+}
+
+test "a mask that costs circuits takes them when it is done, and not before all are there" {
+    let g: Grid = dear_desk()
+    let (memory, power, routing): (u64, u64, u64) = (id_of("circuit_memory"), id_of("circuit_power"), id_of("mask_routing"))
+    // Without a design nobody knows which circuits are of use.
+    assert g.desk_put(0u64, memory, 5u64, false) == 0u64 && g.desk_lacks(0u64) is .None
+    g.desk_want(0u64, routing)
+    assert g.desk_put(0u64, id_of("blank_mask"), 2u64, false) == 2u64 && g.desk_state(0u64) == DeskState.Lacks(memory)
+    assert g.desk_put(0u64, id_of("lattice"), 8u64, false) == 0u64
+    assert g.desk_put(0u64, memory, 100u64, true) == DESK_PARTS && g.desk_put(0u64, memory, 11u64, false) == 11u64
+    assert g.desk_state(0u64) == DeskState.Lacks(power) && g.desk_put(0u64, power, 7u64, false) == 7u64
+    assert g.desk_lacks(0u64) == .Some(Stack { item: power, count: 1u64 })
+    fab_ticks(mut g, 50u64)
+    assert g.fabs.desks[0u64].work == 0u64 && g.desk_put(0u64, power, 1u64, false) == 1u64 && g.desk_state(0u64) == DeskState.Working
+    fab_ticks(mut g, DESK_TICKS - 1u64)
+    assert count_in(g.fabs.desks[0u64].parts, memory) == 11u64 && count_in(g.fabs.desks[0u64].parts, power) == 8u64
+    fab_ticks(mut g, 1u64)
+    assert g.fabs.desks[0u64].out == [Stack { item: routing, count: 1u64 }] && g.fabs.desks[0u64].parts == [Stack { item: memory, count: 3u64 }]
+    assert g.fabs.desks[0u64].blank.count == 1u64 && g.desk_pull(0u64, routing, 1u64, false) == 1u64
+    // A circuit taken away while it writes: it has to begin again.
+    assert g.desk_put(0u64, memory, 5u64, false) == 5u64 && g.desk_put(0u64, power, 8u64, false) == 8u64
+    fab_ticks(mut g, 100u64)
+    assert g.fabs.desks[0u64].work == 100u64 && g.desk_unload(0u64, power, 1u64, false) == 1u64
+    fab_ticks(mut g, 1u64)
+    assert g.fabs.desks[0u64].work == 0u64 && g.desk_state(0u64) == DeskState.Lacks(power)
+    // Of another design they are of no use, but they stay until somebody takes them.
+    g.desk_want(0u64, id_of("mask_logic"))
+    assert g.desk_spare(0u64).len() == 2u64 && g.desk_state(0u64) == DeskState.Working
+    let out: Vec<Stack> = g.fab_spill(fab_at(0i32))
+    assert count_in(out, memory) == 8u64 && count_in(out, power) == 7u64 && count_in(out, id_of("blank_mask")) == 1u64
+    assert g.fabs.desks[0u64].parts.is_empty()
+}
+
+test "a Mask Writer makes optics, which go into a line and are no mask" {
+    let g: Grid = dear_desk()
+    let (set, gold): (u64, u64) = (optics_item(1u8), fab_mc("gold_block"))
+    g.desk_want(0u64, set)
+    assert g.desk_put(0u64, id_of("blank_mask"), 1u64, false) == 0u64 && g.desk_put(0u64, gold, 1u64, false) == 1u64
+    assert g.desk_put(0u64, id_of("lattice"), 16u64, false) == 16u64 && g.desk_put(0u64, id_of("circuit_sensor"), 16u64, false) == 16u64
+    fab_ticks(mut g, DESK_TICKS)
+    assert g.fabs.desks[0u64].out == [Stack { item: set, count: 1u64 }] && g.fabs.desks[0u64].parts.is_empty()
+    assert !g.fabs.book.is_mask(set) && optics_tier(set) == 1u8 && optics_tier(gold) == 0u8 && optics_tier(0u64) == 0u8 && optics_item(0u8) == 0u64
+}
+
+test "optics are fitted into a line and come out again, but not while a wafer needs them" {
+    let g: Grid = fab_row([Kind.Litho, Kind.Etcher, Kind.Deposition], false)
+    g.fabs.book = FabBook.sample_tiers()
+    let (set, litho): (u64, u64) = (optics_item(1u8), g.graph.find(fab_at(0i32)) ?? NONE)
+    for (slot, name) in [(0u64, "mask_radio"), (1u64, "mask_power")] {
+        assert g.line_mask(0u64, slot, id_of(name)) == .Some(0u64)
+    }
+    let radio: u64 = g.fabs.book.recipe_of(id_of("die_radio")) ?? NONE
+    // Neither a mask slot nor a hopper takes them.
+    assert g.line_mask(0u64, 2u64, set) is .None && g.fab_add(litho, set, 1u64, false) == 0u64 && !g.line_makes(0u64).contains(radio)
+    assert g.line_optics(0u64, 0u64) is .None && g.line_optics(0u64, id_of("mask_radio")) is .None
+    assert g.line_optics(0u64, set) == .Some(0u64) && g.line_optics(0u64, set) is .None && g.line_makes(0u64).contains(radio)
+    fab_feed(mut g, radio, 1u64)
+    fab_ticks(mut g, 1210u64)
+    assert g.fabs.lines[0u64].wafers.len() == 1u64 && g.fabs.lines[0u64].wafers[0u64].layer == 1u64 && g.line_optics(0u64, 0u64) is .None
+    fab_ticks(mut g, 1200u64)
+    assert g.fabs.lines[0u64].out == [Stack { item: id_of("die_radio"), count: 2u64 }]
+    assert g.line_optics(0u64, 0u64) == .Some(set) && g.fabs.lines[0u64].optics == 0u8 && g.line_optics(0u64, set) == .Some(0u64)
+    assert count_in(g.fab_spill(fab_at(0i32)), set) == 1u64 && g.fabs.lines[0u64].optics == 0u8
+}
+
+test "every Etcher and Deposition Chamber after the first works once it has its Power Circuits" {
+    let (e, d, l): (Kind, Kind, Kind) = (Kind.Etcher, Kind.Deposition, Kind.Litho)
+    let three: Grid = fab_row([l, e, d], false)
+    assert three.fabs.lines[0u64].wants_parts() == 0u64 && three.line_fit(0u64, 64u64, false) == 0u64 && !three.fabs.lines[0u64].fitted().contains(false)
+    let g: Grid = fab_row([d, e, l, e, d, d], false)
+    assert g.fabs.lines[0u64].wants_parts() == 24u64
+    assert g.line_mask(0u64, 0u64, id_of("mask_logic")) == .Some(0u64)
+    // Each further one goes to the stage that is the slowest: the circuits put in, the machines at work, and the ticks
+    // for each wafer. Part of the price is not enough.
+    let steps: Vec<(u64, [u64; 3], u64)> = [(0u64, [1u64, 1u64, 1u64], 600u64), (7u64, [1u64, 1u64, 1u64], 600u64), (8u64, [1u64, 1u64, 2u64], 400u64), (16u64, [1u64, 2u64, 2u64], 300u64), (24u64, [1u64, 2u64, 3u64], 200u64)]
+    for (parts, crew, each) in steps {
+        let _: u64 = g.line_fit(0u64, parts - g.fabs.lines[0u64].parts, false)
+        assert g.fabs.lines[0u64].parts == parts && g.fabs.lines[0u64].crew() == crew
+        let _: u64 = fab_yield(mut g, F_LOGIC, 6000u64)
+        assert fab_yield(mut g, F_LOGIC, each * 12u64) == 24u64
+    }
+    // No more than it needs goes in. When a machine is gone the circuits stay, and all of them come back.
+    assert g.line_fit(0u64, 64u64, false) == 0u64
+    assert g.remove(fab_at(-5i32)) is .Some(_) && g.fabs.lines[0u64].parts == 24u64 && g.fabs.lines[0u64].wants_parts() == 16u64
+    assert g.line_unfit(0u64, 5u64) == 5u64 && g.line_fit(0u64, 64u64, false) == 0u64
+    assert count_in(g.fab_spill(fab_at(-2i32)), machine_part()) == 19u64 && g.fabs.lines[0u64].parts == 0u64
+}
+
+test "the first machines from the left work first, wherever the Lithography Machine is" {
+    let (e, d, l): (Kind, Kind, Kind) = (Kind.Etcher, Kind.Deposition, Kind.Litho)
+    let g: Grid = fab_row([e, d, d, l, e, e], false)
+    assert g.fabs.lines[0u64].fitted() == [true, true, false, true, false, false]
+    assert g.line_fit(0u64, 8u64, false) == 8u64 && g.fabs.lines[0u64].fitted() == [true, true, true, true, false, false]
+    assert g.line_fit(0u64, 8u64, false) == 8u64 && g.fabs.lines[0u64].fitted() == [true, true, true, true, true, false]
+    // A row without a Deposition Chamber: the circuits do nothing for it yet, and do no harm.
+    let half: Grid = fab_row([l, e, e], false)
+    assert half.fabs.lines[0u64].fitted() == [true, true, false] && half.line_fit(0u64, 64u64, false) == 8u64 && half.fabs.lines[0u64].fitted() == [true, true, true]
+}
+
+test "a machine that loses its circuits ends the wafer in it, and the line goes on without it" {
+    let g: Grid = fab_row([Kind.Litho, Kind.Etcher, Kind.Etcher, Kind.Deposition, Kind.Deposition, Kind.Deposition], false)
+    g.fabs.lines[0u64].optics = 2u8
+    fab_fit(mut g)
+    for (slot, name) in [(0u64, "mask_memory"), (1u64, "mask_routing"), (2u64, "mask_logic")] {
+        assert g.line_mask(0u64, slot, id_of(name)) == .Some(0u64)
+    }
+    g.line_only(0u64, id_of("die_memory_array"))
+    let made: u64 = 0u64
+    // At every point of a round, so that it happens to a wafer in any machine and at any layer.
+    for i in 0u64..30u64 {
+        let _: u64 = fab_yield(mut g, F_ARRAY, 2000u64 + i * 37u64)
+        assert g.fabs.lines[0u64].wafers.len() == 6u64 && g.line_unfit(0u64, 64u64) == 24u64
+        let (last, busy): (u64, bool) = (5u64, g.fabs.lines[0u64].wafer_in(5u64) != NONE)
+        assert busy && g.fabs.lines[0u64].runs(last) && g.machine_lit(g.graph.find(fab_at(-5i32)) ?? NONE)
+        let ticks: u64 = 0u64
+        while g.fabs.lines[0u64].wafer_in(2u64) != NONE || g.fabs.lines[0u64].wafer_in(4u64) != NONE || g.fabs.lines[0u64].wafer_in(5u64) != NONE {
+            made = made + fab_yield(mut g, F_ARRAY, 1u64)
+            ticks = ticks + 1u64
+            assert ticks < 12000u64
+        }
+        assert !g.fabs.lines[0u64].runs(last) && !g.machine_lit(g.graph.find(fab_at(-5i32)) ?? NONE) && g.machine_lit(g.graph.find(fab_at(0i32)) ?? NONE)
+        // One of each is left, and it keeps its pace.
+        let _: u64 = fab_yield(mut g, F_ARRAY, 5400u64)
+        assert g.fabs.lines[0u64].wafers.len() <= 3u64 && fab_yield(mut g, F_ARRAY, 1800u64 * 3u64) == 6u64
+        fab_fit(mut g)
+    }
+    assert made > 0u64 && g.crafts.spill.is_empty()
+}

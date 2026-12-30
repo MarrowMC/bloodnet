@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "GRG",
+    "ILI"
+  ],
+  "key": {
+    "G": "minecraft:gold_nugget",
+    "R": "minecraft:redstone_torch",
+    "I": "minecraft:iron_ingot",
+    "L": "bloodnet:lattice"
+  },
+  "result": {
+    "id": "bloodnet:card_inverter",
+    "count": 1
+  }
+}

@@ -1,0 +1,308 @@
+namespace bloodnet
+
+// Chip making. A Lithography Machine, Etchers and Deposition Chambers in a row are one fabrication
+// line. A wafer goes through it once for every layer of its circuit: exposed through a mask, etched,
+// and covered with metal. What comes out are dies. This file has what everything about lines and
+// masks shares; fab_line.blood runs a line, fab_book.blood has the recipes.
+
+/// Masks a Lithography Machine holds.
+pub const FAB_MASKS: u64 = 9u64
+/// Longest line, in blocks.
+pub const LINE_MAX: u64 = 16u64
+/// The most of one ingredient that waits in a line.
+pub const LINE_STOCK: u64 = 64u64
+/// The most layers a circuit has.
+pub const FAB_LAYERS: u64 = 16u64
+/// Blank masks a Mask Writer holds.
+pub const DESK_BLANKS: u64 = 16u64
+/// The most dies of one kind that wait in a line; one wafer may always give all of its own.
+pub const LINE_OUT: u64 = 64u64
+/// How many of `machine_part()` every Etcher and Deposition Chamber of a line takes that is not the first of its kind.
+/// So a line of three is free, and a faster one has to be earned.
+pub const MACHINE_COST: u64 = 8u64
+
+/// The circuit those machines take.
+pub fn machine_part() -> u64 {
+    id_of("circuit_power")
+}
+
+/// How many kinds of circuits one mask may cost, and how many of each a Mask Writer holds.
+pub const MASK_COSTS: u64 = 2u64
+pub const DESK_PARTS: u64 = 64u64
+/// Codes of the sections of the save with every Mask Writer, with every line, and with both of them in
+/// the pieces of the world that are in spatial cells.
+pub const SECTION_DESKS: u8 = 101u8
+pub const SECTION_LINES: u8 = 102u8
+pub const SECTION_PIECE_FABS: u8 = 103u8
+
+/// What a wafer goes through for each layer, in this order.
+@derive(Copy, Eq)
+pub enum FabStage {
+    Expose,
+    Etch,
+    Deposit,
+}
+
+/// The machine that does `s`.
+pub fn FabStage.kind(s: FabStage) -> Kind {
+    match s {
+        .Expose => Kind.Litho,
+        .Etch => Kind.Etcher,
+        .Deposit => Kind.Deposition,
+    }
+}
+
+/// Ticks one stage takes, the way of the wafer to its machine included. One Lithography Machine
+/// keeps two Etchers and three Deposition Chambers busy.
+pub fn FabStage.ticks(s: FabStage) -> u64 {
+    match s {
+        .Expose => 200u64,
+        .Etch => 400u64,
+        .Deposit => 600u64,
+    }
+}
+
+/// Ticks of each stage that the wafer is on its way.
+pub const TRAVEL_TICKS: u64 = 6u64
+
+/// Energy one stage uses with the optics `optics`, in thousandths of a BU.
+pub fn FabStage.energy(s: FabStage, optics: u8) -> u64 {
+    match s {
+        .Expose => [2000u64, 10000u64, 50000u64, 500000u64][least(optics.to_u64(), 3u64)] * MILLI,
+        .Etch => 1000u64 * MILLI,
+        .Deposit => 2000u64 * MILLI,
+    }
+}
+
+/// The item that is the optics `tier`, or 0 for Contact optics: every Lithography Machine has those, and they are no
+/// item. It does not come from the recipe files, so that a machine can always give back what is in it.
+pub fn optics_item(tier: u8) -> u64 {
+    match tier {
+        1u8 => id_of("optics_projection"),
+        _ => 0u64,
+    }
+}
+
+/// The optics that `item` is, or 0 when it is none.
+pub fn optics_tier(item: u64) -> u8 {
+    for tier in 1u8..4u8 {
+        if item != 0u64 && optics_item(tier) == item {
+            return tier
+        }
+    }
+    0u8
+}
+
+/// Ticks and energy it takes to write a mask.
+pub const DESK_TICKS: u64 = 1200u64
+pub const DESK_ENERGY: u64 = 3000u64 * MILLI
+
+/// True for the machines that join into a line.
+pub fn Kind.in_line(k: Kind) -> bool {
+    k is .Litho | .Etcher | .Deposition
+}
+
+/// True for every machine of chip making.
+pub fn Kind.is_fab(k: Kind) -> bool {
+    k.in_line() || k == Kind.MaskWriter
+}
+
+/// A wafer under way in a line.
+@derive(Copy)
+pub struct Wafer {
+    /// The die it becomes, which names its recipe, and the wafer it was.
+    pub die: u64
+    pub wafer: u64
+    /// The layer it is at, from 0, and the stage of that.
+    pub layer: u64
+    pub stage: FabStage
+    /// The place in `FabLine.blocks` it came from, and the one it is at or on its way to. `NONE` when
+    /// its machine was taken away: it then waits in the Lithography Machine for one that does `stage`.
+    pub from: u64
+    pub at: u64
+    /// Ticks done of this stage, up to `FabStage.ticks`. It then waits for the next machine.
+    pub work: u64
+    /// The tick it was last worked on, or `NONE`. Not saved.
+    pub ran: u64
+}
+
+/// What is wrong with the row of machines a Lithography Machine stands in.
+@derive(Copy, Eq)
+pub enum RowFault {
+    None,
+    /// There is another Lithography Machine in it.
+    Doubled,
+    /// It has more than `LINE_MAX` machines.
+    TooLong,
+}
+
+/// One line. Everything in it belongs to its Lithography Machine and goes where that goes.
+pub struct FabLine {
+    /// Its Lithography Machine.
+    pub pos: Pos
+    /// The masks in it, by their items; 0 is an empty slot.
+    pub masks: Vec<u64>
+    /// Its optics: 0 Contact, 1 Projection, 2 Deep UV, 3 Extreme UV.
+    pub optics: u8
+    /// The Power Circuits in it, `MACHINE_COST` for each machine after the first of its kind. They stay its own.
+    pub parts: u64
+    /// The only die it is to make, or 0 for whatever its ingredients are for.
+    pub only: u64
+    /// The die of the wafer it started last, so that the circuits take turns.
+    pub turn: u64
+    /// Ingredients that wait, and dies that wait to go out.
+    pub stock: Vec<Stack>
+    pub out: Vec<Stack>
+    pub wafers: Vec<Wafer>
+    /// Its blocks from left to right, as seen from the front, and their kinds. Worked out again with the
+    /// networks.
+    pub blocks: Vec<Pos>
+    pub kinds: Vec<Kind>
+    /// Why its row is no line, if it is none. The Lithography Machine is then the only block in it. Not saved.
+    pub fault: RowFault
+    /// The side its windows look out of.
+    pub front: u8
+    /// The machine kinds it still needs before it can work. Not saved.
+    pub missing: Vec<Kind>
+    /// The tick it last did anything, or `NONE`. Not saved.
+    pub last: u64
+    /// When it next looks for a circuit it can start, after it found none. Not saved.
+    pub rest: u64
+}
+
+/// The line of a Lithography Machine that was just placed.
+pub fn FabLine.new(pos: Pos) -> FabLine {
+    FabLine {
+        pos
+        masks: Vec.filled<u64>(FAB_MASKS, 0u64)
+        optics: 0u8
+        parts: 0u64
+        only: 0u64
+        turn: 0u64
+        stock: Vec.new<Stack>()
+        out: Vec.new<Stack>()
+        wafers: Vec.new<Wafer>()
+        blocks: Vec.new<Pos>()
+        kinds: Vec.new<Kind>()
+        fault: RowFault.None
+        front: SIDE_WHOLE
+        missing: Vec.new<Kind>()
+        last: NONE
+        rest: 0u64
+    }
+}
+
+/// True when it has all its machines and is one line, not two. It may still lack energy or a channel.
+pub fn FabLine.whole(l: FabLine) -> bool {
+    l.fault == RowFault.None && l.missing.is_empty() && !l.blocks.is_empty()
+}
+
+/// A Mask Writer.
+pub struct MaskDesk {
+    pub pos: Pos
+    /// Blank masks in it: which item, and how many.
+    pub blank: Stack
+    /// Circuits in it that the mask costs. Like the blank they are used up when the mask is done.
+    pub parts: Vec<Stack>
+    /// What it is to write, by its item, or 0: a mask, or a set of optics.
+    pub want: u64
+    /// Ticks done of the one it is writing, up to `DESK_TICKS`; 0 while it writes none.
+    pub work: u64
+    /// Finished masks.
+    pub out: Vec<Stack>
+    /// The tick it was last at work, or `NONE`. Not saved.
+    pub ran: u64
+}
+
+/// A Mask Writer that was just placed.
+pub fn MaskDesk.new(pos: Pos) -> MaskDesk {
+    MaskDesk { pos, blank: Stack { item: 0u64, count: 0u64 }, parts: Vec.new<Stack>(), want: 0u64, work: 0u64, out: Vec.new<Stack>(), ran: NONE }
+}
+
+/// All lines and Mask Writers, and what can be made.
+pub struct Fabs {
+    pub book: FabBook
+    pub lines: Vec<FabLine>
+    /// The line each of its blocks is in, by position. A machine without a line is not in here.
+    pub line_of: Map<Pos, u64>
+    pub desks: Vec<MaskDesk>
+    pub desk_of: Map<Pos, u64>
+}
+
+/// None at all.
+pub fn Fabs.new() -> Fabs {
+    Fabs {
+        book: FabBook.new()
+        lines: Vec.new<FabLine>()
+        line_of: Map.new<Pos, u64>()
+        desks: Vec.new<MaskDesk>()
+        desk_of: Map.new<Pos, u64>()
+    }
+}
+
+/// The face on the left of one who looks at the front `front` of a block.
+pub fn left_of(front: u8) -> u8 {
+    match front {
+        FACE_NORTH => FACE_EAST,
+        FACE_EAST => FACE_SOUTH,
+        FACE_SOUTH => FACE_WEST,
+        _ => FACE_NORTH,
+    }
+}
+
+/// The machine that the one at node `at` is joined to on its left, or with `left` false on its right, as
+/// seen from the front: the next one in a row that looks the same way. `NONE` without one.
+pub fn Graph.line_beside(g: Graph, at: u64, left: bool) -> u64 {
+    let front: u8 = g.nodes[at].front
+    if !g.nodes[at].kind.in_line() || front == SIDE_WHOLE {
+        return NONE
+    }
+    let face: u8 = if left { left_of(front) } else { face_opposite(left_of(front)) }
+    let .Some(next) = g.index.lookup(g.nodes[at].pos.step(face)) else { return NONE }
+    if g.nodes[next].kind.in_line() && g.nodes[next].front == front { next } else { NONE }
+}
+
+/// Why a line does nothing, or that it works.
+@derive(Copy, Eq)
+pub enum LineState {
+    Working,
+    /// It has no channel, or its network does not run.
+    Offline,
+    /// Two Lithography Machines stand in one row, or the row is longer than `LINE_MAX`.
+    Doubled,
+    TooLong,
+    /// A machine of this kind is not there.
+    Needs(Kind),
+    /// Nothing is in it.
+    Empty,
+    /// There are ingredients, but this mask for a layer, named by its item, is not in it.
+    NoMask(u64),
+    /// This ingredient is not there.
+    Lacks(u64),
+    /// Its optics are not good enough for this die.
+    TooFine(u64),
+    /// Nothing takes the dies it made.
+    Full,
+    /// Its network has not enough energy.
+    NoEnergy,
+}
+
+/// Why a Mask Writer does nothing, or that it works.
+@derive(Copy, Eq)
+pub enum DeskState {
+    Working,
+    /// Its network does not run.
+    Offline,
+    /// Its network has not enough energy.
+    NoEnergy,
+    /// No design is chosen.
+    NoChoice,
+    /// A finished mask of this design has to be taken out first.
+    Full,
+    /// There is no blank mask in it.
+    NoBlank,
+    /// The design needs another blank than the one in it: this one.
+    WrongBlank(u64),
+    /// Not enough of this circuit is in it. `Grid.desk_lacks` says how many are missing.
+    Lacks(u64),
+}

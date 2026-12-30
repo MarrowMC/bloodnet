@@ -1,0 +1,309 @@
+namespace bloodnet
+
+// The screen of a line. From top to bottom: what it does or waits for, its masks, a row for each stage
+// with the wafer in every machine, how fast it goes, and at the sides of the player's inventory what
+// waits to go in and what is done.
+
+/// It just fits the smallest screen, 320 by 240.
+priv const LN_W: f32 = 312.0f32
+priv const LN_H: f32 = 232.0f32
+/// Width inside the margins.
+pub const LN_IN: f32 = 296.0f32
+/// Where the rows start, from the top of the panel.
+priv const LN_STATE_Y: f32 = 18.0f32
+priv const LN_MASKS_Y: f32 = 35.0f32
+pub const LN_BODY_Y: f32 = 56.0f32
+priv const LN_PACE_Y: f32 = 117.0f32
+priv const LN_BAG_Y: f32 = 140.0f32
+/// Height of the row of one stage, and the space from one to the next.
+priv const LN_ROW: f32 = 18.0f32
+priv const LN_STEP: f32 = 20.0f32
+/// Room for the name of a stage, and for its machines.
+priv const LN_NAME: f32 = 46.0f32
+priv const LN_CELLS: f32 = 250.0f32
+/// The columns and rows of what waits and what is done, beside the inventory.
+priv const LN_COLS: u64 = 3u64
+priv const LN_ROWS: u64 = 3u64
+/// `Live.tab` while the player picks what the line makes.
+pub const PAGE_PICK: u32 = 1u32
+
+/// The words that say what goes on, at most `lines` lines of them, in a well with the colour of the
+/// state at its edge.
+pub fn draw_state(id: str, text: str, rgba: u32, x: f32, y: f32, w: f32, lines: u64) needs { marrow.Ui } {
+    let h: f32 = 4.0f32 + lines.to_f32() * UI_ROW
+    marrow.Ui.surface(marrow.rect(x, y, w, h), ui_fill(UI_WELL, UI_LINE))
+    ui_rect(x, y, 2.0f32, h, rgba)
+    let tall: f32 = least(ui_wrap(text, w - 12.0f32).len(), lines).to_f32() * UI_ROW
+    let _: f32 = ui_paragraph(id, text, x + 7.0f32, y + ((h - tall) * 0.5f32).floor() + 1.0f32, w - 12.0f32, lines, UI_TEXT)
+}
+
+/// Where cell `i` of `n` starts and how wide it is, when they share the width `w`. They touch once
+/// there are many.
+pub fn cell_span(i: u64, n: u64, w: f32) -> (f32, f32) {
+    let gap: f32 = if n > 9u64 { 0.0f32 } else { 2.0f32 }
+    let left: f32 = ((w + gap) * i.to_f32() / n.to_f32()).floor()
+    let right: f32 = ((w + gap) * (i + 1u64).to_f32() / n.to_f32()).floor() - gap
+    (left, right - left)
+}
+
+/// The nine mask slots. The one a wafer is exposed through right now is lit.
+priv fn draw_masks(mut live: Live, th: kit_vanilla.VanillaTheme, l: u64, x: f32, y: f32) needs { marrow.Ui } {
+    let used: Vec<u64> = [live.grid.fabs.book.mask_at(w) for w in live.grid.fabs.lines[l].wafers if w.stage == FabStage.Expose]
+    for i in 0u64..FAB_MASKS {
+        let mask: u64 = if i < live.grid.fabs.lines[l].masks.len() { live.grid.fabs.lines[l].masks[i] } else { 0u64 }
+        let r: marrow.Rect = marrow.rect(x + i.to_f32() * CELL, y, CELL, CELL)
+        let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "bloodnet.line.mask.${i}", live.grid.show(mask, 1u64), marrow.SLOT_FLAG_DARK, r)
+        if mask != 0u64 && used.contains(mask) {
+            marrow.Ui.surface(r, ui_fill(0u32, UI_ACCENT))
+        }
+        if marrow.Ui.hit_test(r) {
+            ui_tip("bloodnet.line.mask.tip", if mask == 0u64 { "Mask slot\nClick a mask in your inventory to put it in" } else { "${live.names.label(mask)}\n${live.grid.fabs.book.used_for(mask, live.names)}\nClick to take it out" })
+        }
+        if mask != 0u64 && act is .PickupAll | .PickupHalf | .QuickMove {
+            live.actions.push(UiAction { kind: ACT_FAB_OUT, slot: i, item: mask, one: true, left: FAB_MASK, age: 0u64 })
+        }
+    }
+}
+
+/// The place for the optics, beside the masks. Those a machine is built with are no item: the place then shows,
+/// faintly, the next better ones.
+priv fn draw_optics(mut live: Live, th: kit_vanilla.VanillaTheme, l: u64, x: f32, y: f32) needs { marrow.Ui } {
+    let optics: u8 = live.grid.fabs.lines[l].optics
+    let item: u64 = optics_item(optics)
+    let r: marrow.Rect = marrow.rect(x, y, CELL, CELL)
+    let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "bloodnet.line.optics.slot", live.grid.show(item, 1u64), marrow.SLOT_FLAG_DARK, r)
+    if optics == 0u8 {
+        marrow.Ui.item("bloodnet.line.optics.slot.ghost", live.grid.show(optics_item(1u8), 1u64), marrow.rect(x + 1.0f32, y + 1.0f32, 16.0f32, 16.0f32))
+        ui_rect(x + 1.0f32, y + 1.0f32, CELL - 2.0f32, CELL - 2.0f32, FAB_VEIL)
+    }
+    if marrow.Ui.hit_test(r) {
+        ui_tip("bloodnet.line.optics.tip", if optics == 0u8 { "${optics_label(optics)}, built in\nBetter ones make finer circuits, and twice the dies\nfrom simpler ones, for more energy\nClick them in your inventory to fit them" } else { "${optics_label(optics)}\n${OPTICS_TEXT}\nClick to take them out" })
+    }
+    if item != 0u64 && act is .PickupAll | .PickupHalf | .QuickMove {
+        live.actions.push(UiAction { kind: ACT_FAB_OUT, slot: 0u64, item, one: true, left: FAB_OPTICS, age: 0u64 })
+    }
+}
+
+/// The place for the Power Circuits, there when the line has machines that take some or has any left.
+priv fn draw_parts(mut live: Live, th: kit_vanilla.VanillaTheme, l: u64, x: f32, y: f32) needs { marrow.Ui } {
+    let (have, all): (u64, u64) = (live.grid.fabs.lines[l].parts, live.grid.fabs.lines[l].wants_parts())
+    let item: u64 = machine_part()
+    let r: marrow.Rect = marrow.rect(x, y, CELL, CELL)
+    let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "bloodnet.line.parts", live.grid.show(if have == 0u64 { 0u64 } else { item }, have), marrow.SLOT_FLAG_DARK, r)
+    if have == 0u64 {
+        marrow.Ui.item("bloodnet.line.parts.ghost", live.grid.show(item, 1u64), marrow.rect(x + 1.0f32, y + 1.0f32, 16.0f32, 16.0f32))
+        ui_rect(x + 1.0f32, y + 1.0f32, CELL - 2.0f32, CELL - 2.0f32, FAB_VEIL)
+    }
+    if have < all {
+        marrow.Ui.surface(r, ui_fill(0u32, UI_WARN))
+    }
+    if marrow.Ui.hit_test(r) {
+        let more: str = if have < all { "\nClick some in your inventory to put them in" } else { "" }
+        let out: str = if have > 0u64 { "\nClick to take them out" } else { "" }
+        ui_tip("bloodnet.line.parts.tip", "${live.names.label(item)}: ${have} of ${all}\nIn a line every Etcher and Deposition Chamber\nafter the first takes ${MACHINE_COST} before it works${more}${out}")
+    }
+    if have > 0u64 && act is .PickupAll | .PickupHalf | .QuickMove {
+        live.actions.push(UiAction { kind: ACT_FAB_OUT, slot: 0u64, item, one: act is .PickupHalf, left: FAB_PARTS, age: 0u64 })
+    }
+}
+
+/// The button that says what the line makes, and opens the page to choose it.
+priv fn draw_only(mut live: Live, th: kit_vanilla.VanillaTheme, l: u64, x: f32, y: f32, w: f32) needs { marrow.Ui } {
+    let only: u64 = live.grid.fabs.lines[l].only
+    let r: marrow.Rect = marrow.rect(x, y, w, CELL)
+    let picks: bool = live.tab == PAGE_PICK
+    let label: str = if picks { "Back" } else if only == 0u64 { if w < 100.0f32 { "Anything" } else { "Makes: Anything" } } else { "" }
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.line.only", label, true, r) {
+        live.tab = if picks { PAGE_LIST } else { PAGE_PICK }
+    }
+    if !picks && only != 0u64 {
+        marrow.Ui.item("bloodnet.line.only.item", live.grid.show(only, 1u64), marrow.rect(x + 4.0f32, y + 1.0f32, 16.0f32, 16.0f32))
+        ui_text("bloodnet.line.only.name", ui_fit(live.names.label(only), w - 30.0f32), x + 24.0f32, y + 5.0f32, UI_TEXT)
+    }
+    if !picks && marrow.Ui.hit_test(r) {
+        ui_tip("bloodnet.line.only.tip", if only == 0u64 { "Makes whatever its ingredients are for\nClick to choose one" } else { "Makes only ${live.names.label(only)}\nClick to choose something else" })
+    }
+}
+
+/// One machine: the wafer in it and how far it is.
+priv fn draw_machine(live: Live, l: u64, block: u64, s: FabStage, id: str, r: marrow.Rect) needs { marrow.Ui } {
+    marrow.Ui.surface(r, ui_fill(UI_WELL, UI_LINE))
+    let over: bool = marrow.Ui.hit_test(r)
+    let at: u64 = live.grid.fabs.lines[l].wafer_in(block)
+    if at == NONE && !live.grid.fabs.lines[l].runs(block) {
+        // It lacks its Power Circuits.
+        let left: f32 = if r.w < 68.0f32 { (r.x + (r.w - 16.0f32) * 0.5f32).floor() } else { r.x + 2.0f32 }
+        marrow.Ui.item("${id}.part", live.grid.show(machine_part(), 1u64), marrow.rect(left, r.y + 1.0f32, 16.0f32, 16.0f32))
+        ui_rect(left, r.y + 1.0f32, 16.0f32, 16.0f32, FAB_VEIL)
+        if r.w >= 68.0f32 {
+            ui_text("${id}.needs", "Needs ${MACHINE_COST}", r.x + 23.0f32, r.y + 5.0f32, UI_WARN)
+        }
+        if over {
+            ui_tip("${id}.tip", "${s.kind().label()}\nDoes not work yet: it takes ${MACHINE_COST} ${live.names.label(machine_part())}s")
+        }
+        return
+    }
+    if at == NONE {
+        if r.w >= 40.0f32 {
+            ui_text("${id}.idle", "Idle", if r.w < 60.0f32 { r.x + (r.w - ui_text_w("Idle")) * 0.5f32 } else { r.x + 23.0f32 }, r.y + 5.0f32, UI_LINE)
+        }
+        if over {
+            ui_tip("${id}.tip", "${s.kind().label()}\nIdle")
+        }
+        return
+    }
+    let w: Wafer = live.grid.fabs.lines[l].wafers[at]
+    let layers: u64 = live.grid.fabs.book.layers_of(w.die)
+    let slim: bool = r.w < 48.0f32
+    let waits: bool = w.work >= s.ticks()
+    let done: u32 = if waits { UI_LINE } else { UI_ACCENT }
+    if slim {
+        // With no room for words the layer stands on the icon, where the game writes how many there are.
+        marrow.Ui.item("${id}.item", live.grid.show(w.die, if layers > 1u64 { w.layer + 1u64 } else { 1u64 }), marrow.rect((r.x + (r.w - 16.0f32) * 0.5f32).floor(), r.y, 16.0f32, 16.0f32))
+        ui_bar(marrow.rect(r.x + 1.0f32, r.y + 16.0f32, r.w - 2.0f32, 2.0f32), w.work, s.ticks(), done)
+    } else {
+        marrow.Ui.item("${id}.item", live.grid.show(w.die, 1u64), marrow.rect(r.x + 2.0f32, r.y + 1.0f32, 16.0f32, 16.0f32))
+        ui_bar(marrow.rect(r.x + 23.0f32, r.y + 13.0f32, r.w - 28.0f32, 2.0f32), w.work, s.ticks(), done)
+    }
+    if !slim {
+        let wide: bool = r.w >= 200.0f32
+        let more: str = layer_text(live.grid.fabs.book, w, !wide)
+        let end: str = if more.is_empty() { w.done_text() } else { more }
+        let right: f32 = r.x + r.w - 5.0f32
+        let room: f32 = r.w - 28.0f32
+        if ui_text_w(end) <= room {
+            ui_text_right("${id}.end", end, right, r.y + 3.0f32, UI_DIM)
+        }
+        let left: f32 = room - ui_text_w(end) - 6.0f32
+        if left >= 40.0f32 {
+            ui_text("${id}.name", ui_fit(live.names.label(w.die), left), r.x + 23.0f32, r.y + 3.0f32, UI_TEXT)
+        }
+    }
+    if over {
+        ui_tip("${id}.tip", wafer_tip(live.grid.fabs.book, w, s.kind(), live.names))
+    }
+}
+
+/// The row of a stage: its name, how many machines do it, and each of them.
+priv fn draw_stage(live: Live, l: u64, s: FabStage, x: f32, y: f32) needs { marrow.Ui } {
+    let id: str = "bloodnet.line.${s.label()}"
+    let at: Vec<u64> = live.grid.fabs.lines[l].places(s.kind())
+    let n: u64 = at.len()
+    ui_text("${id}.name", s.label(), x, y + (if n > 1u64 { 0.0f32 } else { 5.0f32 }), if n == 0u64 { UI_DIM } else { UI_TEXT })
+    if n == 0u64 {
+        ui_text("${id}.none", "No ${s.kind().label()} in this row", x + LN_NAME, y + 5.0f32, UI_WARN)
+        return
+    }
+    if n > 1u64 {
+        ui_text("${id}.count", "x${n}", x, y + 10.0f32, UI_DIM)
+    }
+    for i in 0u64..n {
+        let (left, w): (f32, f32) = cell_span(i, n, LN_CELLS)
+        draw_machine(live, l, at[i], s, "${id}.${i}", marrow.rect(x + LN_NAME + left, y, w, LN_ROW))
+    }
+}
+
+/// How fast the line is, what would make it faster, and what energy it uses.
+priv fn draw_pace(live: Live, l: u64, x: f32, y: f32) needs { marrow.Ui } {
+    let use: str = "Uses ${bu_rate(live.grid.line_draw(l))} BU a tick"
+    ui_text_right("bloodnet.line.energy", use, x + LN_IN, y, UI_DIM)
+    let rate: u64 = live.grid.line_rate(l)
+    if rate == 0u64 {
+        return
+    }
+    ui_text("bloodnet.line.rate", dies_a_minute(rate), x, y, UI_TEXT)
+    let hint: str = live.grid.fabs.lines[l].hint(live.names)
+    if !hint.is_empty() {
+        let _: f32 = ui_paragraph("bloodnet.line.hint", hint, x, y + UI_ROW, LN_IN, 1u64, UI_DIM)
+    }
+}
+
+/// What waits (`from` is `FAB_STOCK`) or what is done (`FAB_DONE`), beside the inventory. A click hands
+/// out a stack, a right-click one.
+priv fn draw_pile(mut live: Live, th: kit_vanilla.VanillaTheme, l: u64, from: u64, x: f32, y: f32, bar: f32) needs { marrow.Ui, marrow.Input } {
+    let done: bool = from == FAB_DONE
+    let id: str = if done { "bloodnet.line.done" } else { "bloodnet.line.stock" }
+    let pile: Vec<Stack> = if done { live.grid.fabs.lines[l].out.clone() } else { live.grid.fabs.lines[l].stock.clone() }
+    ui_text("${id}.title", if done { "Finished" } else { "Waiting" }, x, y, UI_TEXT)
+    let top: f32 = y + 11.0f32
+    let rows: u64 = (pile.len() + LN_COLS - 1u64) / LN_COLS
+    let view: marrow.Rect = marrow.rect(x, top, LN_COLS.to_f32() * CELL, LN_ROWS.to_f32() * CELL)
+    let first: u64 = 0u64
+    if rows > LN_ROWS {
+        first = least(ui_scroll(live, th, id, view, marrow.rect(bar, top, 6.0f32, view.h), rows.to_f32() * CELL, CELL), rows - LN_ROWS)
+    }
+    for k in 0u64..LN_ROWS * LN_COLS {
+        let i: u64 = first * LN_COLS + k
+        let s: Stack = if i < pile.len() { pile[i] } else { Stack { item: 0u64, count: 0u64 } }
+        let r: marrow.Rect = marrow.rect(x + (k % LN_COLS).to_f32() * CELL, top + (k / LN_COLS).to_f32() * CELL, CELL, CELL)
+        let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "${id}.${k}", live.grid.show(s.item, s.count), marrow.SLOT_FLAG_DARK, r)
+        if s.item != 0u64 && marrow.Ui.hit_test(r) {
+            ui_tip("${id}.tip", "${live.names.label(s.item)}\nClick to take it out")
+        }
+        if s.item != 0u64 && act is .PickupAll | .PickupHalf | .QuickMove {
+            live.actions.push(UiAction { kind: ACT_FAB_OUT, slot: 0u64, item: s.item, one: act is .PickupHalf, left: from, age: 0u64 })
+        }
+    }
+}
+
+/// The screen of a machine that is in no line: what it takes to make one.
+priv fn draw_no_line(mut live: Live, th: kit_vanilla.VanillaTheme) needs { marrow.Ui } {
+    let (ox, oy): (f32, f32) = ui_slim(th, "bloodnet.line", (live.grid.kind_at(live.screen_pos) ?? Kind.Litho).label(), 72.0f32)
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.close", "Done", true, marrow.rect(ox + GAME_W - 46.0f32, oy + 3.0f32, 38.0f32, 13.0f32)) {
+        live.want_close = true
+    }
+    draw_state("bloodnet.line.state", "In no line. ${live.grid.fab_text(live.screen_pos, live.names)}", UI_BAD, ox + GAME_SLOTS, oy + 20.0f32, LIST_W, 4u64)
+}
+
+/// The screen of a line.
+pub fn draw_fab_line(mut live: Live) needs { marrow.Ui, marrow.Input } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    if live.grid.graph.find(live.screen_pos) is .None {
+        live.want_close = true
+        return
+    }
+    let .Some(l) = live.grid.fabs.line_of.lookup(live.screen_pos) else {
+        draw_no_line(mut live, th)
+        return
+    }
+    let (ox, oy): (f32, f32) = ui_frame_slots(th, "bloodnet.line", LINE_LABEL, LN_W, LN_H)
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.close", "Done", true, marrow.rect(ox + LN_W - 46.0f32, oy + 3.0f32, 38.0f32, 13.0f32)) {
+        live.want_close = true
+    }
+    let x: f32 = ox + 8.0f32
+    ui_text("bloodnet.line.optics", optics_label(live.grid.fabs.lines[l].optics), x + ui_text_w(LINE_LABEL) + 8.0f32, oy + 6.0f32, UI_DIM)
+    let state: LineState = live.grid.line_state(l)
+    draw_state("bloodnet.line.state", live.grid.line_text(l, state, live.names), state.color(), x, oy + LN_STATE_Y, LN_IN, 1u64)
+    draw_masks(mut live, th, l, x, oy + LN_MASKS_Y)
+    draw_optics(mut live, th, l, x + 167.0f32, oy + LN_MASKS_Y)
+    let parts: bool = live.grid.fabs.lines[l].parts > 0u64 || live.grid.fabs.lines[l].wants_parts() > 0u64
+    if parts {
+        draw_parts(mut live, th, l, x + 187.0f32, oy + LN_MASKS_Y)
+    }
+    let only: f32 = if parts { 210.0f32 } else { 190.0f32 }
+    draw_only(mut live, th, l, x + only, oy + LN_MASKS_Y, LN_IN - only)
+    if live.tab == PAGE_PICK {
+        draw_pick(mut live, th, l, x, oy + LN_BODY_Y)
+    } else if live.grid.fabs.lines[l].fault != RowFault.None {
+        let _: f32 = ui_paragraph("bloodnet.line.fault", "None of these machines works until then. What is in this one stays in it.", x, oy + LN_BODY_Y + 4.0f32, LN_IN, 3u64, UI_DIM)
+    } else {
+        let all: Vec<FabStage> = fab_stages()
+        for i in 0u64..all.len() {
+            draw_stage(live, l, all[i], x, oy + LN_BODY_Y + i.to_f32() * LN_STEP)
+        }
+        draw_pace(live, l, x, oy + LN_PACE_Y)
+    }
+    let bag: f32 = ox + (LN_W - GAME_W) * 0.5f32 + GAME_SLOTS
+    draw_pile(mut live, th, l, FAB_STOCK, x, oy + LN_BAG_Y, x + 56.0f32)
+    draw_pile(mut live, th, l, FAB_DONE, x + LN_IN - LN_COLS.to_f32() * CELL, oy + LN_BAG_Y, x + LN_IN - LN_COLS.to_f32() * CELL - 8.0f32)
+    live.draw_fab_bag(th, bag, oy + LN_BAG_Y)
+}
+
+/// The player's inventory under a line or a Mask Writer. A click puts a stack in, a right-click one.
+pub fn Live.draw_fab_bag(mut live: Live, th: kit_vanilla.VanillaTheme, x: f32, y: f32) needs { marrow.Ui } {
+    let (slot, act): (i32, marrow.SlotAction) = live.draw_bag(th, x, y)
+    if slot < 0i32 || !(act is .PickupAll | .PickupHalf | .QuickMove) || slot.to_u64() >= live.inv.len() || live.inv[slot.to_u64()].count == 0u64 {
+        return
+    }
+    live.actions.push(UiAction { kind: ACT_FAB_IN, slot: slot.to_u64(), item: live.inv[slot.to_u64()].item, one: act is .PickupHalf, left: 0u64, age: 0u64 })
+}

@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "GJG",
+    "JLJ",
+    "GJG"
+  ],
+  "key": {
+    "G": "minecraft:glass",
+    "J": "bloodnet:spatial_cell_2",
+    "L": "bloodnet:circuit_dense_memory"
+  },
+  "result": {
+    "id": "bloodnet:spatial_cell_16",
+    "count": 1
+  }
+}

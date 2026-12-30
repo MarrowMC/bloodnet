@@ -1,0 +1,125 @@
+namespace bloodnet
+
+// The screens of the Crafting Monitors: what their CPU makes right now and how many of it are still to
+// come. Every outer side of a Monitor is a screen, so nothing has to be kept for it.
+
+/// How far away the screens are drawn, in blocks.
+priv const SCREEN_REACH: f64 = 32.0f64
+/// Where the glass is, counted from the middle of the block to a side, with a hair to spare. The glass lies
+/// three quarters of a pixel deep, see tools/art/crafting.py.
+priv const SCREEN_AT: f32 = 0.4561f32
+/// Size of the item, and largest and widest that the count is written, in blocks.
+priv const SCREEN_ICON: f32 = 0.36f32
+priv const SCREEN_PIXEL: f32 = 0.0215f32
+priv const SCREEN_TEXT_W: f32 = 0.5f32
+/// How far above the middle of the screen the item is, and how far below it the count.
+priv const SCREEN_ICON_UP: f32 = 0.105f32
+priv const SCREEN_TEXT_UP: f32 = -0.165f32
+/// The colour of the text on a screen that waits, a quiet grey blue. `RRGGBBAA`.
+priv const SCREEN_IDLE: u32 = 0x66758CFFu32
+
+/// What a Crafting Monitor shows.
+@derive(Copy, Eq)
+pub enum JobSight {
+    /// Nothing, as it is in no finished CPU or in one without energy.
+    Dark,
+    /// The CPU waits for a job.
+    Idle,
+    /// The item that was ordered, and how many of it are still to come.
+    Making { item: u64, left: u64 },
+}
+
+/// What the Crafting Monitor at `node` shows now.
+pub fn Grid.job_sight(g: Grid, node: u64) -> JobSight {
+    if g.graph.mood(node) != CPU_LIT {
+        return JobSight.Dark
+    }
+    let .Some(c) = g.cpu_at(g.graph.nodes[node].pos) else { return JobSight.Dark }
+    if !g.crafts.cpus[c].busy {
+        return JobSight.Idle
+    }
+    JobSight.Making { item: g.crafts.cpus[c].job.item, left: minus(g.crafts.cpus[c].job.amount, g.crafts.cpus[c].job.done) }
+}
+
+/// The sides of the block of a CPU at `node` that no other block of it covers.
+pub fn Graph.outer_faces(g: Graph, node: u64) -> Vec<u8> {
+    let joined: u8 = g.links(node, 63u8)
+    let faces: Vec<u8> = link_faces()
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in 0u64..6u64 {
+        if (joined & (1u8 << i.to_u8())) == 0u8 {
+            out.push(faces[i])
+        }
+    }
+    out
+}
+
+/// The screens near the player, listed once a tick.
+pub struct JobScreens {
+    faces: Vec<Face>
+    /// Which way each of them looks.
+    ways: Vec<u8>
+    listed: Option<(u64, i32)>
+}
+
+/// None yet.
+pub fn JobScreens.new() -> JobScreens {
+    JobScreens { faces: Vec.new<Face>(), ways: Vec.new<u8>(), listed: .None }
+}
+
+/// Lists what the Crafting Monitors around the camera show.
+priv fn Live.list_screens(mut live: Live, cam: marrow.CameraPose) {
+    live.job_screens.faces.clear()
+    live.job_screens.ways.clear()
+    live.job_screens.listed = .Some((live.grid.tick, cam.dim))
+    for node in 0u64..live.grid.graph.nodes.len() {
+        let pos: Pos = live.grid.graph.nodes[node].pos
+        if live.grid.graph.nodes[node].kind != Kind.Readout || pos.dim != cam.dim {
+            continue
+        }
+        let x: f64 = pos.x.to_f64() + 0.5f64 - cam.x
+        let y: f64 = pos.y.to_f64() + 0.5f64 - cam.y
+        let z: f64 = pos.z.to_f64() + 0.5f64 - cam.z
+        if x * x + y * y + z * z > SCREEN_REACH * SCREEN_REACH {
+            continue
+        }
+        let icon: u64 = 0u64
+        let meta: u32 = 0u32
+        let text: str = "Idle"
+        match live.grid.job_sight(node) {
+            .Dark => continue,
+            .Idle => {}
+            .Making { item, left } => {
+                let stuff: Stuff = live.stuff_of(item)
+                icon = live.catalog.icon_of(live.grid.base(item))
+                meta = if live.grid.specials.find(item) is .Some(at) { live.grid.specials.list[at].meta } else { 0u32 }
+                text = "${amount_brief(stuff, left)}${if stuff == Stuff.Fluids { " B" } else { "" }}"
+            }
+        }
+        let pixel: f32 = SCREEN_PIXEL.min(SCREEN_TEXT_W / digits_width(text).max(1.0f32))
+        for face in live.grid.graph.outer_faces(node) {
+            live.job_screens.faces.push(Face.at(pos.on(face), SCREEN_AT, SCREEN_ICON_UP, if icon == 0u64 { 0.0f32 } else { SCREEN_TEXT_UP }, icon, meta, text, pixel))
+            live.job_screens.ways.push(face)
+        }
+    }
+}
+
+/// Draws the screens of the Crafting Monitors that look towards the camera.
+pub fn Live.draw_job_screens(mut live: Live) needs { marrow.Gpu } {
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    if live.job_screens.listed != .Some((live.grid.tick, cam.dim)) {
+        live.list_screens(cam)
+    }
+    let batch: FaceBatch = FaceBatch.new()
+    for i in 0u64..live.job_screens.faces.len() {
+        let way: u8 = live.job_screens.ways[i]
+        // The screen lies in a plane across this axis, and is seen from one side of it only.
+        let axis: u64 = if way < 2u8 { 1u64 } else if way < 4u8 { 2u64 } else { 0u64 }
+        let eye: f64 = [cam.x, cam.y, cam.z][axis]
+        let ahead: bool = eye > live.job_screens.faces[i].text_at[axis]
+        if ahead == (way % 2u8 == 1u8) {
+            batch.add(live.job_screens.faces[i], SCREEN_ICON, if live.job_screens.faces[i].icon == 0u64 { SCREEN_IDLE } else { 0xFFFFFFFFu32 })
+        }
+    }
+    batch.draw()
+}

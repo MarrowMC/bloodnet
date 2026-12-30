@@ -1,0 +1,20 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "IPI",
+    "FLF",
+    "ICI"
+  ],
+  "key": {
+    "I": "minecraft:iron_ingot",
+    "P": "minecraft:sticky_piston",
+    "F": "bloodnet:filament",
+    "L": "bloodnet:circuit_routing",
+    "C": "minecraft:chest"
+  },
+  "result": {
+    "id": "bloodnet:storage_bus",
+    "count": 1
+  }
+}

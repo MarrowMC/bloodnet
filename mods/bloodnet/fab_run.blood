@@ -1,0 +1,493 @@
+namespace bloodnet
+
+// Lines and Mask Writers at work, tick by tick, and why they are not.
+
+/// Ticks a line waits before it looks again for a circuit it can start, when nothing was put in or
+/// taken out meanwhile.
+priv const LINE_REST: u64 = 10u64
+
+/// One tick of work in every line and Mask Writer. Returns true when anything changed.
+pub fn Grid.run_fabs(mut g: Grid) -> bool {
+    if !g.fabs.book.ready {
+        return false
+    }
+    let changed: bool = false
+    for l in 0u64..g.fabs.lines.len() {
+        if g.fabs.lines[l].wafers.is_empty() && g.fabs.lines[l].stock.is_empty() {
+            continue
+        }
+        if g.run_line(l) {
+            g.fabs.lines[l].last = g.tick
+            changed = true
+        }
+    }
+    for d in 0u64..g.fabs.desks.len() {
+        changed = g.run_desk(d) || changed
+    }
+    changed
+}
+
+/// What is left to pay of `energy` in the step after `work` of `ticks`. Over all steps that is `energy`, to
+/// the last thousandth.
+pub fn step_cost(energy: u64, work: u64, ticks: u64) -> u64 {
+    energy * (work + 1u64) / ticks - energy * work / ticks
+}
+
+/// Pays `energy` out of network `state`, or nothing when that is more than there is.
+pub fn Grid.pay(mut g: Grid, state: u64, energy: u64) -> bool {
+    if g.energy_of(state) < energy && !g.endless(state) {
+        return false
+    }
+    let _: u64 = g.drain(state, energy)
+    true
+}
+
+/// Energy a wafer of line `l` uses in its next tick of work.
+priv fn Grid.wafer_draw(g: Grid, l: u64, w: Wafer) -> u64 {
+    step_cost(g.graph.tuning.used(w.stage.energy(g.fabs.lines[l].optics)), w.work, w.stage.ticks())
+}
+
+priv fn Grid.run_line(mut g: Grid, l: u64) -> bool {
+    if !g.fabs.lines[l].whole() {
+        return false
+    }
+    let .Some(state) = g.state_at(g.fabs.lines[l].pos) else { return false }
+    let worked: bool = false
+    for w in 0u64..g.fabs.lines[l].wafers.len() {
+        let x: Wafer = g.fabs.lines[l].wafers[w]
+        if x.at != NONE && x.work < x.stage.ticks() && g.pay(state, g.wafer_draw(l, x)) {
+            g.fabs.lines[l].wafers[w].work = x.work + 1u64
+            g.fabs.lines[l].wafers[w].ran = g.tick
+            worked = true
+        }
+    }
+    let ended: bool = g.end_wafers(l)
+    let moved: bool = g.move_wafers(l)
+    let begun: bool = g.start_wafer(l)
+    worked || ended || moved || begun
+}
+
+/// Cuts the wafers with all their layers into dies.
+priv fn Grid.end_wafers(mut g: Grid, l: u64) -> bool {
+    let done: Vec<bool> = Vec.new<bool>()
+    for w in g.fabs.lines[l].wafers {
+        // A circuit that no recipe file has any more cannot be finished.
+        let layers: u64 = if g.fabs.book.recipe_of(w.die) is .Some(r) { g.fabs.book.recipes[r].layers.len() } else { 0u64 }
+        done.push(w.layer >= layers || (w.layer + 1u64 == layers && w.stage == FabStage.Deposit && w.work >= w.stage.ticks()))
+    }
+    if !done.contains(true) {
+        return false
+    }
+    let all: Vec<Wafer> = std.mem.replace<Vec<Wafer>>(mut g.fabs.lines[l].wafers, Vec.new<Wafer>())
+    for i in 0u64..all.len() {
+        if !done[i] {
+            g.fabs.lines[l].wafers.push(all[i])
+        } else if g.fabs.book.recipe_of(all[i].die) is .Some(r) {
+            add_to(mut g.fabs.lines[l].out, all[i].die, g.fabs.book.recipes[r].cut(g.fabs.lines[l].optics))
+        } else {
+            add_to(mut g.fabs.lines[l].out, all[i].wafer, 1u64)
+        }
+    }
+    g.fabs.lines[l].rest = 0u64
+    true
+}
+
+/// The dies one wafer gives that was started already, whatever became of the optics since.
+priv fn FabRecipe.cut(r: FabRecipe, optics: u8) -> u64 {
+    most(r.yields(optics), r.gives.count)
+}
+
+/// The layer and the stage wafer `w` waits for, or nothing while a machine works on it.
+priv fn Wafer.waits_for(w: Wafer) -> Option<(u64, FabStage)> {
+    if w.at == NONE { .Some((w.layer, w.stage)) } else if w.work >= w.stage.ticks() { .Some(w.next()) } else { .None }
+}
+
+/// True when line `l` has the mask for layer `layer` of the wafer `w`.
+priv fn Grid.has_mask(g: Grid, l: u64, w: Wafer, layer: u64) -> bool {
+    let .Some(r) = g.fabs.book.recipe_of(w.die) else { return false }
+    layer < g.fabs.book.recipes[r].layers.len() && g.fabs.book.designs_in(g.fabs.lines[l]).contains(g.fabs.book.recipes[r].layers[layer])
+}
+
+/// Moves the wafers that are done with their stage on to the nearest free machine for the next one.
+///
+/// A machine counts as free when its wafer moves on in the same tick. So a line full of wafers that each
+/// wait for the machine of the next one still moves: all of them go one further at once. The oldest wafer goes
+/// first, but one whose machine was taken away lets those in a machine go before it, because only they make
+/// room for others.
+priv fn Grid.move_wafers(mut g: Grid, l: u64) -> bool {
+    let count: u64 = g.fabs.lines[l].wafers.len()
+    let goal: Vec<Option<(u64, FabStage)>> = Vec.new<Option<(u64, FabStage)>>()
+    let goes: Vec<bool> = Vec.new<bool>()
+    for w in g.fabs.lines[l].wafers {
+        let to: Option<(u64, FabStage)> = w.waits_for()
+        goes.push(if to is .Some((layer, stage)) { stage != FabStage.Expose || g.has_mask(l, w, layer) } else { false })
+        goal.push(to)
+    }
+    if !goes.contains(true) {
+        return false
+    }
+    let fitted: Vec<bool> = g.fabs.lines[l].fitted()
+    // At first all of them go. Those that find no room stay, and then there may be less room for others. Those in no
+    // machine, or in one that lost its circuits, come after the rest: a wafer that goes round frees a place for the next
+    // one, and they do not.
+    let settled: bool = false
+    while !settled {
+        settled = true
+        for stage in [FabStage.Expose, FabStage.Etch, FabStage.Deposit] {
+            let room: u64 = g.free_seats(l, stage.kind(), goes, fitted)
+            for seated in [true, false] {
+                for w in 0u64..count {
+                    let at: u64 = g.fabs.lines[l].wafers[w].at
+                    if !goes[w] || (at != NONE && fitted[at]) != seated {
+                        continue
+                    }
+                    let .Some((_, next)) = goal[w] else { continue }
+                    if next != stage {
+                        continue
+                    }
+                    if room > 0u64 {
+                        room = room - 1u64
+                    } else {
+                        goes[w] = false
+                        settled = false
+                    }
+                }
+            }
+        }
+    }
+    let free: Vec<bool> = fitted.clone()
+    for w in 0u64..count {
+        let at: u64 = g.fabs.lines[l].wafers[w].at
+        if at != NONE && !goes[w] {
+            free[at] = false
+        }
+    }
+    let home: u64 = g.fabs.lines[l].place_of(g.fabs.lines[l].pos)
+    let moved: bool = false
+    for w in 0u64..count {
+        if !goes[w] {
+            continue
+        }
+        let .Some((layer, stage)) = goal[w] else { continue }
+        let x: Wafer = g.fabs.lines[l].wafers[w]
+        let from: u64 = if x.at == NONE { home } else { x.at }
+        let to: u64 = g.fabs.lines[l].nearest(stage.kind(), from, free)
+        if to == NONE {
+            continue
+        }
+        free[to] = false
+        g.fabs.lines[l].wafers[w] = Wafer { layer, stage, from, at: to, work: 0u64, ..x }
+        moved = true
+    }
+    moved
+}
+
+/// Machines of kind `kind` in line `l` that work, by `fitted`, and are without a wafer once those that go have gone.
+priv fn Grid.free_seats(g: Grid, l: u64, kind: Kind, goes: Vec<bool>, fitted: Vec<bool>) -> u64 {
+    let room: u64 = 0u64
+    for i in 0u64..g.fabs.lines[l].kinds.len() {
+        room = room + (if g.fabs.lines[l].kinds[i] == kind && fitted[i] { 1u64 } else { 0u64 })
+    }
+    for w in 0u64..goes.len() {
+        let at: u64 = g.fabs.lines[l].wafers[w].at
+        if at != NONE && !goes[w] && g.fabs.lines[l].kinds[at] == kind && fitted[at] {
+            room = minus(room, 1u64)
+        }
+    }
+    room
+}
+
+/// The free machine of kind `kind` nearest to place `from`, the left one of two, or `NONE`.
+priv fn FabLine.nearest(l: FabLine, kind: Kind, from: u64, free: Vec<bool>) -> u64 {
+    let best: u64 = NONE
+    let far: u64 = NONE
+    for i in 0u64..l.kinds.len() {
+        let way: u64 = if i > from { i - from } else { from - i }
+        if l.kinds[i] == kind && free[i] && way < far {
+            best = i
+            far = way
+        }
+    }
+    best
+}
+
+/// Starts a wafer when the Lithography Machine of line `l` is free and there is everything for one.
+priv fn Grid.start_wafer(mut g: Grid, l: u64) -> bool {
+    if g.tick < g.fabs.lines[l].rest || g.fabs.lines[l].stock.is_empty() {
+        return false
+    }
+    let home: u64 = g.fabs.lines[l].place_of(g.fabs.lines[l].pos)
+    let fitted: Vec<bool> = g.fabs.lines[l].fitted()
+    for w in g.fabs.lines[l].wafers {
+        // A wafer without a machine goes in before any new one, or it might wait for ever. So does one that is done in
+        // a machine that lost its circuits.
+        if w.at == home || w.at == NONE || (!fitted[w.at] && w.waits_for() is .Some(_)) {
+            return false
+        }
+    }
+    let .Some(r) = g.next_circuit(l) else {
+        g.fabs.lines[l].rest = g.tick + LINE_REST
+        return false
+    }
+    for st in g.fabs.book.takes(r) {
+        let _: u64 = take_from(mut g.fabs.lines[l].stock, st.item, st.count)
+    }
+    let die: u64 = g.fabs.book.recipes[r].gives.item
+    g.fabs.lines[l].wafers.push(Wafer { die, wafer: g.fabs.book.recipes[r].wafer, layer: 0u64, stage: FabStage.Expose, from: home, at: home, work: 0u64, ran: NONE })
+    g.fabs.lines[l].turn = die
+    true
+}
+
+/// The circuit line `l` starts next: the first in the book after the one it started last for which everything
+/// is there, so that several take turns. It does not know what ingredients were put in for: a circuit that
+/// takes nothing but a part of what another one takes may use up what was meant for that, unless `only` is set.
+priv fn Grid.next_circuit(g: Grid, l: u64) -> Option<u64> {
+    let last: u64 = g.fabs.book.recipe_of(g.fabs.lines[l].turn) ?? NONE
+    let first: Option<u64> = .None
+    for i in g.line_may(l) {
+        if (first is .Some(_) && (last == NONE || i <= last)) || g.line_lacks(l, i) is .Some(_) || !g.line_has_room(l, i) {
+            continue
+        }
+        if last == NONE || i > last {
+            return .Some(i)
+        }
+        first = .Some(i)
+    }
+    first
+}
+
+/// The first ingredient of circuit `i` of which too little is in line `l`.
+pub fn Grid.line_lacks(g: Grid, l: u64, i: u64) -> Option<u64> {
+    for st in g.fabs.book.takes(i) {
+        if count_in(g.fabs.lines[l].stock, st.item) < st.count {
+            return .Some(st.item)
+        }
+    }
+    .None
+}
+
+/// True when the dies of one more wafer of circuit `i` have room in line `l`, after those of the wafers under way.
+priv fn Grid.line_has_room(g: Grid, l: u64, i: u64) -> bool {
+    let die: u64 = g.fabs.book.recipes[i].gives.item
+    let each: u64 = g.fabs.book.recipes[i].cut(g.fabs.lines[l].optics)
+    let sum: u64 = count_in(g.fabs.lines[l].out, die) + each
+    for w in g.fabs.lines[l].wafers {
+        sum = sum + (if w.die == die { each } else { 0u64 })
+    }
+    sum <= most(LINE_OUT, each)
+}
+
+// ---------------------------------------------------------------- why it stands still
+
+/// True when line `l` has all its machines, a channel and energy.
+pub fn Grid.line_lit(g: Grid, l: u64) -> bool {
+    g.fabs.lines[l].whole() && g.state_at(g.fabs.lines[l].pos) is .Some(_)
+}
+
+/// Why the machine at `pos` has no channel or no energy, or `Working` when it has both.
+priv fn Grid.pos_state(g: Grid, pos: Pos) -> LineState {
+    let .Some(node) = g.graph.find(pos) else { return LineState.Offline }
+    let net: u64 = g.graph.nodes[node].net
+    if !g.graph.nodes[node].fed || net >= g.graph.nets.len() || g.graph.nets[net].fault != HeartFault.None {
+        LineState.Offline
+    } else if g.graph.nets[net].powered {
+        LineState.Working
+    } else {
+        LineState.NoEnergy
+    }
+}
+
+/// Why line `l` does nothing, or that it works. Of several reasons it is the first of these:
+///
+/// 1. its row is no line (`Doubled`, `TooLong`), or lacks a machine (`Needs`: the Etcher before the Chamber);
+/// 2. `Offline`, then `NoEnergy`;
+/// 3. with wafers under way `NoMask` if none can go on without that mask, or else `Working`;
+/// 4. `Empty` when no ingredient is in it;
+/// 5. what keeps the next wafer from starting: `TooFine`, `NoMask`, `Lacks`, `Full`. That goes by the circuit
+///    `only` names, or else by the one that needs the fewest things more.
+pub fn Grid.line_state(g: Grid, l: u64) -> LineState {
+    match g.fabs.lines[l].fault {
+        .Doubled => { return LineState.Doubled }
+        .TooLong => { return LineState.TooLong }
+        .None => {}
+    }
+    if !g.fabs.lines[l].missing.is_empty() {
+        return LineState.Needs(g.fabs.lines[l].missing[0u64])
+    }
+    let here: LineState = g.pos_state(g.fabs.lines[l].pos)
+    if here != LineState.Working {
+        return here
+    }
+    if !g.fabs.lines[l].wafers.is_empty() {
+        return g.wafers_state(l)
+    }
+    if g.fabs.lines[l].stock.is_empty() {
+        return LineState.Empty
+    }
+    g.start_state(l)
+}
+
+/// The same for the wafers under way in line `l`.
+priv fn Grid.wafers_state(g: Grid, l: u64) -> LineState {
+    let .Some(state) = g.state_at(g.fabs.lines[l].pos) else { return LineState.Offline }
+    let have: u64 = g.energy_of(state)
+    let why: LineState = LineState.Working
+    for w in g.fabs.lines[l].wafers {
+        if w.waits_for() is .Some((layer, stage)) {
+            if stage != FabStage.Expose || g.has_mask(l, w, layer) {
+                continue
+            }
+            let .Some(r) = g.fabs.book.recipe_of(w.die) else { continue }
+            if layer < g.fabs.book.recipes[r].layers.len() {
+                why = LineState.NoMask(g.fabs.book.mask_for(g.fabs.book.recipes[r].layers[layer]))
+            }
+        } else if g.endless(state) || have >= g.wafer_draw(l, w) {
+            return LineState.Working
+        } else {
+            why = LineState.NoEnergy
+        }
+    }
+    why
+}
+
+/// The item of the mask for `design`, or 0 when there is none.
+priv fn FabBook.mask_for(b: FabBook, design: u64) -> u64 {
+    if b.mask_of(design) is .Some(m) { m.mask } else { 0u64 }
+}
+
+/// The same for the next wafer of line `l`.
+priv fn Grid.start_state(g: Grid, l: u64) -> LineState {
+    let designs: Vec<u64> = g.fabs.book.designs_in(g.fabs.lines[l])
+    let best: LineState = LineState.Empty
+    // Fewest things that lack, and of those the one of whose ingredients the most are there.
+    let (few, many): (u64, u64) = (NONE, 0u64)
+    for i in 0u64..g.fabs.book.recipes.len() {
+        let die: u64 = g.fabs.book.recipes[i].gives.item
+        if !g.fabs.book.sound(i) || (g.fabs.lines[l].only != 0u64 && g.fabs.lines[l].only != die) {
+            continue
+        }
+        let (lacks, there): (u64, u64) = (0u64, 0u64)
+        let why: LineState = LineState.Working
+        if !g.line_has_room(l, i) {
+            why = LineState.Full
+            lacks = lacks + 1u64
+        }
+        let first: bool = true
+        for st in g.fabs.book.takes(i) {
+            if count_in(g.fabs.lines[l].stock, st.item) >= st.count {
+                there = there + 1u64
+                continue
+            }
+            why = if first { LineState.Lacks(st.item) } else { why }
+            first = false
+            lacks = lacks + 1u64
+        }
+        first = true
+        let seen: Vec<u64> = Vec.new<u64>()
+        for design in g.fabs.book.recipes[i].layers {
+            if designs.contains(design) || seen.contains(design) {
+                continue
+            }
+            seen.push(design)
+            why = if first { LineState.NoMask(g.fabs.book.mask_for(design)) } else { why }
+            first = false
+            lacks = lacks + 1u64
+        }
+        if g.fabs.book.recipes[i].optics > g.fabs.lines[l].optics {
+            why = LineState.TooFine(die)
+            lacks = lacks + 1u64
+        }
+        if lacks < few || (lacks == few && there > many) {
+            best = why
+            few = lacks
+            many = there
+        }
+    }
+    best
+}
+
+/// The same for any machine at `pos` that belongs in a line: an Etcher or a Chamber that is in none says what
+/// is wrong with its row.
+pub fn Grid.machine_state(g: Grid, pos: Pos) -> LineState {
+    if g.fabs.line_of.lookup(pos) is .Some(l) {
+        return g.line_state(l)
+    }
+    let .Some(at) = g.graph.find(pos) else { return LineState.Offline }
+    for left in [true, false] {
+        let next: u64 = g.graph.line_beside(at, left)
+        let steps: u64 = 0u64
+        while next != NONE && steps < LINE_MAX {
+            if g.fabs.line_of.lookup(g.graph.nodes[next].pos) is .Some(l) {
+                return g.line_state(l)
+            }
+            next = g.graph.line_beside(next, left)
+            steps = steps + 1u64
+        }
+    }
+    LineState.Needs(Kind.Litho)
+}
+
+// ---------------------------------------------------------------- the Mask Writer
+
+/// One tick of Mask Writer `d`. It writes no second mask of a design while the first one lies in it, so that
+/// a pile of blanks does not all become the same.
+priv fn Grid.run_desk(mut g: Grid, d: u64) -> bool {
+    if g.desk_state(d) != DeskState.Working {
+        // Without its blank or its circuits it has to begin again.
+        let gone: bool = g.fabs.desks[d].blank.count == 0u64 || g.desk_lacks(d) is .Some(_)
+        let begun: bool = g.fabs.desks[d].work > 0u64 && gone
+        if begun {
+            g.fabs.desks[d].work = 0u64
+        }
+        return begun
+    }
+    let .Some(state) = g.state_at(g.fabs.desks[d].pos) else { return false }
+    if !g.pay(state, g.desk_draw(d)) {
+        return false
+    }
+    g.fabs.desks[d].ran = g.tick
+    g.fabs.desks[d].work = g.fabs.desks[d].work + 1u64
+    if g.fabs.desks[d].work >= DESK_TICKS {
+        let have: Stack = g.fabs.desks[d].blank
+        let _: u64 = g.desk_unload(d, have.item, 1u64, false)
+        if g.fabs.book.mask_item(g.fabs.desks[d].want) is .Some(m) {
+            for c in m.costs {
+                let _: u64 = take_from(mut g.fabs.desks[d].parts, c.item, c.count)
+            }
+        }
+        add_to(mut g.fabs.desks[d].out, g.fabs.desks[d].want, 1u64)
+        g.fabs.desks[d].work = 0u64
+    }
+    true
+}
+
+/// Energy Mask Writer `d` uses in its next tick of work.
+priv fn Grid.desk_draw(g: Grid, d: u64) -> u64 {
+    step_cost(g.graph.tuning.used(DESK_ENERGY), g.fabs.desks[d].work, DESK_TICKS)
+}
+
+/// Why Mask Writer `d` does nothing, or that it works; of several reasons the first in the order of `DeskState`.
+pub fn Grid.desk_state(g: Grid, d: u64) -> DeskState {
+    let pos: Pos = g.fabs.desks[d].pos
+    let here: LineState = g.pos_state(pos)
+    if here != LineState.Working {
+        return if here == LineState.NoEnergy { DeskState.NoEnergy } else { DeskState.Offline }
+    }
+    if g.state_at(pos) is .Some(state) {
+        if !g.endless(state) && g.energy_of(state) < g.desk_draw(d) {
+            return DeskState.NoEnergy
+        }
+    }
+    let .Some(m) = g.fabs.book.mask_item(g.fabs.desks[d].want) else { return DeskState.NoChoice }
+    if count_in(g.fabs.desks[d].out, m.mask) > 0u64 {
+        DeskState.Full
+    } else if g.fabs.desks[d].blank.count == 0u64 {
+        DeskState.NoBlank
+    } else if g.fabs.desks[d].blank.item != m.blank {
+        DeskState.WrongBlank(m.blank)
+    } else if g.desk_lacks(d) is .Some(st) {
+        DeskState.Lacks(st.item)
+    } else {
+        DeskState.Working
+    }
+}

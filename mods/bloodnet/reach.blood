@@ -1,0 +1,83 @@
+namespace bloodnet
+
+/// What wireless access and spatial storage keep in the save.
+pub struct ReachData {
+    /// Every Wireless Terminal that was ever used.
+    pub handsets: Vec<Handset>
+    /// Id the next new handset gets.
+    pub next_handset: u64
+    /// Pieces of the world in spatial cells.
+    pub spatial: Spatial
+}
+
+/// Nothing yet.
+pub fn ReachData.new() -> ReachData {
+    ReachData { handsets: Vec.new<Handset>(), next_handset: 1u64, spatial: Spatial.new() }
+}
+
+/// Save section of the Wireless Terminals.
+pub const SECTION_HANDSETS: u8 = 50u8
+
+/// Save section of the cards in them. It comes after the one of the terminals.
+pub const SECTION_HANDSET_CARDS: u8 = 91u8
+
+/// Writes the cards of every Wireless Terminal that has any.
+pub fn ReachData.put_cards(r: ReachData) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for h in r.handsets {
+        if h.cards.total() > 0u64 {
+            let cards: Vec<u8> = h.cards.encode()
+            out.push_u64_le(h.id)
+            out.push(cards.len().to_u8())
+            for b in cards {
+                out.push(b)
+            }
+        }
+    }
+    out
+}
+
+/// Reads them back.
+pub fn ReachData.get_cards(mut r: ReachData, data: Vec<u8>) -> Option<bool> {
+    let from: std.bytes.Reader = std.bytes.Reader.new(data.view_of())
+    while from.remaining() > 0u64 {
+        let id: u64 = from.u64_le()?
+        let cards: Vec<u8> = Vec.new<u8>()
+        for _ in 0u8..from.u8()? {
+            cards.push(from.u8()?)
+        }
+        for h in 0u64..r.handsets.len() {
+            if r.handsets[h].id == id {
+                r.handsets[h].cards = Upgrades.decode(cards.view_of(), handset_plan())?
+            }
+        }
+    }
+    .Some(true)
+}
+
+/// Writes the handsets.
+pub fn ReachData.put_handsets(r: ReachData, mut out: Vec<u8>) {
+    out.push_u64_le(r.next_handset)
+    out.push_u32_le(r.handsets.len().to_u32())
+    for h in r.handsets {
+        out.push_u64_le(h.id)
+        out.push(if h.linked { 1u8 } else { 0u8 })
+        put_pos(mut out, h.link)
+        out.push_u64_le(h.charge)
+    }
+}
+
+/// Reads the handsets back.
+pub fn ReachData.get_handsets(mut r: ReachData, data: Vec<u8>) -> Option<bool> {
+    let from: std.bytes.Reader = std.bytes.Reader.new(data.view_of())
+    r.next_handset = from.u64_le()?
+    let count: u32 = from.u32_le()?
+    for _ in 0u32..count {
+        let id: u64 = from.u64_le()?
+        let linked: bool = from.u8()? == 1u8
+        let link: Pos = get_pos(mut from)?
+        let charge: u64 = from.u64_le()?
+        r.handsets.push(Handset { id, link, linked, charge })
+    }
+    .Some(true)
+}

@@ -1,0 +1,22 @@
+{
+  "replace": false,
+  "values": [
+    "bloodnet:spine",
+    "bloodnet:white_dyed_spine",
+    "bloodnet:orange_dyed_spine",
+    "bloodnet:magenta_dyed_spine",
+    "bloodnet:light_blue_dyed_spine",
+    "bloodnet:yellow_dyed_spine",
+    "bloodnet:lime_dyed_spine",
+    "bloodnet:pink_dyed_spine",
+    "bloodnet:gray_dyed_spine",
+    "bloodnet:light_gray_dyed_spine",
+    "bloodnet:cyan_dyed_spine",
+    "bloodnet:purple_dyed_spine",
+    "bloodnet:blue_dyed_spine",
+    "bloodnet:brown_dyed_spine",
+    "bloodnet:green_dyed_spine",
+    "bloodnet:red_dyed_spine",
+    "bloodnet:black_dyed_spine"
+  ]
+}

@@ -1,0 +1,35 @@
+namespace bloodnet
+
+// Patterns as items. A blank pattern is a plain item. A written one carries the number of its
+// entry in the pattern book, see carried.blood.
+
+/// The pattern items.
+pub fn pattern_items() -> Vec<ItemRow> {
+    [
+        ItemRow { path: "blank_pattern", label: "Blank Pattern", stack: 64u16 },
+        ItemRow { path: "crafting_pattern", label: "Crafting Pattern", stack: 1u16 },
+        ItemRow { path: "stonecutting_pattern", label: "Stonecutting Pattern", stack: 1u16 },
+        ItemRow { path: "smithing_pattern", label: "Smithing Pattern", stack: 1u16 },
+        ItemRow { path: "processing_pattern", label: "Processing Pattern", stack: 1u16 },
+    ]
+}
+
+/// Id of the item a pattern of this kind is.
+pub fn PatternKind.item(k: PatternKind) -> u64 {
+    match k {
+        .Crafting => id_of("crafting_pattern"),
+        .Stonecutting => id_of("stonecutting_pattern"),
+        .Smithing => id_of("smithing_pattern"),
+        .Processing => id_of("processing_pattern"),
+    }
+}
+
+/// Where the pattern a stack stands for is in the book, if it is a written pattern.
+pub fn PatternBook.of_stack(b: PatternBook, h: Held) -> Option<u64> {
+    let c: Carried = h.carried()?
+    if c.what != CARRY_PATTERN {
+        return .None
+    }
+    let at: u64 = b.find(c.id)?
+    if b.all[at].kind.item() == h.item { .Some(at) } else { .None }
+}

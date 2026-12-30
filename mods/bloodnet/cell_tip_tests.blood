@@ -1,0 +1,38 @@
+namespace bloodnet
+
+priv fn tip_text(lines: Vec<TipLine>) -> str {
+    let out: str = ""
+    for l in lines {
+        out = if out.is_empty() { l.text.clone() } else { "${out}|${l.text}" }
+    }
+    out
+}
+
+test "the tooltip of a new cell says how much fits, and other items have none" {
+    let g: Grid = Grid.unmetered()
+    let n: Names = Names.build()
+    assert tip_text(g.tip(Held { item: id_of("item_cell_4k"), count: 1u64, aux: 0u64 }, n)) == "0 of 4,096 bytes|0 of 63 types"
+    assert tip_text(g.tip(Held { item: id_of("view_cell"), count: 1u64, aux: 0u64 }, n)) == "Shows everything"
+    assert g.tip(Held { item: id_of("lattice"), count: 1u64, aux: 0u64 }, n).is_empty()
+    // A cell from another world has nothing we could say about it.
+    assert g.tip(Held { item: id_of("item_cell_4k"), count: 1u64, aux: 12u64 }, n).is_empty()
+}
+
+test "the tooltip of a used cell shows its fill, its program and its cards" {
+    let g: Grid = Grid.unmetered()
+    let n: Names = Names.build()
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    let stone: u64 = marrow.channel_hash("minecraft:stone")
+    g.cells[0u64].force(stone, 8u64)
+    g.cells[0u64].program = Program.of_items([stone, marrow.channel_hash("minecraft:dirt")])
+    g.cells[0u64].even = true
+    let h: Held = Held { item: id_of("item_cell_1k"), count: 1u64, aux: Carried { what: CARRY_CELL, id }.meta().to_u64() }
+    assert tip_text(g.tip(h, n)) == "9 of 1,024 bytes|1 of 63 types|Takes only these:|  Stone|  Dirt|Equal Distribution Card"
+    assert g.tip(h, n)[0u64].color == light_color(CellLight.Some)
+    for i in 0u64..5u64 {
+        g.cells[0u64].program.entries.push(Entry.named(By.Mod, "mod${i}"))
+    }
+    g.cells[0u64].deny = true
+    let text: str = tip_text(g.tip(h, n))
+    assert text.contains("Refuses these:|  Stone") && text.contains("|  All of mod2|  and 2 more|")
+}

@@ -1,0 +1,170 @@
+namespace bloodnet
+
+/// The copy of the network that holds `at`.
+priv fn scan_of(mut g: Grid, at: Pos) -> Scan {
+    let s: Scan = Scan.new()
+    s.anchor = .Some(at)
+    s.run(mut g)
+    s
+}
+
+priv fn families(s: Scan) -> Vec<u64> {
+    [if p.kind.is_cable() { NONE } else { p.thing() } for p in s.spots]
+}
+
+/// The length of all edges together.
+priv fn length(c: Group) -> f32 {
+    let sum: f32 = 0.0f32
+    for e in c.edges {
+        sum = sum + (e.b.x - e.a.x).abs() + (e.b.y - e.a.y).abs() + (e.b.z - e.a.z).abs()
+    }
+    sum
+}
+
+test "a wall of Drives has one outline with twelve edges" {
+    let g: Grid = Grid.new()
+    for x in 0i32..8i32 {
+        for y in 0i32..3i32 {
+            let _: bool = g.place(Pos.at(0i32, x, y, 0i32), Kind.Drive)
+        }
+    }
+    let s: Scan = scan_of(mut g, Pos.at(0i32, 0i32, 0i32, 0i32))
+    let all: Vec<Group> = s.join(families(s))
+    assert all.len() == 1u64 && all[0u64].spots.len() == 24u64
+    assert all[0u64].edges.len() == 12u64
+    assert length(all[0u64]) == 4.0f32 * (8.0f32 + 3.0f32 + 1.0f32)
+    assert all[0u64].hi.x - all[0u64].lo.x == 8.0f32
+}
+
+test "a corner in the shape is outlined, and flat joints are not" {
+    // An L of three blocks: 6 edges on each of its two flat sides, and 6 between them.
+    let g: Grid = Grid.new()
+    for (x, y) in [(0i32, 0i32), (1i32, 0i32), (0i32, 1i32)] {
+        let _: bool = g.place(Pos.at(0i32, x, y, 0i32), Kind.Drive)
+    }
+    let s: Scan = scan_of(mut g, Pos.at(0i32, 0i32, 0i32, 0i32))
+    let all: Vec<Group> = s.join(families(s))
+    assert all.len() == 1u64
+    assert all[0u64].edges.len() == 18u64
+    assert length(all[0u64]) == 2.0f32 * 8.0f32 + 6.0f32
+}
+
+test "a hole in a wall has edges of its own" {
+    let g: Grid = Grid.new()
+    for x in 0i32..3i32 {
+        for y in 0i32..3i32 {
+            if x != 1i32 || y != 1i32 {
+                let _: bool = g.place(Pos.at(0i32, x, y, 0i32), Kind.Drive)
+            }
+        }
+    }
+    let s: Scan = scan_of(mut g, Pos.at(0i32, 0i32, 0i32, 0i32))
+    let all: Vec<Group> = s.join(families(s))
+    assert all.len() == 1u64 && all[0u64].edges.len() == 24u64
+}
+
+test "different things that touch keep outlines of their own" {
+    let g: Grid = Grid.new()
+    let _: bool = g.place(Pos.at(0i32, 0i32, 0i32, 0i32), Kind.Heart)
+    let _: bool = g.place(Pos.at(0i32, 1i32, 0i32, 0i32), Kind.Drive)
+    let _: bool = g.place(Pos.at(0i32, 2i32, 0i32, 0i32), Kind.DenseCell)
+    let _: bool = g.place(Pos.at(0i32, 3i32, 0i32, 0i32), Kind.EnergyCell)
+    let s: Scan = scan_of(mut g, Pos.at(0i32, 0i32, 0i32, 0i32))
+    assert s.spots.len() == 4u64
+    assert s.join(families(s)).len() == 3u64
+}
+
+test "parts in a row share the outline of their plates" {
+    let g: Grid = Grid.new()
+    for x in 0i32..4i32 {
+        let at: Pos = Pos.at(0i32, x, 0i32, 0i32)
+        let _: bool = g.place(at, Kind.Capillary)
+        let _: bool = g.place(at.on(FACE_NORTH), Kind.Dial)
+    }
+    let _: bool = g.place(Pos.at(0i32, 0i32, 0i32, 0i32).on(FACE_SOUTH), Kind.Dial)
+    let s: Scan = scan_of(mut g, Pos.at(0i32, 0i32, 0i32, 0i32))
+    let all: Vec<Group> = s.join(families(s))
+    assert all.len() == 2u64
+    let row: u64 = if all[0u64].spots.len() == 4u64 { 0u64 } else { 1u64 }
+    assert all[row].spots.len() == 4u64 && all[row].edges.len() == 12u64
+    // Two pixels are free at each end, and the plate is two pixels thick.
+    assert all[row].hi.x - all[row].lo.x == 3.75f32
+    assert all[row].hi.z - all[row].lo.z == 0.125f32
+}
+
+test "an inset moves the edges of a bent shape to the same corners" {
+    let g: Grid = Grid.new()
+    for (x, y) in [(0i32, 0i32), (1i32, 0i32), (0i32, 1i32)] {
+        let at: Pos = Pos.at(0i32, x, y, 0i32)
+        let _: bool = g.place(at, Kind.Capillary)
+        let _: bool = g.place(at.on(FACE_NORTH), Kind.Dial)
+    }
+    let s: Scan = scan_of(mut g, Pos.at(0i32, 0i32, 0i32, 0i32))
+    let all: Vec<Group> = s.join(families(s))
+    assert all.len() == 1u64 && all[0u64].edges.len() == 18u64
+    // Every end of an edge is the end of two others.
+    for e in all[0u64].edges {
+        for p in [e.a, e.b] {
+            let met: u64 = 0u64
+            for other in all[0u64].edges {
+                for q in [other.a, other.b] {
+                    if p.x == q.x && p.y == q.y && p.z == q.z {
+                        met = met + 1u64
+                    }
+                }
+            }
+            assert met == 3u64
+        }
+    }
+}
+
+test "only the edges at the sides one sees count" {
+    let box: Vec<Edge> = box_edges(Point { x: 0.0f32, y: 0.0f32, z: 0.0f32 }, Point { x: 1.0f32, y: 2.0f32, z: 3.0f32 })
+    assert [d for d in box if d.faces(Point { x: 5.0f32, y: 5.0f32, z: 5.0f32 })].len() == 9u64
+    // Right in front of one side.
+    assert [d for d in box if d.faces(Point { x: 0.5f32, y: 1.0f32, z: 9.0f32 })].len() == 4u64
+    // An L of three blocks, from the front: only the six edges of its flat side.
+    let g: Grid = Grid.new()
+    for (x, y) in [(0i32, 0i32), (1i32, 0i32), (0i32, 1i32)] {
+        let _: bool = g.place(Pos.at(0i32, x, y, 0i32), Kind.Drive)
+    }
+    let s: Scan = Scan.new()
+    s.anchor = .Some(Pos.at(0i32, 0i32, 0i32, 0i32))
+    s.run(mut g)
+    let all: Vec<Group> = s.join([1u64 for _ in s.spots])
+    assert all.len() == 1u64 && all[0u64].edges.len() == 18u64
+    assert [d for d in all[0u64].edges if d.faces(Point { x: 0.0f32, y: 0.0f32, z: 9.0f32 })].len() == 6u64
+}
+
+/// A row of machines that look south, from `x` towards the east.
+priv fn row_of(mut g: Grid, x: i32, y: i32, z: i32, kinds: Vec<Kind>) {
+    for i in 0u64..kinds.len() {
+        let pos: Pos = Pos.at(0i32, x + i.to_i32(), y, z)
+        assert g.place(pos, kinds[i]) && g.set_front(g.graph.find(pos) ?? NONE, FACE_SOUTH)
+    }
+}
+
+test "a line is one thing with one outline, and two that touch are two" {
+    let g: Grid = Grid.unmetered()
+    let line: Vec<Kind> = [Kind.Etcher, Kind.Litho, Kind.Deposition]
+    row_of(mut g, 0i32, 64i32, 0i32, line)
+    row_of(mut g, 0i32, 65i32, 0i32, line)
+    let s: Scan = scan_of(mut g, Pos.at(0i32, 0i32, 64i32, 0i32))
+    let all: Vec<Group> = s.join(families(s))
+    assert all.len() == 2u64
+    for c in all {
+        assert c.spots.len() == 3u64 && c.edges.len() == 12u64 && c.label() == "Fabrication Line"
+    }
+}
+
+test "machines that are no line yet go by their own names" {
+    let g: Grid = Grid.unmetered()
+    row_of(mut g, 0i32, 64i32, 0i32, [Kind.Etcher, Kind.Etcher])
+    let s: Scan = scan_of(mut g, Pos.at(0i32, 0i32, 64i32, 0i32))
+    let all: Vec<Group> = s.join(families(s))
+    assert all.len() == 1u64 && all[0u64].label() == "2 Etchers"
+    let g: Grid = Grid.unmetered()
+    row_of(mut g, 0i32, 64i32, 0i32, [Kind.Litho])
+    let s: Scan = scan_of(mut g, Pos.at(0i32, 0i32, 64i32, 0i32))
+    assert s.join(families(s))[0u64].label() == "Lithography Machine"
+}

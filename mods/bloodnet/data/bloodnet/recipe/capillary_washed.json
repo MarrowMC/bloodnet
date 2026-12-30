@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "CCC",
+    "CWC",
+    "CCC"
+  ],
+  "key": {
+    "C": "#bloodnet:capillary",
+    "W": "minecraft:water_bucket"
+  },
+  "result": {
+    "id": "bloodnet:capillary",
+    "count": 8
+  }
+}

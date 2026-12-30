@@ -1,0 +1,47 @@
+namespace bloodnet
+
+priv fn pb_pattern(slots: Vec<Stack>, gives: u64, swaps: bool) -> Pattern {
+    Pattern { id: 0u64, kind: PatternKind.Crafting, slots: slots.clone(), swaps, inputs: lines_of(slots, []), outputs: [Stack { item: gives, count: 1u64 }] }
+}
+
+test "a bag counts, and forgets what runs out" {
+    let b: Bag = Bag.new()
+    b.add(5u64, 10u64)
+    b.add(6u64, 1u64)
+    b.add(7u64, 3u64)
+    b.add(5u64, 2u64)
+    assert b.count(5u64) == 12u64 && b.total() == 16u64
+    assert b.sub(5u64, 100u64) == 12u64
+    assert b.count(5u64) == 0u64 && b.stacks.len() == 2u64
+    assert b.sub(7u64, 1u64) == 1u64 && b.count(7u64) == 2u64
+    assert b.sub(9u64, 1u64) == 0u64
+    assert b.sub(7u64, 2u64) == 2u64 && b.sub(6u64, 1u64) == 1u64
+    assert b.is_empty()
+}
+
+test "slots with the same item share an ingredient line, unless they take other substitutes" {
+    let slots: Vec<Stack> = [Stack { item: 1u64, count: 1u64 }, Stack { item: 0u64, count: 0u64 }, Stack { item: 2u64, count: 1u64 }, Stack { item: 1u64, count: 1u64 }]
+    let plain: Vec<Line> = lines_of(slots, [])
+    assert plain.len() == 2u64
+    assert plain[0u64].item == 1u64 && plain[0u64].count == 2u64
+    let apart: Vec<Line> = lines_of(slots, [[1u64, 8u64], [], [], [1u64]])
+    assert apart.len() == 3u64
+    assert apart[0u64].others == [8u64] && apart[2u64].others.is_empty()
+}
+
+test "the same recipe written twice is one pattern, and ids are never used again" {
+    let b: PatternBook = PatternBook.new()
+    let slots: Vec<Stack> = [Stack { item: 1u64, count: 1u64 }]
+    let a: u64 = b.write(pb_pattern(slots, 9u64, false))
+    assert a == 1u64
+    assert b.write(pb_pattern(slots, 9u64, false)) == a
+    assert b.write(pb_pattern(slots, 9u64, true)) == 2u64
+    assert b.write(pb_pattern(slots, 0u64, false)) == 0u64
+    assert b.write(pb_pattern([], 9u64, false)) == 0u64
+    let saved: Pattern = pb_pattern(slots, 10u64, false)
+    saved.id = 40u64
+    b.put(move saved)
+    assert b.write(pb_pattern(slots, 11u64, false)) == 41u64
+    assert b.find(40u64) is .Some(_)
+    assert b.find(3u64) is .None
+}

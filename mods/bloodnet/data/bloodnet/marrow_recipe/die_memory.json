@@ -1,0 +1,13 @@
+{
+  "type": "bloodnet:lithography",
+  "wafer": "bloodnet:silicon_wafer",
+  "metal": "minecraft:copper_ingot",
+  "optics": "contact",
+  "layers": [
+    "bloodnet:memory"
+  ],
+  "result": {
+    "id": "bloodnet:die_memory",
+    "count": 2
+  }
+}

@@ -1,0 +1,595 @@
+namespace bloodnet
+
+// Where everything lies on the analyser's map. The map is flat: it is seen from above, from the
+// side, or as a tree that starts at the Controller. Lengths are in blocks. Straight stretches of
+// cable that look the same become one line, so a large network stays quick to draw.
+
+/// How the map looks at the network.
+@derive(Copy, Eq)
+pub enum View {
+    /// From above, north up.
+    Top,
+    /// From the south, looking north.
+    South,
+    /// From the east, looking west.
+    East,
+    /// Routes laid out as a tree.
+    Tree,
+}
+
+/// What the view is called.
+pub fn View.label(v: View) -> str {
+    match v {
+        .Top => "From above",
+        .South => "From the south",
+        .East => "From the east",
+        .Tree => "As a tree",
+    }
+}
+
+/// Where a spot lies on the map.
+@derive(Copy)
+pub struct Place {
+    /// To the right and down.
+    pub u: f32
+    pub v: f32
+    /// Towards the viewer.
+    pub w: i32
+}
+
+/// One straight line of the map.
+@derive(Copy)
+pub struct Run {
+    pub u0: f32
+    pub v0: f32
+    pub u1: f32
+    pub v1: f32
+    pub w: i32
+    pub rgba: u32
+    /// Thickness: 1 for a Glass Cable, 2 for a Covered one, 3 for a Dense one.
+    pub wide: u8
+    /// Tenths of an item a second along the line and against it.
+    pub along: u64
+    pub against: u64
+    /// What most of it is.
+    pub item: u64
+    /// Channels in use along the line, and how many it can carry.
+    pub channels: u64
+    pub limit: u64
+    /// It leads through a channel tunnel and not along a cable.
+    pub hop: bool
+    /// A spot on the line.
+    pub spot: u64
+}
+
+/// The map of a network as one view and one layer show it.
+pub struct Sheet {
+    pub view: View
+    pub layer: Layer
+    priv shape: u64
+    priv beat: u64
+    pub places: Vec<Place>
+    pub runs: Vec<Run>
+    /// The spots, the farthest from the viewer first and the root last, so that it is always seen.
+    pub order: Vec<u64>
+    /// How many devices share a spot's place on the map, itself included.
+    pub pile: Vec<u32>
+    /// The names for the map from afar; none in the tree.
+    pub clusters: Vec<Cluster>
+    /// The corners of everything on it.
+    pub u0: f32
+    pub v0: f32
+    pub u1: f32
+    pub v1: f32
+}
+
+/// An empty map.
+pub fn Sheet.new() -> Sheet {
+    Sheet {
+        view: View.Top
+        layer: Layer.Health
+        shape: 0u64
+        beat: 0u64
+        places: Vec.new<Place>()
+        runs: Vec.new<Run>()
+        order: Vec.new<u64>()
+        pile: Vec.new<u32>()
+        clusters: Vec.new<Cluster>()
+        u0: 0.0f32
+        v0: 0.0f32
+        u1: 0.0f32
+        v1: 0.0f32
+    }
+}
+
+/// How far a part sits from the middle of its cable.
+priv const PART_REACH: f32 = 0.56f32
+
+/// Brings the map up to date with the copy of the network. Cheap when nothing changed.
+pub fn Sheet.update(mut m: Sheet, s: Scan, view: View, layer: Layer) {
+    let moved: bool = m.shape != s.shape || m.view != view
+    if moved {
+        m.view = view
+        m.shape = s.shape
+        m.places.clear()
+        match view {
+            .Tree => m.place_tree(s),
+            .Top | .South | .East => m.place_flat(s),
+        }
+        m.settle(s)
+        m.clusters = if view == View.Tree { Vec.new<Cluster>() } else { s.clusters(m.places) }
+    }
+    if moved || m.beat != s.beat || m.layer != layer {
+        m.beat = s.beat
+        m.layer = layer
+        m.runs.clear()
+        match view {
+            .Tree => m.draw_tree(s),
+            .Top | .South | .East => m.draw_flat(s),
+        }
+        m.runs.sort_by { (a: Run, b: Run) -> std.Ordering => a.w.cmp(b.w) }
+    }
+}
+
+priv fn offset(v: i32, from: i32) -> i32 {
+    let d: i64 = v.to_i64() - from.to_i64()
+    if d > 1000000i64 { 1000000i32 } else if d < -1000000i64 { -1000000i32 } else { d.to_i32() }
+}
+
+/// The step across `face` on the map: right, down and towards the viewer.
+priv fn face_step(view: View, face: u8) -> (f32, f32, i32) {
+    let one: f32 = if face % 2u8 == 1u8 { 1.0f32 } else { -1.0f32 }
+    let axis: u8 = face / 2u8
+    match view {
+        .South => if axis == 0u8 { (0.0f32, -one, 0i32) } else if axis == 1u8 { (0.0f32, 0.0f32, one.to_i32()) } else { (one, 0.0f32, 0i32) },
+        .East => if axis == 0u8 { (0.0f32, -one, 0i32) } else if axis == 1u8 { (-one, 0.0f32, 0i32) } else { (0.0f32, 0.0f32, one.to_i32()) },
+        .Top | .Tree => if axis == 0u8 { (0.0f32, 0.0f32, one.to_i32()) } else if axis == 1u8 { (0.0f32, one, 0i32) } else { (one, 0.0f32, 0i32) },
+    }
+}
+
+/// Where a part on `face` sits, seen from the middle of its cable. A part that points at the
+/// viewer or away is moved aside, so that the cable stays in sight.
+priv fn part_step(view: View, face: u8) -> (f32, f32) {
+    let (du, dv, dw): (f32, f32, i32) = face_step(view, face)
+    if dw > 0i32 {
+        return (0.4f32, -0.4f32)
+    }
+    if dw < 0i32 {
+        return (-0.4f32, 0.4f32)
+    }
+    (du * PART_REACH, dv * PART_REACH)
+}
+
+priv fn Sheet.place_flat(mut m: Sheet, s: Scan) {
+    for i in 0u64..s.spots.len() {
+        if place_for(m.view, s, s.spots[i].pos) is .Some(at) {
+            m.places.push(at)
+        }
+    }
+}
+
+/// Works out the corners of the map, the order to draw in, and what lies on top of what.
+priv fn Sheet.settle(mut m: Sheet, s: Scan) {
+    m.order.clear()
+    m.pile.clear()
+    m.u0 = 0.0f32
+    m.v0 = 0.0f32
+    m.u1 = 0.0f32
+    m.v1 = 0.0f32
+    let piles: Map<(i32, i32), u32> = Map.new<(i32, i32), u32>()
+    for i in 0u64..m.places.len() {
+        let p: Place = m.places[i]
+        m.order.push(i)
+        m.u0 = if i == 0u64 || p.u < m.u0 { p.u } else { m.u0 }
+        m.u1 = if i == 0u64 || p.u > m.u1 { p.u } else { m.u1 }
+        m.v0 = if i == 0u64 || p.v < m.v0 { p.v } else { m.v0 }
+        m.v1 = if i == 0u64 || p.v > m.v1 { p.v } else { m.v1 }
+        // The blocks of a Controller are one thing.
+        if !s.spots[i].kind.is_cable() && s.spots[i].kind != Kind.Heart {
+            let key: (i32, i32) = cell_of(p)
+            piles.insert(key, (piles.lookup(key) ?? 0u32) + 1u32)
+        }
+    }
+    for i in 0u64..m.places.len() {
+        m.pile.push(piles.lookup(cell_of(m.places[i])) ?? 0u32)
+    }
+    let places: Vec<Place> = m.places.clone()
+    m.order.sort_by { (a: u64, b: u64) -> std.Ordering => if a == s.root || b == s.root { (a == s.root).cmp(b == s.root) } else if places[a].w != places[b].w { places[a].w.cmp(places[b].w) } else { a.cmp(b) } }
+}
+
+priv fn cell_of(p: Place) -> (i32, i32) {
+    ((p.u * 4.0f32).floor().to_i32(), (p.v * 4.0f32).floor().to_i32())
+}
+
+/// How thick a block's own cable is drawn; a device is as thick as whatever reaches it.
+priv fn width_of(k: Kind) -> u8 {
+    match k {
+        .Capillary => 1u8,
+        .Vein | .Nerve => 2u8,
+        .Artery | .Spine => 3u8,
+        .Heart => 3u8,
+        _ => 9u8,
+    }
+}
+
+/// The line between two neighbouring spots, `a` first, with nothing filled in about its ends.
+priv fn link_run(s: Scan, layer: Layer, a: u64, b: u64) -> Run {
+    let up: bool = s.spots[a].parent == b
+    let down: bool = s.spots[b].parent == a
+    // Two blocks that touch without either being on the other's route carry nothing between them.
+    let child: u64 = if up { a } else if down { b } else { NONE }
+    let wa: u8 = width_of(s.spots[a].kind)
+    let wb: u8 = width_of(s.spots[b].kind)
+    let thin: u8 = if wa < wb { wa } else { wb }
+    let cable: u64 = if s.spots[a].kind.is_cable() { a } else { b }
+    let rgba: u32 = if child != NONE {
+        s.link_color(layer, child)
+    } else if layer == Layer.Health && s.summary.online && s.spots[cable].kind.is_cable() {
+        tint_color(s.spots[cable].tint)
+    } else {
+        LAY_QUIET
+    }
+    let to_root: u64 = if child == NONE { 0u64 } else { s.spots[child].up }
+    let from_root: u64 = if child == NONE { 0u64 } else { s.spots[child].down }
+    Run {
+        u0: 0.0f32, v0: 0.0f32, u1: 0.0f32, v1: 0.0f32, w: 0i32
+        rgba
+        wide: if thin > 3u8 { 2u8 } else { thin }
+        along: if up { to_root } else { from_root }
+        against: if up { from_root } else { to_root }
+        item: if child == NONE { 0u64 } else { s.spots[child].item }
+        channels: if child == NONE { 0u64 } else { s.spots[child].channels }
+        limit: if s.spots[cable].kind.is_cable() { s.spots[cable].limit } else { 0u64 }
+        hop: false
+        spot: if child == NONE { a } else { child }
+    }
+}
+
+/// The link between spot `i` and the block at the near end of the channel tunnel before it.
+priv fn hop_run(s: Scan, layer: Layer, up: u64, i: u64) -> Run {
+    let r: Run = link_run(s, layer, up, i)
+    r.hop = true
+    r.wide = 1u8
+    r.limit = s.tunnel_limit
+    r
+}
+
+/// Draws `r` from `a` to `b`: along the row of `a`, then along the column of `b`.
+priv fn Sheet.bend(mut m: Sheet, a: Place, b: Place, r: Run) {
+    if a.u != b.u {
+        let on: bool = b.u > a.u
+        m.runs.push(Run {
+            u0: if on { a.u } else { b.u }, v0: a.v, u1: if on { b.u } else { a.u }, v1: a.v, w: a.w
+            along: if on { r.along } else { r.against }
+            against: if on { r.against } else { r.along }
+            ..r
+        })
+    }
+    if a.v != b.v {
+        let on: bool = b.v > a.v
+        m.runs.push(Run {
+            u0: b.u, v0: if on { a.v } else { b.v }, u1: b.u, v1: if on { b.v } else { a.v }, w: b.w
+            along: if on { r.along } else { r.against }
+            against: if on { r.against } else { r.along }
+            ..r
+        })
+    }
+}
+
+/// True when two lines in a row look the same and can be drawn as one.
+priv fn same_look(a: Run, b: Run) -> bool {
+    a.rgba == b.rgba && a.wide == b.wide && a.item == b.item && (a.along > 0u64) == (b.along > 0u64) && (a.against > 0u64) == (b.against > 0u64)
+}
+
+priv fn Sheet.draw_flat(mut m: Sheet, s: Scan) {
+    for face in 0u8..6u8 {
+        let (du, dv, _): (f32, f32, i32) = face_step(m.view, face)
+        if du <= 0.0f32 && dv <= 0.0f32 {
+            // Each link is found once, from its left or upper end.
+            continue
+        }
+        for i in 0u64..s.spots.len() {
+            let there: u64 = s.next[i * 6u64 + face.to_u64()]
+            if there == NONE {
+                continue
+            }
+            let run: Run = link_run(s, m.layer, i, there)
+            let before: u64 = s.next[i * 6u64 + face_opposite(face).to_u64()]
+            if before != NONE && same_look(link_run(s, m.layer, before, i), run) {
+                continue
+            }
+            let end: u64 = there
+            loop {
+                let next: u64 = s.next[end * 6u64 + face.to_u64()]
+                if next == NONE {
+                    break
+                }
+                let more: Run = link_run(s, m.layer, end, next)
+                if !same_look(more, run) {
+                    break
+                }
+                run.along = most(run.along, more.along)
+                run.against = most(run.against, more.against)
+                end = next
+            }
+            let a: Place = m.places[i]
+            let b: Place = m.places[end]
+            m.runs.push(Run { u0: a.u, v0: a.v, u1: b.u, v1: b.v, w: a.w, ..run })
+        }
+    }
+    for i in 0u64..s.spots.len() {
+        let up: u64 = s.spots[i].parent
+        if s.hops(i) {
+            m.bend(m.places[up], m.places[i], hop_run(s, m.layer, up, i))
+        }
+        if !s.spots[i].pos.is_part() || up == NONE {
+            continue
+        }
+        let a: Place = m.places[up]
+        let b: Place = m.places[i]
+        if a.u != b.u && a.v != b.v {
+            // On the side towards the viewer or away from it: it touches its cable on the map.
+            continue
+        }
+        let r: Run = link_run(s, m.layer, up, i)
+        let ahead: bool = b.u > a.u || b.v > a.v
+        m.runs.push(Run {
+            u0: if ahead { a.u } else { b.u }, v0: if ahead { a.v } else { b.v }
+            u1: if ahead { b.u } else { a.u }, v1: if ahead { b.v } else { a.v }
+            w: a.w
+            along: if ahead { r.along } else { r.against }
+            against: if ahead { r.against } else { r.along }
+            ..r
+        })
+    }
+}
+
+// The tree. A route's longest branch goes on to the right in a straight line; every other branch
+// hangs below the block it leaves from, as close as there is room.
+
+/// Steps of a quarter block between a cable and the next, on a line where nothing hangs off it.
+priv const TREE_CABLE: i32 = 2i32
+/// The same where something does.
+priv const TREE_FORK: i32 = 6i32
+/// How far to the right of its line a branch hangs.
+priv const TREE_HANG: i32 = 3i32
+
+/// Width of the tree for each block of its height, at least.
+priv const TREE_SHAPE: f32 = 1.5f32
+
+priv struct Twig {
+    /// The branch that goes straight on, and those that hang, as spots.
+    pub on: u64
+    pub hang: Vec<u64>
+    /// Spots in the branch from here on, and how wide it is drawn.
+    pub size: u64
+    pub wide: i32
+}
+
+/// The branches of every spot. A Controller of many blocks is drawn as one: branches that leave
+/// from any of its blocks leave from the root.
+priv fn twigs(s: Scan) -> Vec<Twig> {
+    let count: u64 = s.spots.len()
+    let out: Vec<Twig> = Vec.with_capacity<Twig>(count)
+    let order: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i in 0u64..count {
+        out.push(Twig { on: NONE, hang: Vec.new<u64>(), size: 1u64, wide: 0i32 })
+        order.push(i)
+    }
+    // From the far ends inwards, so that a branch is measured before what it hangs off.
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => if s.spots[a].depth != s.spots[b].depth { s.spots[b].depth.cmp(s.spots[a].depth) } else if s.spots[a].pos.before(s.spots[b].pos) { std.Ordering.Less } else { std.Ordering.Greater } }
+    for i in order {
+        let n: u64 = out[i].hang.len()
+        if n > 0u64 {
+            let best: u64 = 0u64
+            for k in 1u64..n {
+                if out[out[i].hang[k]].size > out[out[i].hang[best]].size {
+                    best = k
+                }
+            }
+            out[i].on = out[i].hang[best]
+            out[i].hang.swap(best, n - 1u64)
+            out[i].hang.truncate(n - 1u64)
+        }
+        let wide: i32 = 0i32
+        for h in out[i].hang {
+            let w: i32 = TREE_HANG + out[h].wide
+            wide = if w > wide { w } else { wide }
+        }
+        if out[i].on != NONE {
+            let step: i32 = if out[i].hang.is_empty() { TREE_CABLE } else { TREE_FORK }
+            let w: i32 = step + out[out[i].on].wide
+            wide = if w > wide { w } else { wide }
+        }
+        out[i].wide = wide
+        let up: u64 = tree_parent(s, i)
+        if up != NONE && s.spots[i].kind != Kind.Heart {
+            let size: u64 = out[i].size
+            out[up].size = out[up].size + size
+            out[up].hang.push(i)
+        }
+    }
+    out
+}
+
+/// What a spot hangs off in the tree: its next block to the root, or the root itself when that
+/// is another block of the same Controller.
+priv fn tree_parent(s: Scan, i: u64) -> u64 {
+    let up: u64 = s.spots[i].parent
+    if up != NONE && s.spots[up].kind == Kind.Heart { s.root } else { up }
+}
+
+priv fn Sheet.place_tree(mut m: Sheet, s: Scan) {
+    for _ in s.spots {
+        m.places.push(Place { u: 0.0f32, v: 0.0f32, w: 0i32 })
+    }
+    let all: Vec<Twig> = twigs(s)
+    // The lowest row taken so far in each column.
+    let floor: Map<i32, i32> = Map.new<i32, i32>()
+    m.lay_branch(s, all, s.root, 0i32, 0i32, mut floor)
+    let (wide, high): (f32, f32) = (1.0f32, 1.0f32)
+    for i in 0u64..m.places.len() {
+        if s.spots[i].kind == Kind.Heart {
+            m.places[i] = m.places[s.root]
+        }
+        wide = if m.places[i].u > wide { m.places[i].u } else { wide }
+        high = if m.places[i].v > high { m.places[i].v } else { high }
+    }
+    // A tree with many rows is narrow; spread it out so that it fills a screen.
+    let spread: f32 = high * TREE_SHAPE / wide
+    if spread > 1.0f32 {
+        for i in 0u64..m.places.len() {
+            m.places[i].u = m.places[i].u * (if spread > 4.0f32 { 4.0f32 } else { spread })
+        }
+    }
+}
+
+/// Lays out the branch that starts at `from`: first its line, then what hangs off it, starting
+/// at the far end, where it can hang highest.
+priv fn Sheet.lay_branch(mut m: Sheet, s: Scan, all: Vec<Twig>, from: u64, x: i32, y: i32, mut floor: Map<i32, i32>) {
+    let line: Vec<u64> = Vec.new<u64>()
+    let at: u64 = from
+    let u: i32 = x
+    while at != NONE {
+        line.push(at)
+        m.places[at] = Place { u: u.to_f32() / 4.0f32, v: y.to_f32(), w: 0i32 }
+        for c in (u - 1i32)..(u + 2i32) {
+            floor.insert(c, y)
+        }
+        u = u + (if all[at].hang.is_empty() { TREE_CABLE } else { TREE_FORK })
+        at = all[at].on
+    }
+    let n: u64 = line.len()
+    while n > 0u64 {
+        n = n - 1u64
+        let i: u64 = line[n]
+        let left: i32 = (m.places[i].u * 4.0f32).to_i32()
+        // Small branches first, so that they stay close to the line.
+        let k: u64 = all[i].hang.len()
+        let hang: Vec<u64> = all[i].hang.clone()
+        hang.sort_by { (a: u64, b: u64) -> std.Ordering => if all[a].size != all[b].size { all[a].size.cmp(all[b].size) } else { a.cmp(b) } }
+        for h in 0u64..k {
+            let b: u64 = hang[h]
+            let row: i32 = y
+            for c in left..(left + TREE_HANG + all[b].wide + 2i32) {
+                let taken: i32 = floor.lookup(c) ?? y
+                row = if taken > row { taken } else { row }
+            }
+            m.lay_branch(s, all, b, left + TREE_HANG, row + 1i32, mut floor)
+            for c in (left - 1i32)..(left + 1i32) {
+                floor.insert(c, row + 1i32)
+            }
+        }
+    }
+}
+
+/// True when spot `i` is reached through a channel tunnel: its next block to the root is not one
+/// that it touches.
+pub fn Scan.hops(s: Scan, i: u64) -> bool {
+    let up: u64 = s.spots[i].parent
+    if up == NONE || s.spots[i].pos.is_part() {
+        return false
+    }
+    for face in 0u64..6u64 {
+        if s.next[i * 6u64 + face] == up {
+            return false
+        }
+    }
+    true
+}
+
+priv fn Sheet.draw_tree(mut m: Sheet, s: Scan) {
+    for i in 0u64..s.spots.len() {
+        let up: u64 = tree_parent(s, i)
+        if up == NONE || s.spots[i].kind == Kind.Heart {
+            continue
+        }
+        let a: Place = m.places[up]
+        let b: Place = m.places[i]
+        let hop: bool = s.hops(i)
+        let r: Run = if hop { hop_run(s, m.layer, up, i) } else { link_run(s, m.layer, up, i) }
+        if a.v != b.v {
+            m.runs.push(Run { u0: a.u, v0: a.v, u1: a.u, v1: b.v, w: 0i32, ..r })
+            m.runs.push(Run { u0: a.u, v0: b.v, u1: b.u, v1: b.v, w: 0i32, ..r })
+            continue
+        }
+        // A stretch of line starts where the look changes or something hangs off.
+        let over: u64 = tree_parent(s, up)
+        if !hop && over != NONE && !s.hops(up) && m.places[over].v == a.v && same_look(link_run(s, m.layer, over, up), r) {
+            continue
+        }
+        let end: u64 = i
+        let run: Run = r
+        loop {
+            let next: u64 = m.straight_on(s, end)
+            if next == NONE {
+                break
+            }
+            let more: Run = link_run(s, m.layer, end, next)
+            if !same_look(more, run) {
+                break
+            }
+            run.along = most(run.along, more.along)
+            run.against = most(run.against, more.against)
+            end = next
+        }
+        m.runs.push(Run { u0: a.u, v0: a.v, u1: m.places[end].u, v1: a.v, w: 0i32, ..run })
+    }
+}
+
+/// The spot after `i` on its line of the tree, or `NONE` at the end.
+priv fn Sheet.straight_on(m: Sheet, s: Scan, i: u64) -> u64 {
+    for face in 0u64..6u64 {
+        let n: u64 = s.next[i * 6u64 + face]
+        if n != NONE && tree_parent(s, n) == i && m.places[n].v == m.places[i].v {
+            return n
+        }
+    }
+    NONE
+}
+
+/// The devices and cables whose place is within `reach` of a point, the nearest to the viewer
+/// first; devices go before cables.
+pub fn Sheet.near(m: Sheet, s: Scan, u: f32, v: f32, reach: f32) -> Vec<u64> {
+    let out: Vec<(u64, f32)> = Vec.new<(u64, f32)>()
+    let n: u64 = m.order.len()
+    while n > 0u64 {
+        n = n - 1u64
+        let i: u64 = m.order[n]
+        let du: f32 = m.places[i].u - u
+        let dv: f32 = m.places[i].v - v
+        let d: f32 = du * du + dv * dv
+        if d <= reach * reach {
+            // A cable only counts when no device is close.
+            out.push((i, if s.spots[i].kind.is_cable() { d + 4.0f32 * reach * reach } else { d }))
+        }
+    }
+    out.sort_by { (a: (u64, f32), b: (u64, f32)) -> std.Ordering => if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal } }
+    [o.0 for o in out]
+}
+
+/// Where a block that is not part of the network any more would lie on the map. The tree has no
+/// place for it.
+pub fn place_for(view: View, s: Scan, pos: Pos) -> Option<Place> {
+    if view == View.Tree || s.spots.is_empty() || s.spots[s.root].pos.dim != pos.dim {
+        return .None
+    }
+    let zero: Pos = s.spots[s.root].pos
+    let at: Place = flat_place(view, pos, zero)
+    if !pos.is_part() {
+        return .Some(at)
+    }
+    let (du, dv): (f32, f32) = part_step(view, pos.side)
+    .Some(Place { u: at.u + du, v: at.v + dv, w: at.w })
+}
+
+priv fn flat_place(view: View, pos: Pos, zero: Pos) -> Place {
+    let x: i32 = offset(pos.x, zero.x)
+    let y: i32 = offset(pos.y, zero.y)
+    let z: i32 = offset(pos.z, zero.z)
+    match view {
+        .South => Place { u: x.to_f32(), v: -(y.to_f32()), w: z },
+        .East => Place { u: -(z.to_f32()), v: -(y.to_f32()), w: x },
+        .Top | .Tree => Place { u: x.to_f32(), v: z.to_f32(), w: y },
+    }
+}

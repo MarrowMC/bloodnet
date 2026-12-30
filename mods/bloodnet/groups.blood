@@ -1,0 +1,320 @@
+namespace bloodnet
+
+// Blocks that read as one thing. A wall of Drives, a crafting CPU or a Controller is one thing to
+// a player, so blocks that belong together and touch share one outline.
+
+/// A straight line where two sides of a shape meet.
+@derive(Copy)
+pub struct Edge {
+    pub a: Point
+    pub b: Point
+    /// Which way the sides that meet here face, one bit each: west, east, down, up, north, south.
+    pub sides: u8
+}
+
+/// The bit of the side that faces along `axis`, up or down that axis.
+priv fn side_bit(axis: u64, more: bool) -> u8 {
+    1u8 << (axis.to_u8() * 2u8 + (if more { 1u8 } else { 0u8 }))
+}
+
+/// Whether an eye at `p` sees one of the sides that meet here. The other edges are behind the shape.
+pub fn Edge.faces(d: Edge, p: Point) -> bool {
+    let to: [f32; 3] = [p.x - d.a.x, p.y - d.a.y, p.z - d.a.z]
+    for k in 0u64..3u64 {
+        if (to[k] < 0.0f32 && (d.sides & side_bit(k, false)) != 0u8) || (to[k] > 0.0f32 && (d.sides & side_bit(k, true)) != 0u8) {
+            return true
+        }
+    }
+    false
+}
+
+/// Blocks or parts that touch and belong together.
+pub struct Group {
+    pub kind: Kind
+    /// Its members, as indexes in `Scan.spots`.
+    pub spots: Vec<u64>
+    /// The edges of the shape they make together.
+    pub edges: Vec<Edge>
+    /// The corners of the space they take up.
+    pub lo: Point
+    pub hi: Point
+}
+
+/// The middle of the space it takes up.
+pub fn Group.middle(c: Group) -> Point {
+    Point { x: (c.lo.x + c.hi.x) * 0.5f32, y: (c.lo.y + c.hi.y) * 0.5f32, z: (c.lo.z + c.hi.z) * 0.5f32 }
+}
+
+/// A number that kinds share when they make one thing together: the blocks of a crafting CPU, and
+/// Energy Cells of any size.
+pub fn Kind.family(k: Kind) -> u64 {
+    match k {
+        .Cortex | .Memory1k | .Memory4k | .Memory16k | .Memory64k | .Memory256k | .CoProcessor | .Readout => 1000u64,
+        .EnergyCell | .DenseCell | .CoreCell => 1001u64,
+        .Litho | .Etcher | .Deposition => 1002u64,
+        _ => k.code().to_u64(),
+    }
+}
+
+/// The number of the first fabrication line; the families are all below.
+priv const LINE_FAMILY: u64 = 2000u64
+
+/// The number a block shares with those it makes one thing with. That is its family, but each fabrication
+/// line has a number of its own, so that two of them that touch stay two.
+pub fn Spot.thing(p: Spot) -> u64 {
+    if p.line == NONE { p.kind.family() } else { LINE_FAMILY + p.line }
+}
+
+/// What a group with blocks of both kinds in it is called after: Energy Cells of several sizes are
+/// simply Energy Cells, and the machines of a line go by its Lithography Machine.
+pub fn Kind.with(a: Kind, b: Kind) -> Kind {
+    if a == b {
+        return a
+    }
+    match a.family() {
+        1001u64 => Kind.EnergyCell,
+        1002u64 => Kind.Litho,
+        _ => a,
+    }
+}
+
+/// How far the outline lies inside each side of the space of a block: west, down, north, then east,
+/// up, south. For a part this is what its plate leaves free. Below 0 it lies outside.
+@derive(Copy)
+priv struct Inset {
+    pub lo: [f32; 3]
+    pub hi: [f32; 3]
+}
+
+priv fn inset_of(side: u8) -> Inset {
+    if side >= SIDE_WHOLE {
+        return Inset { lo: [0.0f32, 0.0f32, 0.0f32], hi: [0.0f32, 0.0f32, 0.0f32] }
+    }
+    let c: Cuboid = plate_box(side)
+    let px: f32 = 0.0625f32
+    Inset {
+        lo: [c.x0.to_f32() * px, c.y0.to_f32() * px, c.z0.to_f32() * px]
+        hi: [(16i16 - c.x1).to_f32() * px, (16i16 - c.y1).to_f32() * px, (16i16 - c.z1).to_f32() * px]
+    }
+}
+
+/// The blocks of a group in a grid of their own, with an empty layer all around.
+priv struct Lattice {
+    pub full: Vec<bool>
+    /// The block at the low corner of the grid, and how many there are along each axis.
+    pub from: [i32; 3]
+    pub size: [i32; 3]
+}
+
+priv fn Lattice.at(g: Lattice, c: [i32; 3]) -> bool {
+    for k in 0u64..3u64 {
+        if c[k] < 0i32 || c[k] >= g.size[k] {
+            return false
+        }
+    }
+    g.full[((c[1u64] * g.size[2u64] + c[2u64]) * g.size[0u64] + c[0u64]).to_u64()]
+}
+
+/// The largest grid that is laid out for one group. A shape that needs more is outlined by the
+/// box around it.
+priv const LATTICE_MAX: i64 = 40000i64
+
+/// Joins the spots that touch and have the same number in `tags`; `NONE` leaves one out. Parts
+/// join when they hang side by side on the same side of their cables.
+pub fn Scan.join(s: Scan, tags: Vec<u64>) -> Vec<Group> {
+    let out: Vec<Group> = Vec.new<Group>()
+    if s.spots.is_empty() {
+        return out
+    }
+    let zero: Pos = s.spots[s.root].pos
+    let seen: Vec<bool> = Vec.filled<bool>(s.spots.len(), false)
+    for first in 0u64..s.spots.len() {
+        if seen[first] || tags[first] == NONE {
+            continue
+        }
+        seen[first] = true
+        let found: Vec<u64> = [first]
+        let at: u64 = 0u64
+        while at < found.len() {
+            let pos: Pos = s.spots[found[at]].pos
+            for face in 0u8..6u8 {
+                let there: Pos = if pos.is_part() { pos.step(face).on(pos.side) } else { pos.step(face) }
+                if s.at.lookup(there) is .Some(n) {
+                    if !seen[n] && tags[n] == tags[first] {
+                        seen[n] = true
+                        found.push(n)
+                    }
+                }
+            }
+            at = at + 1u64
+        }
+        out.push(outline(s, zero, move found))
+    }
+    out
+}
+
+/// The group the spots make, with its edges.
+priv fn outline(s: Scan, zero: Pos, move spots: Vec<u64>) -> Group {
+    let side: u8 = s.spots[spots[0u64]].pos.side
+    let inset: Inset = inset_of(side)
+    let low: [i32; 3] = [1000000i32, 1000000i32, 1000000i32]
+    let top: [i32; 3] = [-1000000i32, -1000000i32, -1000000i32]
+    for i in spots {
+        let p: Pos = s.spots[i].pos
+        let c: [i32; 3] = [offset(p.x, zero.x), offset(p.y, zero.y), offset(p.z, zero.z)]
+        for k in 0u64..3u64 {
+            low[k] = if c[k] < low[k] { c[k] } else { low[k] }
+            top[k] = if c[k] > top[k] { c[k] } else { top[k] }
+        }
+    }
+    let lo: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let hi: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let size: [i32; 3] = [0i32, 0i32, 0i32]
+    for k in 0u64..3u64 {
+        // The middle of the root block is 0, so a block begins half a block before its number.
+        lo[k] = low[k].to_f32() - 0.5f32 + inset.lo[k]
+        hi[k] = top[k].to_f32() + 0.5f32 - inset.hi[k]
+        size[k] = top[k] - low[k] + 3i32
+    }
+    let kind: Kind = s.spots[spots[0u64]].kind
+    for i in spots {
+        kind = kind.with(s.spots[i].kind)
+    }
+    let c: Group = Group {
+        kind, spots, edges: Vec.new<Edge>()
+        lo: Point { x: lo[0u64], y: lo[1u64], z: lo[2u64] }, hi: Point { x: hi[0u64], y: hi[1u64], z: hi[2u64] }
+    }
+    let cells: i64 = size[0u64].to_i64() * size[1u64].to_i64() * size[2u64].to_i64()
+    let blocks: i64 = (size[0u64] - 2i32).to_i64() * (size[1u64] - 2i32).to_i64() * (size[2u64] - 2i32).to_i64()
+    if cells > LATTICE_MAX || blocks == c.spots.len().to_i64() {
+        c.edges = box_edges(c.lo, c.hi)
+        return c
+    }
+    let g: Lattice = Lattice { full: Vec.filled<bool>(cells.to_u64(), false), from: [low[0u64] - 1i32, low[1u64] - 1i32, low[2u64] - 1i32], size }
+    for i in c.spots {
+        let p: Pos = s.spots[i].pos
+        let x: i32 = offset(p.x, zero.x) - g.from[0u64]
+        let y: i32 = offset(p.y, zero.y) - g.from[1u64]
+        let z: i32 = offset(p.z, zero.z) - g.from[2u64]
+        g.full[((y * size[2u64] + z) * size[0u64] + x).to_u64()] = true
+    }
+    c.edges = g.edges(inset)
+    c
+}
+
+/// The twelve edges of a box.
+pub fn box_edges(lo: Point, hi: Point) -> Vec<Edge> {
+    let out: Vec<Edge> = Vec.with_capacity<Edge>(12u64)
+    for up in [false, true] {
+        let y: f32 = if up { hi.y } else { lo.y }
+        for more in [false, true] {
+            let (x, z): (f32, f32) = if more { (hi.x, hi.z) } else { (lo.x, lo.z) }
+            out.push(Edge { a: Point { x: lo.x, y, z }, b: Point { x: hi.x, y, z }, sides: side_bit(1u64, up) | side_bit(2u64, more) })
+            out.push(Edge { a: Point { x, y, z: lo.z }, b: Point { x, y, z: hi.z }, sides: side_bit(1u64, up) | side_bit(0u64, more) })
+        }
+    }
+    for east in [false, true] {
+        let x: f32 = if east { hi.x } else { lo.x }
+        for south in [false, true] {
+            let z: f32 = if south { hi.z } else { lo.z }
+            out.push(Edge { a: Point { x, y: lo.y, z }, b: Point { x, y: hi.y, z }, sides: side_bit(0u64, east) | side_bit(2u64, south) })
+        }
+    }
+    out
+}
+
+/// Which of the four blocks around an edge are there, one bit each: the first bit for the low side
+/// of both axes, then the high side of `b`, then the high side of `c`.
+priv fn Lattice.around(g: Lattice, at: [i32; 3], b: u64, c: u64) -> u8 {
+    let bits: u8 = 0u8
+    for k in 0u8..4u8 {
+        let p: [i32; 3] = at
+        p[b] = p[b] - (if (k & 1u8) == 0u8 { 1i32 } else { 0i32 })
+        p[c] = p[c] - (if (k & 2u8) == 0u8 { 1i32 } else { 0i32 })
+        if g.at(p) {
+            bits = bits | (1u8 << k)
+        }
+    }
+    bits
+}
+
+/// The block that stands alone at an edge, as `around` counts them: the only one that is there, or
+/// the only one that is missing. Nothing where the surface goes straight on. Two blocks that meet
+/// at an edge only count as the first of them.
+priv fn corner_of(bits: u8) -> Option<u8> {
+    match bits {
+        1u8 | 14u8 | 9u8 => .Some(0u8),
+        2u8 | 13u8 | 6u8 => .Some(1u8),
+        4u8 | 11u8 => .Some(2u8),
+        8u8 | 7u8 => .Some(3u8),
+        _ => .None,
+    }
+}
+
+/// The edges of the shape, each as long as it goes on in a straight line.
+priv fn Lattice.edges(g: Lattice, inset: Inset) -> Vec<Edge> {
+    let out: Vec<Edge> = Vec.new<Edge>()
+    for a in 0u64..3u64 {
+        let b: u64 = (a + 1u64) % 3u64
+        let c: u64 = (a + 2u64) % 3u64
+        for v in 1i32..g.size[b] {
+            for w in 1i32..g.size[c] {
+                let u: i32 = 1i32
+                while u < g.size[a] - 1i32 {
+                    let at: [i32; 3] = [0i32, 0i32, 0i32]
+                    at[a] = u
+                    at[b] = v
+                    at[c] = w
+                    let bits: u8 = g.around(at, b, c)
+                    let .Some(lone) = corner_of(bits) else {
+                        u = u + 1i32
+                        continue
+                    }
+                    let end: i32 = u + 1i32
+                    while end < g.size[a] - 1i32 {
+                        at[a] = end
+                        if g.around(at, b, c) != bits {
+                            break
+                        }
+                        end = end + 1i32
+                    }
+                    out.push(g.edge(inset, [a, b, c], [u, end, v, w], lone, bits))
+                    u = end
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The edge along `axes[0]` from `span[0]` to `span[1]`, moved in from the grid as `inset` says.
+priv fn Lattice.edge(g: Lattice, inset: Inset, axes: [u64; 3], span: [i32; 4], lone: u8, bits: u8) -> Edge {
+    let (a, b, c): (u64, u64, u64) = (axes[0u64], axes[1u64], axes[2u64])
+    // The side of the edge the lone block is on; what is there is on that side, unless the lone
+    // block is the one that is missing.
+    let missing: bool = bits is 7u8 | 11u8 | 13u8 | 14u8
+    let high_b: bool = ((lone & 1u8) != 0u8) != missing
+    let high_c: bool = ((lone & 2u8) != 0u8) != missing
+    let from: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    from[b] = (span[2u64] + g.from[b]).to_f32() - 0.5f32 + (if high_b { inset.lo[b] } else { -inset.hi[b] })
+    from[c] = (span[3u64] + g.from[c]).to_f32() - 0.5f32 + (if high_c { inset.lo[c] } else { -inset.hi[c] })
+    let to: [f32; 3] = from
+    let cell: [i32; 3] = [0i32, 0i32, 0i32]
+    cell[b] = span[2u64] - (if (lone & 1u8) == 0u8 { 1i32 } else { 0i32 })
+    cell[c] = span[3u64] - (if (lone & 2u8) == 0u8 { 1i32 } else { 0i32 })
+    cell[a] = span[0u64] - 1i32
+    let before: bool = g.at(cell)
+    cell[a] = span[1u64]
+    let after: bool = g.at(cell)
+    from[a] = (span[0u64] + g.from[a]).to_f32() - 0.5f32 + (if before { -inset.hi[a] } else { inset.lo[a] })
+    to[a] = (span[1u64] + g.from[a]).to_f32() - 0.5f32 + (if after { inset.lo[a] } else { -inset.hi[a] })
+    // A side lies between a block and an empty place, and faces the empty one.
+    let sides: u8 = 0u8
+    for (one, other, axis) in [(0u8, 1u8, b), (2u8, 3u8, b), (0u8, 2u8, c), (1u8, 3u8, c)] {
+        let (here, there): (bool, bool) = ((bits >> one & 1u8) != 0u8, (bits >> other & 1u8) != 0u8)
+        if here != there {
+            sides = sides | side_bit(axis, here)
+        }
+    }
+    Edge { a: Point { x: from[0u64], y: from[1u64], z: from[2u64] }, b: Point { x: to[0u64], y: to[1u64], z: to[2u64] }, sides }
+}

@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "CCC",
+    "CWC",
+    "CCC"
+  ],
+  "key": {
+    "C": "#bloodnet:nerve",
+    "W": "minecraft:water_bucket"
+  },
+  "result": {
+    "id": "bloodnet:nerve",
+    "count": 8
+  }
+}

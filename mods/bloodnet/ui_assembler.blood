@@ -1,0 +1,104 @@
+namespace bloodnet
+
+priv const ASM_H: f32 = 208.0f32
+/// Laid over an item that is not there yet.
+priv const ASM_VEIL: u32 = 0x101010B0u32
+
+/// What the Assembler at `b` is doing, or what it waits for.
+pub fn Grid.bench_text(g: Grid, node: u64, b: u64, names: Names) -> str {
+    if !g.graph.online(node) {
+        return g.offline_text(node)
+    }
+    if g.crafts.book.find(g.crafts.benches[b].pattern) is .Some(at) {
+        return "Crafts ${names.label(g.crafts.book.all[at].outputs[0u64].item)} for a Pattern Provider."
+    }
+    if !g.crafts.benches[b].out.is_empty() {
+        return "Nothing beside it takes what it made."
+    }
+    if g.own_plan(b) is .Some(at) {
+        let lacks: u64 = g.crafts.book.all[at].lacks(g.crafts.benches[b].squares)
+        if lacks == NONE {
+            return "Crafts ${names.label(g.crafts.book.all[at].outputs[0u64].item)}."
+        }
+        return "Waits for ${names.label(g.crafts.book.all[at].slots[lacks].item)}."
+    }
+    "Waits for a Pattern Provider beside it, or for a pattern of its own."
+}
+
+/// The nine squares, with what lies in them or, darker, what is still to come.
+priv fn draw_squares(mut live: Live, b: u64, x: f32, y: f32) needs { marrow.Ui } {
+    let given: Option<u64> = live.grid.crafts.book.find(live.grid.crafts.benches[b].pattern)
+    let plan: u64 = given ?? live.grid.own_plan(b) ?? NONE
+    for i in 0u64..GRID_SLOTS {
+        let r: marrow.Rect = marrow.rect(x + (i % 3u64).to_f32() * CELL, y + (i / 3u64).to_f32() * CELL, CELL, CELL)
+        let id: str = "bloodnet.assembler.square.${i}"
+        let lies: u64 = live.grid.crafts.benches[b].squares[i]
+        let wants: u64 = if plan != NONE && i < live.grid.crafts.book.all[plan].slots.len() { live.grid.crafts.book.all[plan].slots[i].item } else { 0u64 }
+        let item: u64 = if lies != 0u64 { lies } else { wants }
+        let name: str = if item == 0u64 { "Empty square" } else { live.names.label(item) }
+        let there: bool = lies != 0u64 || (given is .Some(_) && item != 0u64)
+        let it: marrow.Interaction = ui_ghost_of(id, if item == 0u64 || there { name } else { "Needs ${name}" }, live.grid.show(item, 1u64), false, r)
+        if item != 0u64 && !there {
+            ui_rect(r.x + 1.0f32, r.y + 1.0f32, r.w - 2.0f32, r.h - 2.0f32, ASM_VEIL)
+        }
+        if it.hovered && item != 0u64 {
+            ui_tip("${id}.tip", if lies != 0u64 { "${name}\nClick to take it out" } else if there { name } else { "Needs ${name}" })
+        }
+        if it.clicked && lies != 0u64 {
+            live.actions.push(UiAction { kind: ACT_BENCH_OUT, slot: i, item: lies, one: true, left: b, age: 0u64 })
+        }
+    }
+}
+
+/// The slot for its own pattern, and below it what it made.
+priv fn draw_bench_slots(mut live: Live, b: u64, x: f32, y: f32) needs { marrow.Ui } {
+    let card: u64 = live.grid.crafts.benches[b].card
+    let own: u64 = live.grid.crafts.book.find(card) ?? NONE
+    let shows: Stack = if own == NONE { Stack { item: 0u64, count: 0u64 } } else { live.grid.crafts.book.all[own].outputs[0u64] }
+    let slot: marrow.Interaction = ui_ghost_of("bloodnet.assembler.pattern", if own == NONE { "Empty pattern slot" } else { "Pattern: ${live.names.label(shows.item)}" }, live.grid.show(shows.item, shows.count), false, marrow.rect(x, y, CELL, CELL))
+    if slot.hovered {
+        ui_tip("bloodnet.assembler.pattern.tip", if own == NONE { "Pattern of its own\nClick one in your inventory to put it in" } else { "${live.grid.crafts.book.all[own].text(live.names)}\nClick to take it out" })
+    }
+    if slot.clicked && own != NONE {
+        live.actions.push(UiAction { kind: ACT_BENCH_OUT, slot: BENCH_CARD, item: card, one: true, left: b, age: 0u64 })
+    }
+    let made: Stack = if live.grid.crafts.benches[b].out.is_empty() { Stack { item: 0u64, count: 0u64 } } else { live.grid.crafts.benches[b].out[0u64] }
+    let out: marrow.Interaction = ui_ghost_of("bloodnet.assembler.made", if made.item == 0u64 { "Nothing made yet" } else { live.names.label(made.item) }, live.grid.show(made.item, made.count), made.item != 0u64, marrow.rect(x, y + 36.0f32, CELL, CELL))
+    if out.hovered && made.item != 0u64 {
+        ui_tip("bloodnet.assembler.made.tip", "${live.names.label(made.item)}\nClick to take it out")
+    }
+    if out.clicked && made.item != 0u64 {
+        live.actions.push(UiAction { kind: ACT_BENCH_OUT, slot: BENCH_MADE, item: made.item, one: false, left: b, age: 0u64 })
+    }
+}
+
+/// The screen of an Assembler.
+pub fn draw_assembler(mut live: Live) needs { marrow.Ui } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else {
+        live.want_close = true
+        return
+    }
+    let .Some(b) = live.grid.crafts.bench_of.lookup(live.screen_pos) else {
+        live.want_close = true
+        return
+    }
+    let (ox, oy): (f32, f32) = ui_slim(th, "bloodnet.assembler", Kind.Workcell.label(), ASM_H)
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.close", "Done", true, marrow.rect(ox + GAME_W - 46.0f32, oy + 3.0f32, 38.0f32, 13.0f32)) {
+        live.want_close = true
+    }
+    let x: f32 = ox + GAME_SLOTS
+    draw_squares(mut live, b, x + CELL, oy + 20.0f32)
+    draw_bench_slots(mut live, b, x + 7.0f32 * CELL, oy + 20.0f32)
+    let online: bool = live.grid.graph.online(node)
+    ui_bar(marrow.rect(x + 81.0f32, oy + 63.0f32, 36.0f32, 3.0f32), live.grid.crafts.benches[b].work, live.grid.graph.nodes[node].bench_ticks(live.grid.graph.tuning), UI_ACCENT)
+    let _: f32 = ui_paragraph("bloodnet.assembler.doing", live.grid.bench_text(node, b, live.names), x, oy + 80.0f32, LIST_W, 3u64, if online { UI_TEXT } else { UI_BAD })
+    draw_side_cards(mut live, node, ox, oy)
+    let (slot, act): (i32, marrow.SlotAction) = live.draw_bag(th, x, oy + 113.0f32)
+    if slot < 0i32 || !(act is .PickupAll | .PickupHalf | .QuickMove) || slot.to_u64() >= live.inv.len() || live.inv[slot.to_u64()].count == 0u64 {
+        return
+    }
+    if !live.offer_cards(node, slot.to_u64(), act is .PickupHalf) {
+        live.actions.push(UiAction { kind: ACT_BENCH_IN, slot: slot.to_u64(), item: live.inv[slot.to_u64()].item, one: act is .PickupHalf, left: b, age: 0u64 })
+    }
+}

@@ -1,0 +1,9 @@
+{
+  "model": {
+    "type": "marrow:retextured",
+    "model": "bloodnet:item/facade",
+    "tint_slots": {
+      "side": 0
+    }
+  }
+}

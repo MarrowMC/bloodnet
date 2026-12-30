@@ -1,0 +1,20 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "IGI",
+    "FLF",
+    "ICI"
+  ],
+  "key": {
+    "I": "minecraft:iron_ingot",
+    "G": "minecraft:glowstone_dust",
+    "F": "bloodnet:filament",
+    "L": "bloodnet:circuit_memory",
+    "C": "minecraft:chest"
+  },
+  "result": {
+    "id": "bloodnet:cell_workbench",
+    "count": 1
+  }
+}

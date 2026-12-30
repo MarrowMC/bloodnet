@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "CCC",
+    "CNC",
+    "CCC"
+  ],
+  "key": {
+    "C": "bloodnet:dense_cell",
+    "N": "minecraft:nether_star"
+  },
+  "result": {
+    "id": "bloodnet:core_cell",
+    "count": 1
+  }
+}

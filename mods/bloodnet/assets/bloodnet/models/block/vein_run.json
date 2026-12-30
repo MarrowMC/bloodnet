@@ -1,0 +1,59 @@
+{
+  "parent": "minecraft:block/block",
+  "textures": {
+    "skin": "bloodnet:block/vein",
+    "particle": "bloodnet:block/vein"
+  },
+  "elements": [
+    {
+      "from": [
+        5.5,
+        5.5,
+        5.5
+      ],
+      "to": [
+        10.5,
+        10.5,
+        10.5
+      ],
+      "faces": {
+        "west": {
+          "uv": [
+            3.25,
+            5.25,
+            5.75,
+            7.75
+          ],
+          "texture": "#skin"
+        },
+        "east": {
+          "uv": [
+            3.25,
+            5.25,
+            5.75,
+            7.75
+          ],
+          "texture": "#skin"
+        },
+        "up": {
+          "uv": [
+            6.25,
+            5.25,
+            8.75,
+            7.75
+          ],
+          "texture": "#skin"
+        },
+        "down": {
+          "uv": [
+            6.25,
+            5.25,
+            8.75,
+            7.75
+          ],
+          "texture": "#skin"
+        }
+      }
+    }
+  ]
+}

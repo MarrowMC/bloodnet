@@ -1,0 +1,194 @@
+namespace bloodnet
+
+priv fn r_pos(x: i32) -> Pos {
+    Pos.at(0i32, x, 64i32, 0i32)
+}
+
+priv fn r_ware(kind: Kind) -> Ware {
+    Ware { kind, tint: TINT_PLAIN }
+}
+
+/// Any state of a block of ours that no part of the tests cares about.
+priv fn r_state(live: Live) -> u32 {
+    live.shapes.first
+}
+
+/// A world with a row of cables from x = 0 to 4, all of them in the world too.
+priv fn r_live(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Live {
+    let live: Live = live_fresh()
+    live.shapes = Shapes.new()
+    live.grid = Grid.unmetered()
+    live.grid.begin_tick()
+    for x in 0i32..5i32 {
+        assert r_put(s, mut live, r_pos(x), Kind.Capillary)
+    }
+    live
+}
+
+/// A block that a player places.
+priv fn r_put(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut live: Live, pos: Pos, kind: Kind) -> bool {
+    let state: u32 = r_state(live)
+    provide { marrow.SimHost(s) } {
+        marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, state)
+        live.hear_block(true, pos, r_ware(kind))
+    }
+}
+
+/// `/setblock pos new` where `old` is: the game speaks of the new one first.
+priv fn r_setblock(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut live: Live, pos: Pos, old: Ware, new: Ware) {
+    let state: u32 = r_state(live)
+    let came: bool = provide { marrow.SimHost(s) } {
+        marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, state)
+        let came: bool = live.hear_block(false, pos, new)
+        if old != new {
+            live.hear_gone(pos, .Some(old), false)
+        }
+        came
+    }
+    assert came
+}
+
+priv fn r_ticks(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut live: Live, ticks: u64) {
+    for _ in 0u64..ticks {
+        live.grid.begin_tick()
+        live.replaced.begin_tick()
+        let left: u64 = provide { marrow.SimHost(s) } {
+            live.seek_missing()
+            live.replaced.left
+        }
+        assert left == 0u64
+    }
+}
+
+priv fn r_node(live: Live, x: i32) -> u64 {
+    live.grid.graph.find(r_pos(x)) ?? NONE
+}
+
+priv fn r_dropped(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
+        st.dropped_items.len()
+    })
+}
+
+test "a block that a command puts in the place of another is known, and the old one is gone" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let live: Live = r_live(s)
+    let coal: u64 = marrow.channel_hash("minecraft:coal")
+    // A Drive with a filled cell in the row, then a cable where it is.
+    r_setblock(s, mut live, r_pos(2i32), r_ware(Kind.Capillary), r_ware(Kind.Drive))
+    assert live.grid.graph.nodes.len() == 5u64 && live.grid.graph.nodes[r_node(live, 2i32)].kind == Kind.Drive
+    let id: u64 = live.grid.new_cell(0u8, Stuff.Items)
+    assert live.grid.slot_put(r_node(live, 2i32), 0u64, id) == id
+    let state: u64 = live.grid.state_at(r_pos(0i32)) ?? NONE
+    assert live.grid.store(state, coal, 30u64).stored == 30u64
+    r_setblock(s, mut live, r_pos(2i32), r_ware(Kind.Drive), r_ware(Kind.Capillary))
+    let at: u64 = r_node(live, 2i32)
+    assert live.grid.graph.nodes.len() == 5u64 && live.grid.graph.nodes[at].kind == Kind.Capillary
+    // It joins the two halves of the row again, and the cell lies there with what is in it.
+    assert live.grid.graph.nodes[r_node(live, 0i32)].net == live.grid.graph.nodes[r_node(live, 4i32)].net
+    assert live.grid.states[live.grid.state_at(r_pos(0i32)) ?? NONE].ledger.count(coal) == 0u64
+    assert r_dropped(s) == 1u64 && live.grid.cells[live.grid.cell_of.lookup(id) ?? NONE].count(coal) == 30u64
+    // Another colour of the same cable, and back.
+    let red: Ware = Ware { kind: Kind.Capillary, tint: 1u8 }
+    r_setblock(s, mut live, r_pos(2i32), r_ware(Kind.Capillary), red)
+    assert live.grid.graph.nodes[r_node(live, 2i32)].tint == 1u8
+    r_setblock(s, mut live, r_pos(2i32), red, r_ware(Kind.Capillary))
+    assert live.grid.graph.nodes[r_node(live, 2i32)].tint == TINT_PLAIN && live.grid.graph.nodes.len() == 5u64
+    // One that goes away again in the same tick is gone.
+    r_setblock(s, mut live, r_pos(2i32), r_ware(Kind.Capillary), r_ware(Kind.Heart))
+    let _: bool = provide { marrow.SimHost(s) } { live.hear_gone(r_pos(2i32), .Some(r_ware(Kind.Heart)), false); true }
+    assert r_node(live, 2i32) == NONE && live.grid.graph.nodes.len() == 4u64
+}
+
+test "a Drive that is copied over a Drive starts empty, and a Generator leaves its fuel" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let live: Live = r_live(s)
+    assert r_put(s, mut live, r_pos(5i32), Kind.Drive) && r_put(s, mut live, r_pos(6i32), Kind.Burner)
+    let id: u64 = live.grid.new_cell(0u8, Stuff.Items)
+    assert live.grid.slot_put(r_node(live, 5i32), 0u64, id) == id
+    r_setblock(s, mut live, r_pos(5i32), r_ware(Kind.Drive), r_ware(Kind.Drive))
+    assert live.grid.graph.nodes[r_node(live, 5i32)].slots[0u64] == 0u64 && r_dropped(s) == 1u64
+    let coal: u64 = marrow.channel_hash("minecraft:coal")
+    live.grid.graph.nodes[r_node(live, 6i32)].fuel_item = coal
+    live.grid.graph.nodes[r_node(live, 6i32)].fuel_count = 20u64
+    r_setblock(s, mut live, r_pos(6i32), r_ware(Kind.Burner), r_ware(Kind.Heart))
+    assert live.grid.graph.nodes[r_node(live, 6i32)].kind == Kind.Heart && r_dropped(s) == 2u64
+}
+
+test "a cable with parts goes with all of them when a command replaces it" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let live: Live = r_live(s)
+    let pos: Pos = r_pos(2i32)
+    assert live.grid.place(pos.on(FACE_UP), Kind.Intake) && live.grid.place(pos.on(FACE_DOWN), Kind.Console)
+    live.touched.push(pos)
+    let came: bool = provide { marrow.SimHost(s) } {
+        live.run_shapes()
+        // What bloodnet writes itself is no news.
+        let own: bool = live.hear_block(false, r_pos(1i32), r_ware(Kind.Capillary))
+        assert !own
+        marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, live.shapes.first)
+        live.replaced.begin_tick()
+        let came: bool = live.hear_block(false, pos, r_ware(Kind.Drive))
+        // The old one is a stand-in, which is no item of ours.
+        live.hear_gone(pos, .None, false)
+        came
+    }
+    assert came && live.grid.graph.nodes.len() == 5u64 && live.grid.graph.nodes[r_node(live, 2i32)].kind == Kind.Drive
+    assert live.drops.len() == 3u64
+}
+
+test "blocks that a command took away without a word are missed" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let live: Live = r_live(s)
+    assert r_put(s, mut live, r_pos(5i32), Kind.Drive)
+    let id: u64 = live.grid.new_cell(0u8, Stuff.Items)
+    assert live.grid.slot_put(r_node(live, 5i32), 0u64, id) == id
+    // `/clone ... move` of the Drive to a place above it.
+    let up: Pos = r_pos(5i32).step(FACE_UP)
+    let state: u32 = r_state(live)
+    let came: bool = provide { marrow.SimHost(s) } {
+        marrow.WorldWrite.set_block(0i32, 5i32, 64i32, 0i32, 0u32)
+        marrow.WorldWrite.set_block(up.dim, up.x, up.y, up.z, state)
+        live.hear_block(false, up, r_ware(Kind.Drive))
+    }
+    assert came && live.grid.graph.nodes.len() == 7u64
+    r_ticks(s, mut live, 3u64)
+    assert live.grid.graph.nodes.len() == 7u64 && r_dropped(s) == 0u64
+    r_ticks(s, mut live, 5u64)
+    assert live.grid.graph.nodes.len() == 6u64 && r_node(live, 5i32) == NONE && r_dropped(s) == 1u64
+    assert live.grid.graph.nodes[live.grid.graph.find(up) ?? NONE].slots[0u64] == 0u64
+}
+
+test "a stand-in that a command copies over a Drive becomes a cable, and bloodnet's own stays as it is" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = sim_world()
+    defer marrow.sim_close(move s)
+    let live: Live = r_live(s)
+    let dressed: Pos = r_pos(2i32)
+    assert live.grid.place(dressed.on(FACE_UP), Kind.Intake) && r_put(s, mut live, r_pos(5i32), Kind.Drive)
+    let id: u64 = live.grid.new_cell(0u8, Stuff.Items)
+    assert live.grid.slot_put(r_node(live, 5i32), 0u64, id) == id
+    live.touched.push(dressed)
+    provide { marrow.SimHost(s) } {
+        live.run_shapes()
+        live.hear_stand_in(dressed)
+        live.hear_gone(dressed, .Some(r_ware(Kind.Capillary)), false)
+    }
+    assert live.grid.graph.index.contains(dressed.on(FACE_UP)) && live.grid.graph.nodes.len() == 7u64
+    // `/clone` of that cable to where the Drive is.
+    let state: u32 = live.shapes.covered + 2u32
+    r_ticks(s, mut live, 1u64)
+    provide { marrow.SimHost(s) } {
+        live.hear_stand_in(r_pos(5i32))
+        live.hear_gone(r_pos(5i32), .Some(r_ware(Kind.Drive)), false)
+        marrow.WorldWrite.set_block(0i32, 5i32, 64i32, 0i32, state)
+    }
+    assert r_node(live, 5i32) == NONE && r_dropped(s) == 1u64
+    r_ticks(s, mut live, 6u64)
+    let at: u64 = r_node(live, 5i32)
+    assert at != NONE && live.grid.graph.nodes[at].kind == Kind.Capillary && live.grid.graph.nodes[at].parts == 0u8
+    assert live.grid.graph.nodes.len() == 7u64
+}

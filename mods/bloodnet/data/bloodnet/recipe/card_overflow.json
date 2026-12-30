@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "GRG",
+    "ILI"
+  ],
+  "key": {
+    "G": "minecraft:gold_nugget",
+    "R": "minecraft:lava_bucket",
+    "I": "minecraft:iron_ingot",
+    "L": "bloodnet:circuit_routing"
+  },
+  "result": {
+    "id": "bloodnet:card_overflow",
+    "count": 1
+  }
+}

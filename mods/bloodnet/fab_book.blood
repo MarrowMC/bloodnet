@@ -1,0 +1,504 @@
+namespace bloodnet
+
+// What can be made in a line and with a Mask Writer. All of it comes from recipe files, bloodnet's own
+// circuits too, so any mod or data pack can add masks, wafers and circuits. README.md has the kinds of
+// file field by field, fab_files.blood finds them, and here they are understood.
+//
+// A file counts as a whole or not at all: one with anything in it that is not understood is left out, and the
+// log says why.
+
+/// One thing a Mask Writer makes: a mask, or a set of optics.
+@derive(Copy)
+pub struct FabMask {
+    /// The hash of its design, as the layers of a circuit name it: `bloodnet:logic`. 0 for optics.
+    pub design: u64
+    /// Its item, and the blank it is written on.
+    pub mask: u64
+    pub blank: u64
+    /// What a layer with it takes besides metal and Etchant. 0 for optics.
+    pub lays: u64
+    /// What the Mask Writer uses up for it besides the blank. An unused place has the count 0.
+    pub costs: [Stack; 2]
+    /// 0 for a mask. For a set of optics, its number.
+    pub fits: u8
+}
+
+/// The costs of a mask that takes nothing but its blank.
+pub fn no_costs() -> [Stack; 2] {
+    [Stack { item: 0u64, count: 0u64 }, Stack { item: 0u64, count: 0u64 }]
+}
+
+/// How many of `item` it costs.
+pub fn FabMask.cost_of(m: FabMask, item: u64) -> u64 {
+    for c in m.costs {
+        if c.count > 0u64 && c.item == item {
+            return c.count
+        }
+    }
+    0u64
+}
+
+/// One circuit.
+pub struct FabRecipe {
+    /// The wafer it is made on.
+    pub wafer: u64
+    /// The least optics that will do.
+    pub optics: u8
+    /// The metal of every layer.
+    pub metal: u64
+    /// The designs of its layers, the lowest first.
+    pub layers: Vec<u64>
+    /// The die, and how many one wafer gives with those optics. Each better set doubles that.
+    pub gives: Stack
+}
+
+/// Every mask and circuit there is.
+pub struct FabBook {
+    /// False until the files were read, up to a second after a world was loaded.
+    pub ready: bool
+    /// How often the game had read its data packs by then.
+    pub revision: u64
+    /// True when there was nothing to read at the last try.
+    pub missing: bool
+    pub masks: Vec<FabMask>
+    pub recipes: Vec<FabRecipe>
+    /// The liquid that every layer takes one of.
+    pub etchant: u64
+}
+
+/// Nothing yet.
+pub fn FabBook.new() -> FabBook {
+    FabBook { ready: false, revision: 0u64, missing: false, masks: Vec.new<FabMask>(), recipes: Vec.new<FabRecipe>(), etchant: id_of("etchant") }
+}
+
+/// Most dies out of one wafer with the least optics that will do.
+priv const DIES_MAX: u64 = 8u64
+/// Fields that say when a recipe counts. Marrow looks at them while it builds a pack, but not in a data pack, and
+/// it knows nothing of others, such as `fabric:load_conditions`.
+priv const CHECKED_CONDITIONS: str = "marrow:conditions neoforge:conditions forge:conditions"
+
+/// A file of a mask, of optics or of a circuit that makes sense by itself.
+priv struct FabEntry {
+    /// The hash of the file's name, whether a mod has it, and how messages call the file.
+    pub id: u64
+    pub of_mod: bool
+    pub called: str
+    /// The item it gives: a mask, optics or a die.
+    pub gives: str
+    /// The designs in it: that of the mask, or those of the layers. None for optics.
+    pub designs: Vec<str>
+    /// One of the two. Optics are a kind of mask here, as the Mask Writer makes them too.
+    pub mask: Option<FabMask>
+    pub circuit: Option<FabRecipe>
+}
+
+/// The name of an item or a design in full. Like everywhere in data packs, one without a namespace is the game's
+/// own. Nothing when it is no name at all.
+priv fn full_name(name: str) -> Option<str> {
+    let parts: Vec<str> = name.split(":")
+    if parts.len() > 2u64 {
+        return .None
+    }
+    for i in 0u64..parts.len() {
+        let path: bool = i + 1u64 == parts.len()
+        for c in std.bytes.of_str(parts[i]) {
+            if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || (path && c == '/')) {
+                return .None
+            }
+        }
+        if parts[i].is_empty() {
+            return .None
+        }
+    }
+    .Some(if parts.len() == 2u64 { name.clone() } else { "minecraft:${name}" })
+}
+
+/// The text in the field `key`, or why there is none.
+priv fn text_in(root: std.json.Cursor, key: str) -> Result<str, str> {
+    let got: Option<std.json.Cursor> = try { root.get_field(key)? } catch { std.json.Bad { .. } => .None }
+    let .Some(v) = got else { return .Err("it has no \"${key}\"") }
+    let text: str = try { v.as_str()? } catch { std.json.Bad { .. } => return .Err("its \"${key}\" is not a text") }
+    .Ok(text)
+}
+
+/// The name in the field `key`, in full.
+priv fn name_in(root: std.json.Cursor, key: str) -> Result<str, str> {
+    let text: str = text_in(root, key)?
+    match full_name(text) {
+        .Some(name) => .Ok(name),
+        .None => .Err("its \"${key}\" is not a name: ${text}"),
+    }
+}
+
+/// `name`, if there is such an item. `items` are the hashes of all there are, or empty when that is not known.
+priv fn real_item(name: str, items: Set<u64>) -> Result<u64, str> {
+    let item: u64 = marrow.channel_hash(name)
+    if items.len() == 0u64 || items.contains(item) { .Ok(item) } else { .Err("there is no item ${name}") }
+}
+
+/// The item in the field `key`.
+priv fn item_in(root: std.json.Cursor, key: str, items: Set<u64>) -> Result<u64, str> {
+    real_item(name_in(root, key)?, items)
+}
+
+/// The item and the number in `c`: `{"id": "addon:clock", "count": 2}`, up to `most_of`. The number is 1 when there is
+/// none.
+priv fn stack_in(c: std.json.Cursor, most_of: u64, items: Set<u64>) -> Result<(str, Stack), str> {
+    if !(kind_in(c) is .Some(.Object)) {
+        return .Err("it is not an object with an \"id\"")
+    }
+    if stray_field(c, ["id", "count"]) is .Some(key) {
+        return .Err("it has a field that means nothing here: \"${key}\"")
+    }
+    let name: str = name_in(c, "id")?
+    let item: u64 = real_item(name, items)?
+    let number: Option<std.json.Cursor> = try { c.get_field("count")? } catch { std.json.Bad { .. } => .None }
+    let count: u64 = 1u64
+    if number is .Some(n) {
+        count = try { n.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+    }
+    if count == 0u64 || count > most_of {
+        return .Err(if most_of == 1u64 { "its \"count\" can only be 1" } else { "its \"count\" is not a number from 1 to ${most_of}" })
+    }
+    .Ok((name, Stack { item, count }))
+}
+
+/// The item and the number in "result".
+priv fn result_in(root: std.json.Cursor, most_of: u64, items: Set<u64>) -> Result<(str, Stack), str> {
+    let got: Option<std.json.Cursor> = try { root.get_field("result")? } catch { std.json.Bad { .. } => .None }
+    let .Some(r) = got else { return .Err("it has no \"result\"") }
+    match stack_in(r, most_of, items) {
+        .Ok(found) => .Ok(found.clone()),
+        .Err(why) => .Err("its \"result\" is wrong: ${why}"),
+    }
+}
+
+/// What kind of thing `c` is.
+priv fn kind_in(c: std.json.Cursor) -> Option<std.json.Kind> {
+    try { .Some(c.kind()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// The first field of `c` that is not in `known`. One that starts with `_` is a remark.
+priv fn stray_field(c: std.json.Cursor, known: Vec<str>) -> Option<str> {
+    let it: std.json.Cursor = c
+    loop {
+        let next: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => .None }
+        let .Some(f) = next else { return .None }
+        let key: str = try { f.key_str()? } catch { std.json.Bad { .. } => "?" }
+        if !known.contains(key) && !key.starts_with("_") {
+            return .Some(key)
+        }
+    }
+}
+
+/// The names of the designs in "layers", the lowest first.
+priv fn layers_in(root: std.json.Cursor) -> Result<Vec<str>, str> {
+    let got: Option<std.json.Cursor> = try { root.get_field("layers")? } catch { std.json.Bad { .. } => .None }
+    let .Some(it) = got else { return .Err("it has no \"layers\"") }
+    let out: Vec<str> = Vec.new<str>()
+    if !(kind_in(it) is .Some(.Array)) {
+        return .Err("its \"layers\" is not a list")
+    }
+    loop {
+        let next: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(v) = next else { break }
+        let text: str = try { v.as_str()? } catch { std.json.Bad { .. } => return .Err("one of its \"layers\" is not a text") }
+        let .Some(name) = full_name(text) else { return .Err("one of its \"layers\" is not a name: ${text}") }
+        out.push(name)
+    }
+    if out.is_empty() || out.len() > FAB_LAYERS {
+        return .Err("it has ${out.len()} layers, and 1 to ${FAB_LAYERS} are possible")
+    }
+    .Ok(out)
+}
+
+/// The items in "costs" and how many of each, or none without that field. `blank` is what is written on: a Mask Writer
+/// could not tell one of those from a price.
+priv fn costs_in(root: std.json.Cursor, blank: u64, items: Set<u64>) -> Result<[Stack; 2], str> {
+    let out: [Stack; 2] = no_costs()
+    let got: Option<std.json.Cursor> = try { root.get_field("costs")? } catch { std.json.Bad { .. } => .None }
+    let .Some(it) = got else { return .Ok(out) }
+    if !(kind_in(it) is .Some(.Array)) {
+        return .Err("its \"costs\" is not a list")
+    }
+    let n: u64 = 0u64
+    loop {
+        let next: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(c) = next else { break }
+        if n >= MASK_COSTS {
+            return .Err("its \"costs\" has more than ${MASK_COSTS} items")
+        }
+        let (name, st): (str, Stack) = match stack_in(c, DESK_PARTS, items) {
+            .Ok(found) => found.clone(),
+            .Err(why) => return .Err("one of its \"costs\" is wrong: ${why}"),
+        }
+        if st.item == blank || (n > 0u64 && out[0u64].item == st.item) {
+            return .Err(if st.item == blank { "its \"costs\" has the item of its \"blank\", ${name}" } else { "its \"costs\" has ${name} twice" })
+        }
+        out[n] = st
+        n = n + 1u64
+    }
+    .Ok(out)
+}
+
+/// The number of the optics called `name`.
+priv fn optics_called(name: str) -> Option<u8> {
+    let names: Vec<str> = ["contact", "projection", "deep_uv", "extreme_uv"]
+    for i in 0u8..4u8 {
+        if names[i.to_u64()] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// True for a text that is one whole JSON object.
+priv fn is_object(text: [u8]) -> bool {
+    let it: std.json.Cursor = std.json.Cursor.new(text)
+    if !(kind_in(it) is .Some(.Object)) {
+        return false
+    }
+    try {
+        it.skip_value()?
+        it.at_end()
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// How messages call the file `f`: by its name, or else by what it gives.
+priv fn FabFile.called(f: FabFile) -> str {
+    if !f.name.is_empty() {
+        return "the recipe ${f.name}"
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(f.text.view_of())
+    let result: Option<std.json.Cursor> = try { root.get_field("result")? } catch { std.json.Bad { .. } => .None }
+    if result is .Some(r) {
+        if name_in(r, "id") is .Ok(name) {
+            return "a recipe for ${name}"
+        }
+    }
+    let hash: std.bytes.Bytes = std.bytes.Bytes.new()
+    hash.push_hex(f.id, 16u64, .Lower)
+    "the recipe whose name has the hash ${std.text.from_utf8_lossy(hash.view_of())}"
+}
+
+/// What the file `f` says, or why it cannot be used. Nothing for a recipe that is not ours. Marrow has
+/// already seen that the conditions of one `of_mod` are met.
+priv fn FabFile.read(f: FabFile, of_mod: bool, items: Set<u64>) -> Result<Option<FabEntry>, str> {
+    let text: [u8] = f.text.view_of()
+    if !is_object(text) {
+        return .Err("it is not proper JSON")
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(text)
+    let made: str = text_in(root, "type")?
+    let known: Vec<str> = ["type", "result", "group", "category", "show_notification"]
+    if made == MASK_TYPE {
+        known.append_cloned(["design", "blank", "lays", "costs"])
+    } else if made == OPTICS_TYPE {
+        known.append_cloned(["optics", "blank", "costs"])
+    } else if made == CIRCUIT_TYPE {
+        known.append_cloned(["wafer", "metal", "optics", "layers"])
+    } else {
+        return .Ok(.None)
+    }
+    if of_mod {
+        known.append_cloned(CHECKED_CONDITIONS.split(" "))
+    }
+    if stray_field(root, known) is .Some(key) {
+        return .Err(if key.contains("conditions") { "nobody can say here whether its \"${key}\" are met" } else { "it has a field that means nothing here: \"${key}\"" })
+    }
+    if made == MASK_TYPE {
+        let design: str = name_in(root, "design")?
+        let blank: u64 = item_in(root, "blank", items)?
+        let lays: u64 = item_in(root, "lays", items)?
+        let (gives, st): (str, Stack) = result_in(root, 1u64, items)?
+        if optics_tier(st.item) != 0u8 {
+            return .Err("${gives} is not a mask but a set of optics, and those have the type ${OPTICS_TYPE}")
+        }
+        let mask: FabMask = FabMask { design: marrow.channel_hash(design), mask: st.item, blank, lays, costs: costs_in(root, blank, items)?, fits: 0u8 }
+        return .Ok(.Some(FabEntry { id: f.id, of_mod, called: f.called(), gives: move gives, designs: [design], mask: .Some(mask), circuit: .None }))
+    }
+    if made == OPTICS_TYPE {
+        let fine: str = text_in(root, "optics")?
+        // Which item each set of optics is does not come from here, so the file can only change what it costs.
+        let .Some(tier) = optics_called(fine) else { return .Err("there are no optics called ${fine}") }
+        if tier == 0u8 {
+            return .Err("every line has the optics ${fine} from the start")
+        }
+        if optics_item(tier) == 0u64 {
+            return .Err("the optics ${fine} are not in the game yet")
+        }
+        let blank: u64 = item_in(root, "blank", items)?
+        let (gives, st): (str, Stack) = result_in(root, 1u64, items)?
+        if optics_item(tier) != st.item {
+            return .Err("${gives} is not the item of the optics ${fine}")
+        }
+        let set: FabMask = FabMask { design: 0u64, mask: st.item, blank, lays: 0u64, costs: costs_in(root, blank, items)?, fits: tier }
+        return .Ok(.Some(FabEntry { id: f.id, of_mod, called: f.called(), gives: move gives, designs: Vec.new<str>(), mask: .Some(set), circuit: .None }))
+    }
+    let wafer: u64 = item_in(root, "wafer", items)?
+    let metal: u64 = item_in(root, "metal", items)?
+    let fine: str = text_in(root, "optics")?
+    let .Some(optics) = optics_called(fine) else { return .Err("there are no optics called ${fine}") }
+    let designs: Vec<str> = layers_in(root)?
+    let (gives, st): (str, Stack) = result_in(root, DIES_MAX, items)?
+    let circuit: FabRecipe = FabRecipe { wafer, optics, metal, layers: [marrow.channel_hash(d) for d in designs], gives: st }
+    .Ok(.Some(FabEntry { id: f.id, of_mod, called: f.called(), gives: move gives, designs: move designs, mask: .None, circuit: .Some(move circuit) }))
+}
+
+/// Why the mask in `e` cannot join those in the book.
+priv fn FabBook.against_mask(b: FabBook, e: FabEntry, m: FabMask) -> Option<str> {
+    if m.fits == 0u8 && b.mask_of(m.design) is .Some(_) {
+        return .Some("another mask has the design ${e.designs[0u64]} already")
+    }
+    for other in b.masks {
+        if other.mask == m.mask {
+            return .Some(if m.fits == 0u8 { "${e.gives} is the mask of another design already" } else { "another recipe gives ${e.gives} already" })
+        }
+    }
+    .None
+}
+
+/// Why the circuit in `e` cannot join those in the book, which has all masks.
+priv fn FabBook.against_circuit(b: FabBook, e: FabEntry, r: FabRecipe) -> Option<str> {
+    if b.recipe_of(r.gives.item) is .Some(_) {
+        return .Some("another recipe gives ${e.gives} already")
+    }
+    let masks: Set<u64> = Set.new<u64>()
+    for i in 0u64..r.layers.len() {
+        if b.mask_of(r.layers[i]) is .None {
+            return .Some("there is no mask with the design ${e.designs[i]}")
+        }
+        let _: bool = masks.insert(r.layers[i])
+    }
+    if masks.len() > FAB_MASKS { .Some("it takes ${masks.len()} different masks, and a line holds ${FAB_MASKS}") } else { .None }
+}
+
+/// The book out of the files of the mods and of the data packs. `items` are the hashes of all items there are, or
+/// empty when that is not known. `skipped` gets a line for every file that was left out.
+///
+/// The order is that of the names of what comes out, so it is the same every time. Where two files are about the
+/// same thing, the one of a mod counts: a data pack that wants to change it uses the name of the mod's file.
+pub fn FabBook.of(mods: Vec<FabFile>, packs: Vec<FabFile>, items: Set<u64>, mut skipped: Vec<str>) -> FabBook {
+    let in_mods: Set<u64> = Set.new<u64>()
+    for f in mods {
+        let _: bool = in_mods.insert(f.id)
+    }
+    let in_packs: Set<u64> = Set.new<u64>()
+    for f in packs {
+        let _: bool = in_packs.insert(f.id)
+    }
+    let entries: Vec<FabEntry> = Vec.new<FabEntry>()
+    for from_pack in [false, true] {
+        for f in if from_pack { packs } else { mods } {
+            // One in a data pack stands in for one of the same name in a mod. Most often it is that very file.
+            if !from_pack && in_packs.contains(f.id) {
+                continue
+            }
+            match f.read(!from_pack || (in_mods.contains(f.id) && !f.over), items) {
+                .Ok(.Some(e)) => entries.push(e.clone()),
+                .Ok(.None) => {}
+                .Err(why) => skipped.push("left out ${f.called()}: ${why}"),
+            }
+        }
+    }
+    entries.sort_by { (a: FabEntry, b: FabEntry) -> std.Ordering =>
+        if a.gives != b.gives { a.gives.cmp(b.gives) } else if a.of_mod != b.of_mod { b.of_mod.cmp(a.of_mod) } else { a.id.cmp(b.id) }
+    }
+    let book: FabBook = FabBook.new()
+    for e in entries {
+        if e.mask is .Some(m) {
+            match book.against_mask(e, m) {
+                .Some(why) => skipped.push("left out ${e.called}: ${why}"),
+                .None => book.masks.push(m),
+            }
+        }
+    }
+    for e in entries {
+        if e.circuit is .Some(r) {
+            match book.against_circuit(e, r) {
+                .Some(why) => skipped.push("left out ${e.called}: ${why}"),
+                .None => book.recipes.push(r.clone()),
+            }
+        }
+    }
+    book.ready = true
+    book
+}
+
+/// The mask of the design `design`.
+pub fn FabBook.mask_of(b: FabBook, design: u64) -> Option<FabMask> {
+    for m in b.masks {
+        if m.fits == 0u8 && m.design == design {
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+/// The place in `recipes` of the circuit with the die `die`.
+pub fn FabBook.recipe_of(b: FabBook, die: u64) -> Option<u64> {
+    for i in 0u64..b.recipes.len() {
+        if b.recipes[i].gives.item == die {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Everything one wafer takes, the wafer included.
+pub fn FabBook.takes(b: FabBook, i: u64) -> Vec<Stack> {
+    let out: Vec<Stack> = [Stack { item: b.recipes[i].wafer, count: 1u64 }]
+    for design in b.recipes[i].layers {
+        add_to(mut out, b.recipes[i].metal, 1u64)
+        add_to(mut out, b.etchant, 1u64)
+        if b.mask_of(design) is .Some(m) {
+            add_to(mut out, m.lays, 1u64)
+        }
+    }
+    out
+}
+
+/// How many dies one wafer gives with the optics `optics`; 0 when they are not good enough.
+pub fn FabRecipe.yields(r: FabRecipe, optics: u8) -> u64 {
+    if optics < r.optics { 0u64 } else { r.gives.count << (optics - r.optics).to_u64() }
+}
+
+/// A small book for tests, with the hashes that the game's own items have: the six Contact circuits, and
+/// one with three layers that needs Deep UV.
+pub fn FabBook.sample() -> FabBook {
+    let b: FabBook = FabBook.new()
+    b.ready = true
+    for (name, lays) in [("logic", "redstone"), ("memory", "quartz"), ("routing", "iron_ingot"), ("interface", "glowstone_dust"), ("power", "coal"), ("sensor", "amethyst_shard")] {
+        b.masks.push(FabMask { design: id_of(name), mask: id_of("mask_${name}"), blank: id_of("blank_mask"), lays: marrow.channel_hash("minecraft:${lays}"), costs: no_costs(), fits: 0u8 })
+        b.recipes.push(FabRecipe {
+            wafer: id_of("silicon_wafer"), optics: 0u8, metal: marrow.channel_hash("minecraft:copper_ingot"), layers: [id_of(name)]
+            gives: Stack { item: id_of("die_${name}"), count: 2u64 }
+        })
+    }
+    b.recipes.push(FabRecipe {
+        wafer: id_of("silicon_wafer"), optics: 2u8, metal: marrow.channel_hash("minecraft:gold_ingot"), layers: [id_of("memory"), id_of("memory"), id_of("routing")]
+        gives: Stack { item: id_of("die_memory_array"), count: 2u64 }
+    })
+    b
+}
+
+/// The small book with what masks cost, a mask that is for Projection only, those optics, and a circuit of two layers
+/// for them, on a wafer of its own.
+pub fn FabBook.sample_tiers() -> FabBook {
+    let b: FabBook = FabBook.sample()
+    b.masks[1u64].costs = [Stack { item: id_of("lattice"), count: 8u64 }, Stack { item: 0u64, count: 0u64 }]
+    b.masks[2u64].costs = [Stack { item: id_of("circuit_memory"), count: 8u64 }, Stack { item: id_of("circuit_power"), count: 8u64 }]
+    b.masks.push(FabMask {
+        design: id_of("radio"), mask: id_of("mask_radio"), blank: id_of("blank_mask"), lays: marrow.channel_hash("minecraft:ender_pearl")
+        costs: [Stack { item: id_of("circuit_power"), count: 8u64 }, Stack { item: id_of("circuit_sensor"), count: 8u64 }], fits: 0u8
+    })
+    b.masks.push(FabMask {
+        design: 0u64, mask: optics_item(1u8), blank: marrow.channel_hash("minecraft:gold_block"), lays: 0u64
+        costs: [Stack { item: id_of("lattice"), count: 16u64 }, Stack { item: id_of("circuit_sensor"), count: 16u64 }], fits: 1u8
+    })
+    b.recipes.push(FabRecipe {
+        wafer: id_of("quartz_wafer"), optics: 1u8, metal: marrow.channel_hash("minecraft:gold_ingot"), layers: [id_of("radio"), id_of("power")]
+        gives: Stack { item: id_of("die_radio"), count: 2u64 }
+    })
+    b
+}

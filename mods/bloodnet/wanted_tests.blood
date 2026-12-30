@@ -1,0 +1,77 @@
+namespace bloodnet
+
+priv const WT_ME: (u64, u64) = (7u64, 8u64)
+priv const WT_YOU: (u64, u64) = (7u64, 9u64)
+
+/// A world with one CPU that makes `item` for `who`.
+priv fn wt_grid(who: (u64, u64), item: u64) -> Grid {
+    let g: Grid = Grid.unmetered()
+    assert g.place(Pos.at(0i32, 0i32, 64i32, 0i32), Kind.Memory1k)
+    g.crafts.cpus[0u64].busy = true
+    g.crafts.cpus[0u64].job = CraftJob { id: 1u64, item, amount: 64u64, owner: who, ..CraftJob.none() }
+    g
+}
+
+priv fn wt_shown(items: Vec<u64>) -> Vec<Shown> {
+    [Shown { item, count: 1u64, craft: true } for item in items]
+}
+
+test "what a player orders goes into their row, the oldest first and at most nine" {
+    let g: Grid = wt_grid(NOBODY, 1u64)
+    for item in 1u64..12u64 {
+        g.crafts.cpus[0u64].job.item = item
+        g.ordered_by(0u64, WT_ME, true)
+    }
+    assert g.wanted_by(WT_ME) == [3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64]
+    // Ordered once more, it moves to the end.
+    g.crafts.cpus[0u64].job.item = 4u64
+    g.ordered_by(0u64, WT_ME, true)
+    assert g.wanted_by(WT_ME) == [3u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 4u64]
+    // Another player, one who does not want the row, and a machine.
+    g.ordered_by(0u64, WT_YOU, false)
+    assert g.wanted_by(WT_YOU).is_empty() && g.crafts.cpus[0u64].job.owner == WT_YOU
+    g.ordered_by(0u64, NOBODY, true)
+    assert g.wanted.len() == 9u64
+}
+
+test "an item leaves the row with the Terminal that has shown it done" {
+    let g: Grid = wt_grid(WT_ME, 5u64)
+    g.ordered_by(0u64, WT_ME, true)
+    // Closed while the job runs: it stays.
+    assert !g.wanted_seen(WT_ME, wt_shown([5u64])) && g.wanted_by(WT_ME) == [5u64]
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    assert back.wanted == g.wanted
+    g.crafts.cpus[0u64].busy = false
+    // Done, but this Terminal did not show it.
+    assert !g.wanted_seen(WT_ME, wt_shown([6u64]))
+    assert !g.wanted_seen(WT_YOU, wt_shown([5u64]))
+    assert g.wanted_seen(WT_ME, wt_shown([5u64])) && g.wanted.is_empty()
+}
+
+test "the row shows what the network has or can make, whatever the filters say" {
+    let g: Grid = wt_grid(WT_ME, 5u64)
+    assert g.place(Pos.at(0i32, 1i32, 64i32, 0i32), Kind.Drive)
+    let drive: u64 = g.graph.find(Pos.at(0i32, 1i32, 64i32, 0i32)) ?? NONE
+    let cell: u64 = g.new_cell(1u8, Stuff.Items)
+    assert g.slot_put(drive, 0u64, cell) == cell
+    let state: u64 = g.state_at(Pos.at(0i32, 1i32, 64i32, 0i32)) ?? NONE
+    assert g.store(state, 6u64, 3u64).stored == 3u64
+    g.wanted = [Wanted { who: WT_ME, item: 5u64 }, Wanted { who: WT_ME, item: 6u64 }, Wanted { who: WT_ME, item: 9u64 }]
+    // Nothing of 5 is there yet, but it is on its way; nobody has or makes a 9.
+    assert g.list_wanted(state, WT_ME) == [Shown { item: 5u64, count: 0u64, craft: false }, Shown { item: 6u64, count: 3u64, craft: false }]
+    assert g.list_wanted(state, WT_YOU).is_empty() && g.list_wanted(NONE, WT_ME).is_empty()
+}
+
+test "the end of a job is news for who ordered it" {
+    let g: Grid = wt_grid(WT_ME, 5u64)
+    g.crafts.cpus[0u64].job.done = 12u64
+    let .Some(back) = Grid.decode(g.encode()) else { assert false; return }
+    assert back.crafts.cpus[0u64].job.owner == WT_ME
+    back.cancel_job(0u64)
+    assert back.crafts.news == [News { who: WT_ME, item: 5u64, amount: 64u64, done: 12u64 }]
+    assert back.crafts.news[0u64].title() == "Crafting failed"
+    // A machine waits for no word.
+    g.crafts.cpus[0u64].job.owner = NOBODY
+    g.cancel_job(0u64)
+    assert g.crafts.news.is_empty()
+}

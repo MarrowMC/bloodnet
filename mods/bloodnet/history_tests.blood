@@ -1,0 +1,38 @@
+namespace bloodnet
+
+test "seconds gather into the samples of the longer graphs" {
+    let m: Meter = Meter.new()
+    let l: Ledger = Ledger.new()
+    for i in 0u64..60u64 {
+        m.note_in(5u64, 10u64, 10u64)
+        m.note_power(2000u64, 1000u64)
+        l.used = i
+        m.roll(l, i * 100u64)
+    }
+    assert m.line(Figure.ItemsIn, Reach.Minute).len() == 60u64
+    let ten: Vec<f32> = m.line(Figure.ItemsIn, Reach.TenMinutes)
+    assert ten.len() == 12u64
+    // Ten a second stays ten a second, however wide the sample is.
+    assert ten[0u64] == 10.0f32 && ten[11u64] == 10.0f32
+    let hour: Vec<f32> = m.line(Figure.Made, Reach.Hour)
+    assert hour.len() == 2u64 && hour[1u64] == 100.0f32
+    // A level is what it was when the sample closed.
+    let fill: Vec<f32> = m.line(Figure.Storage, Reach.TenMinutes)
+    assert fill[0u64] == 4.0f32 && fill[11u64] == 59.0f32
+    let energy: Vec<f32> = m.line(Figure.Energy, Reach.Hour)
+    assert energy[1u64] == 5900.0f32
+}
+
+test "the longer graphs drop their oldest sample when they are full" {
+    let m: Meter = Meter.new()
+    let l: Ledger = Ledger.new()
+    for i in 0u64..700u64 {
+        let n: u64 = if i < 100u64 { 7u64 } else { 1u64 }
+        m.note_in(5u64, n, n)
+        m.roll(l, 0u64)
+    }
+    let ten: Vec<f32> = m.line(Figure.ItemsIn, Reach.TenMinutes)
+    assert ten.len() == 120u64 && ten[0u64] == 1.0f32
+    assert m.line(Figure.ItemsIn, Reach.Hour).len() == 23u64
+    assert Reach.Hour.seconds() == 3600u64 && Reach.TenMinutes.seconds() == 600u64
+}

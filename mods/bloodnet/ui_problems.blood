@@ -1,0 +1,112 @@
+namespace bloodnet
+
+// The analyser's list of problems: the worst first, each with what it means and what to do.
+
+/// The same thing wrong with several blocks: the places of its findings in the list.
+pub fn Scan.sorts(s: Scan) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    for i in 0u64..s.findings.len() {
+        let f: Fault = s.findings[i].fault
+        let k: u64 = 0u64
+        while k < out.len() {
+            let g: Fault = s.findings[out[k][0u64]].fault
+            if g.kind == f.kind && g.block == f.block && g.value == f.value {
+                break
+            }
+            k = k + 1u64
+        }
+        if k == out.len() {
+            out.push(Vec.new<u64>())
+        }
+        out[k].push(i)
+    }
+    out
+}
+
+/// The widest an entry gets: longer lines are hard to read.
+priv const ENTRY_WIDE: f32 = 400.0f32
+
+/// The page.
+pub fn draw_problems(mut live: Live, r: marrow.Rect, m: Mouse) needs { marrow.Ui } {
+    let px: Pixels = live.analyser.pixels.clone()
+    let sm: f32 = px.small()
+    let big: f32 = px.large()
+    if live.scan.findings.is_empty() {
+        let mx: f32 = (r.x + r.w * 0.5f32).floor()
+        let my: f32 = (r.y + r.h * 0.5f32).floor() - 16.0f32
+        ink_sign(px, GLYPH_CHECK, mx - 8.0f32, my - 14.0f32, 16u64, LAY_FINE)
+        let head: str = "Everything works"
+        ink_text(head, mx - ink_width(head, big) * 0.5f32, my + 10.0f32, big, INK_TEXT)
+        let more: str = "Problems are listed here as soon as there are any."
+        ink_text(more, mx - ink_width(more, sm) * 0.5f32, my + 28.0f32, sm, INK_SOFT)
+        return
+    }
+    let sorts: Vec<Vec<u64>> = live.scan.sorts()
+    let row: f32 = ink_row(sm)
+    let wide: f32 = if r.w - AN_EDGE * 2.0f32 < ENTRY_WIDE { r.w - AN_EDGE * 2.0f32 } else { ENTRY_WIDE }
+    let left: f32 = (r.x + (r.w - wide) * 0.5f32).floor()
+    let text_w: f32 = wide - 36.0f32
+    // How many there are, and where to begin.
+    let n: u64 = live.scan.findings.len()
+    let count: str = "${n}"
+    ink_text(count, left, r.y + 9.0f32, big, live.scan.worst_color())
+    let after: f32 = left + ink_width(count, big) + 5.0f32
+    ink_text(if n == 1u64 { "problem" } else { "problems" }, after, r.y + 13.0f32, 1.0f32, INK_TEXT)
+    let hint: str = if sorts.len() > 1u64 { "The worst comes first. Click one to see it on the map." } else { "Click it to see it on the map." }
+    if after + 60.0f32 + ink_width(hint, sm) <= left + wide {
+        let _: f32 = ink_right(hint, left + wide, px.mid(r.y + 17.0f32), sm, INK_SOFT)
+    }
+    let list: marrow.Rect = marrow.rect(r.x, r.y + 28.0f32, r.w, r.h - 28.0f32)
+    let heights: Vec<f32> = Vec.new<f32>()
+    let total: f32 = 4.0f32
+    for g in sorts {
+        let f: Fault = live.scan.findings[g[0u64]].fault
+        let lines: u64 = ui_wrap(f.advice(), text_w / sm).len() + ui_wrap(f.reason(), text_w / sm).len() + 1u64
+        let h: f32 = 28.0f32 + lines.to_f32() * row
+        heights.push(h)
+        total = total + h
+    }
+    let at: f32 = ink_scroll(m, "bloodnet.an.problems", list, total, 24.0f32)
+    marrow.Ui.push_clip(list)
+    let y: f32 = list.y - at
+    for i in 0u64..sorts.len() {
+        let h: f32 = heights[i]
+        if y + h < list.y || y > list.y + list.h {
+            y = y + h
+            continue
+        }
+        // Which of its blocks is selected, and which a click goes to.
+        let shown: u64 = NONE
+        for k in 0u64..sorts[i].len() {
+            if live.analyser.picked is .Some(pos) {
+                if live.scan.findings[sorts[i][k]].fault.pos == pos {
+                    shown = k
+                }
+            }
+        }
+        let next: u64 = if shown == NONE { 0u64 } else { (shown + 1u64) % sorts[i].len() }
+        let f: Finding = live.scan.findings[sorts[i][if shown == NONE { 0u64 } else { shown }]]
+        let rgba: u32 = trouble_color(f.fault.kind.severity())
+        let title: str = f.fault.kind.title(f.fault.block)
+        let hit: marrow.Interaction = marrow.Ui.sense("bloodnet.an.problem.${i}", marrow.UiRole.Button, title, marrow.rect(left, y, wide, h - 5.0f32))
+        ink_plate(left, y, wide, h - 5.0f32, if hit.hovered { 0x1D222DFFu32 } else { INK_PANEL })
+        ink(left, y, 2.0f32, h - 5.0f32, rgba)
+        ink_sign(px, match f.fault.kind.severity() { .Failure => GLYPH_FAILURE, .Warning => GLYPH_WARNING, .Note => GLYPH_NOTE, }, left + 9.0f32, y + 5.0f32, 12u64, rgba)
+        let x: f32 = left + 28.0f32
+        ink_text(title, x, y + 7.0f32, 1.0f32, INK_TEXT)
+        let many: u64 = sorts[i].len()
+        if many > 1u64 {
+            ink_text(if shown == NONE { "x${many}" } else { "${shown + 1u64} of ${many}" }, x + ui_text_w(title) + 6.0f32, y + 7.0f32, 1.0f32, INK_SOFT)
+        }
+        let ty: f32 = ink_block(f.fault.advice(), x, y + 20.0f32, text_w, sm, INK_TEXT)
+        ty = ink_block(f.fault.reason(), x, ty, text_w, sm, INK_SOFT)
+        let where_to: str = if hit.hovered { if shown == NONE { "Show it on the map" } else { "Show the next one on the map" } } else { "At ${pos_text(f.fault.pos)}, for ${duration(minus(live.scan.tick, f.since) / TICKS_PER_SECOND)}" }
+        ink_text(where_to, x, ty, sm, if hit.hovered { INK_TEXT } else { INK_FAINT })
+        if hit.clicked {
+            live.analyser.layer = if f.fault.kind == FaultKind.NoChannel { Layer.Channels } else { Layer.Health }
+            live.analyser.show(live.scan.findings[sorts[i][next]].fault.pos)
+        }
+        y = y + h
+    }
+    marrow.Ui.pop_clip()
+}

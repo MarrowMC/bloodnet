@@ -1,0 +1,205 @@
+namespace bloodnet
+
+priv fn key(name: str) -> u64 {
+    marrow.channel_hash(name)
+}
+
+/// `named` is false for a tag that the game's list does not give the name of.
+priv fn tagged(mut c: Catalog, tag: str, named: bool, names: Vec<str>) {
+    let ids: Vec<u64> = Vec.new<u64>()
+    for n in names {
+        ids.push(key(n))
+    }
+    ids.sort_by { (a: u64, b: u64) -> std.Ordering => a.cmp(b) }
+    c.add_tag(key(tag), if named { tag } else { "" }, move ids)
+}
+
+/// A small game: two mods, and a third that arrives with `more`.
+pub fn small_game(more: bool) -> Catalog {
+    let c: Catalog = Catalog.empty()
+    for n in ["iron_ingot", "gold_ingot", "red_wool", "blue_wool", "dirt", "stick"] {
+        c.add_thing("minecraft:${n}", title_case(n), false)
+    }
+    c.add_thing("minecraft:water", "Water", true)
+    c.add_thing("create:cogwheel", "Cogwheel", false)
+    c.add_thing("create:honey", "Honey", true)
+    let ingots: Vec<str> = ["minecraft:iron_ingot", "minecraft:gold_ingot"]
+    if more {
+        c.add_thing("tech:tin_ingot", "Tin Ingot", false)
+        ingots.push("tech:tin_ingot")
+    }
+    tagged(mut c, "c:ingots", true, ingots)
+    tagged(mut c, "minecraft:wool", true, ["minecraft:red_wool", "minecraft:blue_wool"])
+    tagged(mut c, "minecraft:soft", false, ["minecraft:red_wool", "minecraft:blue_wool", "minecraft:stick"])
+    c
+}
+
+priv fn cell_with(mut g: Grid, stuff: Stuff, entries: Vec<Entry>, c: Catalog) -> u64 {
+    let id: u64 = g.new_cell(0u8, stuff)
+    let at: u64 = g.cell_of.lookup(id) ?? 0u64
+    for e in entries {
+        g.cells[at].program.entries.push(Entry { by: e.by, key: e.key, name: e.name.clone() })
+    }
+    g.resolve_cell(at, c)
+    at
+}
+
+test "a program goes by item, by tag and by mod" {
+    let c: Catalog = small_game(false)
+    let g: Grid = Grid.unmetered()
+    let at: u64 = cell_with(mut g, Stuff.Items, [Entry.named(By.Tag, "c:ingots"), Entry.named(By.Mod, "create"), Entry.item(key("minecraft:dirt"))], c)
+    assert g.cells[at].accepts(key("minecraft:gold_ingot")) && g.cells[at].accepts(key("create:cogwheel")) && g.cells[at].accepts(key("minecraft:dirt"))
+    assert !g.cells[at].accepts(key("minecraft:stick"))
+    // Refusing instead of accepting is the Inverter Card.
+    g.cells[at].set_card(Card.Inverter, true)
+    assert !g.cells[at].accepts(key("minecraft:gold_ingot")) && g.cells[at].accepts(key("minecraft:stick"))
+    // A mod's fluids count for a fluid cell and not for an item cell.
+    assert !g.cells[at].program.lists(key("create:honey"))
+    let tank: u64 = cell_with(mut g, Stuff.Fluids, [Entry.named(By.Mod, "create")], c)
+    assert g.cells[tank].accepts(key("create:honey")) && !g.cells[tank].accepts(key("minecraft:water"))
+}
+
+test "a tag covers what a mod added later puts in it, after a reload" {
+    let g: Grid = Grid.unmetered()
+    let at: u64 = cell_with(mut g, Stuff.Items, [Entry.named(By.Tag, "c:ingots")], small_game(false))
+    assert !g.cells[at].accepts(key("tech:tin_ingot"))
+    let .Some(back) = Grid.decode(g.encode().view_of()) else { assert false; return }
+    // Until the game's lists are there the cell takes nothing, rather than the wrong things.
+    assert !back.cells[at].accepts(key("minecraft:iron_ingot"))
+    back.resolve_programs(small_game(true))
+    assert back.cells[at].accepts(key("minecraft:iron_ingot")) && back.cells[at].accepts(key("tech:tin_ingot"))
+    assert back.stuff_of(key("create:honey")) == Stuff.Fluids && back.stuff_of(key("create:cogwheel")) == Stuff.Items
+}
+
+test "a Fuzzy Card lets an item stand for those with the same tags" {
+    let c: Catalog = small_game(false)
+    let g: Grid = Grid.unmetered()
+    let at: u64 = cell_with(mut g, Stuff.Items, [Entry.item(key("minecraft:red_wool")), Entry.item(key("minecraft:dirt"))], c)
+    assert !g.cells[at].accepts(key("minecraft:blue_wool"))
+    g.cells[at].set_card(Card.Fuzzy, true)
+    g.resolve_cell(at, c)
+    assert g.cells[at].accepts(key("minecraft:blue_wool")) && g.cells[at].accepts(key("minecraft:red_wool"))
+    // A stick has only one of the two tags; dirt has none and stands for itself.
+    assert !g.cells[at].accepts(key("minecraft:stick")) && g.cells[at].accepts(key("minecraft:dirt"))
+}
+
+test "an Equal Distribution Card gives every item the same share" {
+    let c: Cell = Cell.new(1u64, 0u8, Stuff.Items)
+    c.set_card(Card.Equal, true)
+    // 63 blocks of 16 bytes. 8 of them are for the entry, and eight items go into each of the others.
+    assert c.insert(5u64, 9000u64) == 64u64
+    assert c.insert(6u64, 9000u64) == 64u64
+    c.program = Program.of_items([5u64, 6u64])
+    assert c.share() == 4032u64
+    assert c.insert(5u64, 9000u64) == 3968u64
+    assert c.insert(6u64, 9000u64) == 3968u64
+    assert c.light() == CellLight.Full
+}
+
+test "a cell grows a size with everything in it, up to the largest" {
+    let g: Grid = Grid.unmetered()
+    let _: u64 = g.new_cell(0u8, Stuff.Items)
+    assert g.cells[0u64].insert(5u64, 9000u64) == 8128u64
+    for size in 1u8..CELL_TIERS {
+        assert g.raise_cell(0u64)
+        assert g.cells[0u64].tier == size && g.cells[0u64].count(5u64) == 8128u64
+        assert g.cells[0u64].used() <= g.cells[0u64].bytes()
+    }
+    assert !g.raise_cell(0u64)
+    assert g.cells[0u64].room(5u64) == 2080768u64 - 8128u64
+}
+
+test "a card is worth keeping a cell's record for" {
+    let g: Grid = Grid.unmetered()
+    let id: u64 = g.new_cell(0u8, Stuff.Items)
+    for card in all_cards() {
+        assert card.fits(g.cells[0u64])
+        g.cells[0u64].set_card(card, true)
+        assert g.cells[0u64].has(card) && !g.cells[0u64].is_blank() && !g.retire_blank(id)
+        g.cells[0u64].set_card(card, false)
+    }
+    assert g.retire_blank(id)
+}
+
+test "View Cells filter what a Terminal shows" {
+    let c: Catalog = small_game(false)
+    let g: Grid = Grid.unmetered()
+    let gold: u64 = key("minecraft:gold_ingot")
+    let wool: u64 = key("minecraft:red_wool")
+    // Without a View Cell, or with one that is set to nothing, everything shows.
+    assert g.view_shows([], gold)
+    let ids: Vec<u64> = Vec.new<u64>()
+    for name in ["c:ingots", "minecraft:wool", "minecraft:soft"] {
+        let id: u64 = g.new_view()
+        let at: u64 = g.cell_of.lookup(id) ?? 0u64
+        assert g.view_shows([id], gold)
+        g.cells[at].program.entries.push(Entry.named(By.Tag, name))
+        g.resolve_cell(at, c)
+        ids.push(id)
+    }
+    assert g.view_shows([ids[0u64]], gold) && !g.view_shows([ids[0u64]], wool)
+    // Two add up.
+    assert g.view_shows([ids[0u64], ids[1u64]], gold) && g.view_shows([ids[0u64], ids[1u64]], wool)
+    // One with an Inverter Card takes away, even from what another one lists.
+    g.cells[g.cell_of.lookup(ids[2u64]) ?? 0u64].set_card(Card.Inverter, true)
+    assert !g.view_shows([ids[1u64], ids[2u64]], wool) && g.view_shows([ids[2u64]], gold)
+    // It holds nothing, whatever it is asked to.
+    let at: u64 = g.cell_of.lookup(ids[0u64]) ?? 0u64
+    assert g.cells[at].room(gold) == 0u64 && g.cells[at].bytes() == 0u64 && !g.raise_cell(at)
+    // An ordinary cell is no filter.
+    let plain: u64 = g.new_cell(0u8, Stuff.Items)
+    assert g.view_shows([plain], gold)
+}
+
+test "the game's lists are read as Marrow writes them" {
+    // One item and one fluid; then one block tag and one item tag with two members.
+    let things: Vec<u8> = Vec.new<u8>()
+    things.push_u32_le(0x54414356u32)
+    things.push_u32_le(1u32)
+    things.push_u32_le(2u32)
+    things.push_u32_le(0u32)
+    for (kind, path, name) in [(0u8, "a:b", "Bee"), (1u8, "a:c", "Sea")] {
+        things.push(kind)
+        things.push(64u8)
+        things.push_u16_le(3u16)
+        things.push_u16_le(3u16)
+        things.push_u16_le(0u16)
+        things.push_u32_le(0u32)
+        things.push_u64_le(0u64)
+        let text: str = "${path}${name}"
+        for i in 0u64..text.len() {
+            things.push(text.byte(i))
+        }
+    }
+    let c: Catalog = Catalog.empty()
+    assert c.read_things(things.view_of()) is .Some(_)
+    assert c.things.len() == 2u64 && c.things[0u64].name == "Bee" && c.things[0u64].id == key("a:b")
+    assert c.things[1u64].fluid && c.things[1u64].home == key("a")
+    let tags: Vec<u8> = Vec.new<u8>()
+    for v in [0x4741544Du32, 1u32, 2u32, 3u32, 0u32, 1u32, 2u32, 2u32, 2u32, 2u32, 0u32, 0u32] {
+        tags.push_u32_le(v)
+    }
+    tags.push_u64_le(50u64)
+    tags.push_u32_le(0u32)
+    tags.push_u32_le(1u32)
+    tags.push_u64_le(60u64)
+    tags.push_u32_le(1u32)
+    tags.push_u32_le(2u32)
+    for m in [7u64, 8u64, 9u64] {
+        tags.push_u64_le(m)
+    }
+    assert c.read_tags(tags.view_of()) is .Some(_)
+    assert c.tags.len() == 1u64 && c.members(60u64) == [8u64, 9u64]
+    assert c.tags[0u64].name == "" && c.read_tags(tags.view_of()[0u64..tags.len() - 1u64]) is .None
+    // The same with names behind it: "x:block" and "x:item".
+    tags[40u64] = 8u8
+    for v in [0u32, 7u32, 7u32, 6u32] {
+        tags.push_u32_le(v)
+    }
+    tags.push_str("x:blockx:item")
+    let named: Catalog = Catalog.empty()
+    assert named.read_tags(tags.view_of()) is .Some(_)
+    assert named.tags.len() == 1u64 && named.tags[0u64].name == "x:item" && named.members(60u64) == [8u64, 9u64]
+    assert named.read_tags(tags.view_of()[0u64..tags.len() - 1u64]) is .None
+    assert from_hex("0aff").view_of() == [10u8, 255u8] && from_hex("0g").is_empty()
+}

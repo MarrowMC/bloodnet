@@ -1,0 +1,33 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "bloodnet:facade",
+  "category": "misc",
+  "pattern": [
+    " A ",
+    "ABA",
+    " A "
+  ],
+  "key": {
+    "A": "bloodnet:anchor",
+    "B": "minecraft:stone"
+  },
+  "result": {
+    "id": "bloodnet:facade",
+    "count": 4,
+    "components": {
+      "minecraft:custom_data": {
+        "marrow:materials": {
+          "side": "minecraft:stone"
+        }
+      },
+      "minecraft:item_name": {
+        "translate": "item.bloodnet.facade.of",
+        "with": [
+          {
+            "translate": "block.minecraft.stone"
+          }
+        ]
+      }
+    }
+  }
+}

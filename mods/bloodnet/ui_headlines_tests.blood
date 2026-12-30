@@ -1,0 +1,101 @@
+namespace bloodnet
+
+/// A Controller, energy without end, and nine Drives on one cable that carries eight channels.
+priv fn crowded_row() -> (Grid, Scan) {
+    let g: Grid = Grid.new()
+    let _: bool = g.place(Pos.at(0i32, 0i32, 0i32, 0i32), Kind.Heart)
+    let _: bool = g.place(Pos.at(0i32, 0i32, 1i32, 0i32), Kind.CreativeCell)
+    for x in 1i32..10i32 {
+        let _: bool = g.place(Pos.at(0i32, x, 0i32, 0i32), Kind.Capillary)
+        let _: bool = g.place(Pos.at(0i32, x, 0i32, 1i32), Kind.Drive)
+    }
+    let s: Scan = Scan.new()
+    s.anchor = .Some(Pos.at(0i32, 0i32, 0i32, 0i32))
+    s.run(mut g)
+    (g, s)
+}
+
+test "the headlines say what matters about a network" {
+    let (g, s): (Grid, Scan) = crowded_row()
+    let energy: Headline = g.headline(s.summary, s.state, Layer.Energy)
+    assert energy.figure == "Endless" && energy.lines.is_empty()
+    let channels: Headline = g.headline(s.summary, s.state, Layer.Channels)
+    assert channels.figure == "8" && channels.rgba == LAY_BAD && channels.rows[0u64].0 == "1 goes without"
+    assert s.fullest() is .Some((8u64, 8u64))
+    let storage: Headline = g.headline(s.summary, s.state, Layer.Storage)
+    assert storage.figure == "None" && storage.rows[0u64].0 == "No storage cells"
+    let traffic: Headline = g.headline(s.summary, s.state, Layer.Traffic)
+    assert traffic.figure == "0" && traffic.rgba == INK_SOFT && traffic.lines.is_empty()
+}
+
+test "the first headline is good, counts the problems, or says that all has stopped" {
+    let (_, s): (Grid, Scan) = crowded_row()
+    let bad: Headline = health_headline(true, [f.fault for f in s.findings])
+    assert bad.figure == "${s.findings.len()}" && bad.rgba == LAY_BAD && bad.rows[0u64].0 == "Drive has no channel"
+    let well: Headline = health_headline(true, Vec.new<Fault>())
+    assert well.figure == "Good" && well.rgba == INK_TEXT
+    let off: Headline = health_headline(false, Vec.new<Fault>())
+    assert off.figure == "Stopped" && off.rgba == LAY_BAD
+}
+
+test "a block's most important figure" {
+    let (_, s): (Grid, Scan) = crowded_row()
+    let cable: u64 = s.at.lookup(Pos.at(0i32, 1i32, 0i32, 0i32)) ?? NONE
+    let .Some((figure, unit, rgba, part)) = s.lead(cable) else { assert false; return }
+    assert figure == "8 of 8" && unit == "channels" && rgba == LAY_WARN && part is .Some(1000u64)
+    // An empty Drive that does nothing has none.
+    assert s.lead(s.at.lookup(Pos.at(0i32, 1i32, 0i32, 1i32)) ?? NONE) is .None
+}
+
+test "the same problem of several blocks is one entry" {
+    let (_, s): (Grid, Scan) = crowded_row()
+    let all: Vec<Vec<u64>> = s.sorts()
+    let n: u64 = 0u64
+    for g in all {
+        n = n + g.len()
+    }
+    assert n == s.findings.len() && all[0u64][0u64] == 0u64
+}
+
+test "a value and its unit come apart" {
+    let (value, unit): (str, str) = split_unit("41M BU")
+    assert value == "41M" && unit == "BU"
+    assert split_unit("9/s").0 == "9/s" && split_unit("9/s").1 == ""
+}
+
+test "large figures are made of whole pixels at every scale" {
+    let p: Pixels = Pixels.new()
+    for scale in 1u64..9u64 {
+        p.scale = scale
+        let dot: f32 = p.large() * scale.to_f32()
+        assert (dot - (dot + 0.5f32).floor()).abs() < 0.001f32
+        assert p.large() >= 1.5f32 && p.large() <= 2.0f32
+    }
+}
+
+test "columns and lines of small text fit at every scale" {
+    let p: Pixels = Pixels.new()
+    p.scale = 3u64
+    // Two thirds as large as normal text, in line with a sign of 8 pixels that starts at 6.
+    assert p.column(130.0f32) == 130.0f32 && p.mid(10.0f32) == 8.0f32 && headlines_h(p) == 54.0f32
+    assert panel_width(p, 427.0f32) == 130.0f32
+    p.scale = 2u64
+    // As large as normal text: columns are half as wide again.
+    assert p.column(130.0f32) == 195.0f32 && p.mid(10.0f32) == 7.0f32 && headlines_h(p) == 58.0f32
+    assert panel_width(p, 640.0f32) == 195.0f32
+    // A small window keeps room for the map.
+    p.scale = 4u64
+    assert panel_width(p, 320.0f32) == 130.0f32
+}
+
+test "a figure can go without its unit" {
+    assert without_unit("19k of 4.8M bytes") == "19k of 4.8M" && without_unit("Good") == "Good"
+}
+
+test "a route that is too long for the page still names its far end" {
+    // All of it, or its first blocks, a line that says how many are left out, and the last one.
+    assert route_rows(4u64, 4u64) == 4u64 && route_rows(6u64, 9u64) == 6u64
+    assert route_rows(20u64, 9u64) == 6u64 && route_rows(20u64, 7u64) == 6u64
+    assert route_rows(20u64, 4u64) == 3u64 && route_rows(5u64, 4u64) == 3u64
+    assert route_rows(20u64, 2u64) == 1u64 && route_rows(20u64, 1u64) == 0u64 && route_rows(20u64, 0u64) == 0u64
+}

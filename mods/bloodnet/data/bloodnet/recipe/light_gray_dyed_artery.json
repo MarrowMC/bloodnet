@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "group": "bloodnet:dyed_artery",
+  "pattern": [
+    "CCC",
+    "CDC",
+    "CCC"
+  ],
+  "key": {
+    "C": "#bloodnet:artery",
+    "D": "minecraft:light_gray_dye"
+  },
+  "result": {
+    "id": "bloodnet:light_gray_dyed_artery",
+    "count": 8
+  }
+}

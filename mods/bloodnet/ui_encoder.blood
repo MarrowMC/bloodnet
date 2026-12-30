@@ -1,0 +1,539 @@
+namespace bloodnet
+
+// The Pattern Encoding Terminal: lay out a recipe in slots that only show items, see what it
+// makes, and write it onto a blank pattern. And the Crafting Terminal's grid, which looks alike
+// but crafts at once, out of storage.
+
+/// Slots of a processing pattern shown at once: across for ingredients and results, and down.
+priv const IN_COLS: u64 = 3u64
+priv const OUT_COLS: u64 = 1u64
+priv const PROC_ROWS: u64 = 3u64
+/// What a block can be cut into, shown at once: across and down.
+priv const CUT_COLS: u64 = 4u64
+priv const CUT_ROWS: u64 = 3u64
+/// From the foot of a Terminal up to its squares.
+priv const SQUARES_UP: f32 = 159.0f32
+
+/// Works out again what the squares of the pattern being written make.
+pub fn CraftUi.redraft(mut u: CraftUi, book: Cookbook, c: Catalog) {
+    u.stale = false
+    u.twin = .None
+    u.draft = match u.mode {
+        .Crafting => book.craft_pattern(u.grid, u.swaps),
+        .Stonecutting => if u.cut_from == 0u64 || u.cut_to == 0u64 { .None } else { book.cut_pattern(u.cut_from, u.cut_to, u.swaps) },
+        .Smithing => book.smith_pattern(u.smith, u.swaps),
+        .Processing => process_pattern(u.inputs, u.outputs),
+    }
+    if !u.fluids {
+        return
+    }
+    let .Some(p) = u.draft.clone() else { return }
+    if p.poured(c) is .Some(q) {
+        u.draft = .Some(q)
+        u.twin = .Some(p)
+    }
+}
+
+/// Lays out `p` on the screen, to look at it or to write one like it.
+pub fn CraftUi.show_pattern(mut u: CraftUi, p: Pattern) {
+    u.clear_draft()
+    u.mode = p.kind
+    u.swaps = p.swaps
+    match p.kind {
+        .Crafting => {
+            // A bucket in it that no fluid stands in for means that somebody turned that off.
+            let bucket: bool = false
+            for s in p.slots {
+                bucket = bucket || (s.item != 0u64 && left_behind(s.item) == empty_bucket())
+            }
+            u.fluids = p.pours() || !bucket
+            for i in 0u64..least(p.slots.len(), GRID_SLOTS) {
+                u.grid[i] = p.slots[i].item
+            }
+        }
+        .Stonecutting => {
+            u.cut_from = p.slots[0u64].item
+            u.cut_to = p.outputs[0u64].item
+        }
+        .Smithing => {
+            for i in 0u64..least(p.slots.len(), SMITH_SLOTS) {
+                u.smith[i] = p.slots[i].item
+            }
+        }
+        .Processing => {
+            for i in 0u64..least(p.slots.len(), PROCESS_INPUTS) {
+                u.inputs[i] = p.slots[i]
+            }
+            for i in 0u64..least(p.outputs.len(), PROCESS_OUTPUTS) {
+                u.outputs[i] = p.outputs[i]
+            }
+        }
+    }
+    u.stale = true
+}
+
+/// Empties all squares.
+pub fn CraftUi.clear_draft(mut u: CraftUi) {
+    let none: Stack = Stack { item: 0u64, count: 0u64 }
+    u.grid = Vec.filled<u64>(GRID_SLOTS, 0u64)
+    u.cut_from = 0u64
+    u.cut_to = 0u64
+    u.smith = Vec.filled<u64>(SMITH_SLOTS, 0u64)
+    u.inputs = Vec.filled<Stack>(PROCESS_INPUTS, none)
+    u.outputs = Vec.filled<Stack>(PROCESS_OUTPUTS, none)
+    u.typing = .None
+    u.stale = true
+}
+
+/// Empties the squares of a Crafting Terminal.
+pub fn CraftUi.clear_table(mut u: CraftUi) {
+    u.table = Vec.filled<u64>(GRID_SLOTS, 0u64)
+    u.table_stale = true
+}
+
+/// What a square holds after a click with `held` in hand: a left click puts the item there or
+/// adds `step` more of it, up to `top`; a right click takes `step` away.
+pub fn dab(old: Stack, held: u64, right: bool, step: u64, top: u64) -> Stack {
+    if right {
+        let left: u64 = minus(old.count, step)
+        return if left == 0u64 { Stack { item: 0u64, count: 0u64 } } else { Stack { item: old.item, count: left } }
+    }
+    if held == 0u64 {
+        return Stack { item: 0u64, count: 0u64 }
+    }
+    if old.item == held { Stack { item: held, count: least(old.count + step, top) } } else { Stack { item: held, count: step } }
+}
+
+/// What one click on a square with `old` in it adds or takes: one item, or a tenth of a bucket.
+priv fn Live.dab_unit(live: Live, old: Stack, held: u64, right: bool) -> u64 {
+    if live.stuff_of(if right { old.item } else { held }) == Stuff.Fluids { BUCKET / 10u64 } else { 1u64 }
+}
+
+/// The most of one thing in a square of a processing pattern: items, or thousandths of a bucket.
+pub fn square_max(stuff: Stuff) -> u64 {
+    if stuff == Stuff.Fluids { 999999u64 * BUCKET } else { 999999u64 }
+}
+
+/// What a square of a processing pattern holds after a click with `held` in hand.
+priv fn Live.dab_square(live: Live, old: Stack, held: u64, right: bool) -> Stack {
+    let step: u64 = if live.shift { 8u64 } else { 1u64 }
+    dab(old, held, right, step * live.dab_unit(old, held, right), square_max(live.stuff_of(if held == 0u64 { old.item } else { held })))
+}
+
+/// The amount written in `s`: a number of items, or buckets with up to three places after the point.
+pub fn read_typed(s: str, stuff: Stuff) -> u64 {
+    if stuff == Stuff.Items {
+        return least(read_amount(s), square_max(stuff))
+    }
+    let whole: u64 = 0u64
+    let part: u64 = 0u64
+    let places: u64 = 0u64
+    let point: bool = false
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 46u8 || c == 44u8 {
+            point = true
+        } else if c >= 48u8 && c <= 57u8 {
+            let digit: u64 = (c - 48u8).to_u64()
+            if !point {
+                whole = least(whole * 10u64 + digit, 999999u64)
+            } else if places < 3u64 {
+                part = part * 10u64 + digit
+                places = places + 1u64
+            }
+        }
+    }
+    for _ in places..3u64 {
+        part = part * 10u64
+    }
+    least(whole * BUCKET + part, square_max(stuff))
+}
+
+/// `n` the way `read_typed` takes it.
+pub fn typed_text(n: u64, stuff: Stuff) -> str {
+    if stuff == Stuff.Items { "${n}" } else { "${n / BUCKET}${point_text(n % BUCKET)}" }
+}
+
+/// What is in the square `at`.
+priv fn CraftUi.square(u: CraftUi, at: Square) -> Stack {
+    if at.result { u.outputs[at.slot] } else { u.inputs[at.slot] }
+}
+
+/// Starts to type the amount in the square `at`, if there is anything in it.
+priv fn Live.start_typing(mut live: Live, at: Square) needs { marrow.Ui } {
+    let st: Stack = live.craft.square(at)
+    if st.item == 0u64 {
+        return
+    }
+    live.craft.typing = .Some(at)
+    live.craft.typing_text = typed_text(st.count, live.stuff_of(st.item))
+    marrow.Ui.set_focus(marrow.channel_hash("bloodnet.encoder.typed"))
+}
+
+/// The line in which the exact amount of a square is typed. Enter or the button puts it there;
+/// nothing or 0 empties the square.
+priv fn draw_typing(mut live: Live, th: kit_vanilla.VanillaTheme, at: Square, x: f32, y: f32, w: f32) needs { marrow.Ui } {
+    let st: Stack = live.craft.square(at)
+    if st.item == 0u64 {
+        live.craft.typing = .None
+        return
+    }
+    let stuff: Stuff = live.stuff_of(st.item)
+    marrow.Ui.item("bloodnet.encoder.typed.item", live.icon(st.item), marrow.rect(x, y, 16.0f32, 16.0f32))
+    let unit: f32 = if stuff == Stuff.Fluids { ui_text_w("buckets") + 5.0f32 } else { 0.0f32 }
+    let room: f32 = w - 52.0f32 - unit
+    marrow.Ui.surface(marrow.rect(x + 19.0f32, y + 1.0f32, room, 14.0f32), ui_fill(UI_WELL, UI_ACCENT))
+    let edit: marrow.InputResult = live.field("bloodnet.encoder.typed", live.craft.typing_text, "0", 10u32, marrow.rect(x + 22.0f32, y + 4.0f32, room - 6.0f32, 9.0f32))
+    if edit.changed {
+        live.craft.typing_text = edit.value.clone()
+    }
+    if stuff == Stuff.Fluids {
+        ui_text("bloodnet.encoder.typed.unit", "buckets", x + 22.0f32 + room, y + 4.0f32, UI_DIM)
+    }
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.encoder.typed.set", "Set", true, marrow.rect(x + w - 30.0f32, y + 1.0f32, 30.0f32, 14.0f32)) || edit.submitted {
+        let n: u64 = read_typed(live.craft.typing_text, stuff)
+        let now: Stack = if n == 0u64 { Stack { item: 0u64, count: 0u64 } } else { Stack { item: st.item, count: n } }
+        if at.result {
+            live.craft.outputs[at.slot] = now
+        } else {
+            live.craft.inputs[at.slot] = now
+        }
+        live.craft.typing = .None
+        live.craft.stale = true
+    }
+}
+
+/// What was done to a square: which one, and with which button.
+@derive(Copy, Eq)
+priv enum Prod {
+    Left { at: u64 },
+    Right { at: u64 },
+    Middle { at: u64 },
+}
+
+/// What an empty square says of itself.
+priv const EMPTY_SQUARE: str = "Empty square\nPick up an item and click here"
+
+/// One square for the item `item`, or 0. `label` names it when it is empty, and `lacks` marks what
+/// is not in storage. Returns whether it was clicked, and whether with the right button.
+priv fn draw_square(live: Live, id: str, item: u64, label: str, lacks: bool, x: f32, y: f32) -> Option<bool> needs { marrow.Ui } {
+    let name: str = if item == 0u64 { label.clone() } else { live.names.label(item) }
+    let it: marrow.Interaction = ui_ghost_of(id, name, live.grid.show(item, 1u64), false, marrow.rect(x, y, CELL, CELL))
+    if lacks {
+        ink_frame(x, y, CELL, CELL, 1.0f32, UI_BAD)
+    }
+    if it.hovered && live.hand.is_empty() {
+        ui_tip("${id}.tip", if lacks { "${name}\nNot enough in storage" } else { name })
+    }
+    if it.clicked || it.right_clicked { .Some(it.right_clicked) } else { .None }
+}
+
+/// Nine squares, with the items in `lacks` marked. Returns the one that was clicked and whether it
+/// was with the right button. What is in hand can be drawn over several of them.
+priv fn draw_nine(mut live: Live, id: str, grid: Vec<u64>, lacks: Vec<u64>, x: f32, y: f32) -> Option<(u64, bool)> needs { marrow.Ui, marrow.Input } {
+    let hit: Option<(u64, bool)> = .None
+    live.stroke.squares = live.stroke.squares && !live.hand.is_empty() && (marrow.Input.mouse_buttons() & 1u32) != 0u32
+    for i in 0u64..GRID_SLOTS {
+        let short: bool = grid[i] != 0u64 && lacks.contains(grid[i])
+        let r: marrow.Rect = marrow.rect(x + (i % 3u64).to_f32() * CELL, y + (i / 3u64).to_f32() * CELL, CELL, CELL)
+        if draw_square(live, "${id}.${i}", grid[i], EMPTY_SQUARE, short, r.x, r.y) is .Some(right) {
+            hit = .Some((i, right))
+            live.stroke.squares = !right && !live.hand.is_empty()
+        } else if live.stroke.squares && grid[i] != live.hand.item && marrow.Ui.hit_test(r) {
+            hit = .Some((i, false))
+        }
+    }
+    hit
+}
+
+/// Part of a long row of slots with counts, `cols` across. `what` goes into them. Returns what was
+/// clicked.
+priv fn draw_amounts(live: Live, th: kit_vanilla.VanillaTheme, id: str, what: str, list: Vec<Stack>, cols: u64, x: f32, y: f32) -> Option<Prod> needs { marrow.Ui, marrow.Input } {
+    let rows: u64 = (list.len() + cols - 1u64) / cols
+    let view_h: f32 = PROC_ROWS.to_f32() * CELL
+    let w: f32 = cols.to_f32() * CELL
+    let first: u64 = least(ui_scroll(live, th, id, marrow.rect(x, y, w, view_h), marrow.rect(x + w + 1.0f32, y, 6.0f32, view_h), rows.to_f32() * CELL, CELL), minus(rows, PROC_ROWS))
+    let hit: Option<Prod> = .None
+    for i in 0u64..PROC_ROWS * cols {
+        let at: u64 = first * cols + i
+        if at >= list.len() {
+            break
+        }
+        let r: marrow.Rect = marrow.rect(x + (i % cols).to_f32() * CELL, y + (i / cols).to_f32() * CELL, CELL, CELL)
+        let label: str = if list[at].item == 0u64 { what.clone() } else { live.names.label(list[at].item) }
+        let it: marrow.Interaction = live.draw_amount("${id}.${i}", label, list[at], r)
+        if it.hovered && live.hand.is_empty() {
+            ui_tip("${id}.tip", if list[at].item == 0u64 {
+                "${what}\nPick up an item and click here\nLeft adds, right takes away, with Shift 8"
+            } else {
+                "${label}\n${amount_exact(live.stuff_of(list[at].item), list[at].count)}\nRight-click takes away, with Shift 8\nMiddle-click to type how many"
+            })
+        }
+        if it.hovered && live.middle {
+            hit = .Some(Prod.Middle { at })
+        } else if it.clicked {
+            hit = .Some(Prod.Left { at })
+        } else if it.right_clicked {
+            hit = .Some(Prod.Right { at })
+        }
+    }
+    hit
+}
+
+/// A small button beside the squares, the `row`th from the top. A choice that is off is dim.
+priv fn draw_switch(px: Pixels, th: kit_vanilla.VanillaTheme, id: str, label: str, glyph: u64, on: bool, x: f32, y: f32, row: u64) -> bool needs { marrow.Ui } {
+    ui_knob_in(px, th, id, label, glyph, marrow.rect(x, y + row.to_f32() * 12.0f32, 10.0f32, 10.0f32), if on { UI_TEXT } else { SWITCH_OFF }) is .Some(_)
+}
+
+/// The sign of a choice that is off.
+priv const SWITCH_OFF: u32 = 0x5C6373FFu32
+
+/// The squares of a stonecutting pattern: the block, and what to cut it into.
+priv fn draw_cutting(mut live: Live, th: kit_vanilla.VanillaTheme, x: f32, y: f32) needs { marrow.Ui, marrow.Input } {
+    if draw_square(live, "bloodnet.encoder.cut", live.craft.cut_from, "Block to cut\nPick one up and click here", false, x, y + CELL) is .Some(right) {
+        live.craft.cut_from = if right { 0u64 } else { live.hand.item }
+        live.craft.cut_to = 0u64
+        live.craft.stale = true
+    }
+    let cx: f32 = x + 28.0f32
+    let wide: f32 = CUT_COLS.to_f32() * CELL
+    let tall: f32 = CUT_ROWS.to_f32() * CELL
+    ui_rect(cx, y, wide, tall, UI_WELL)
+    let cuts: Vec<Stack> = live.cookbook.cuts(live.craft.cut_from)
+    if cuts.is_empty() {
+        let why: str = if live.craft.cut_from == 0u64 { "Put a block in the square" } else { "This cannot be cut" }
+        let _: f32 = ui_paragraph("bloodnet.encoder.cut.t", why, cx + 4.0f32, y + 6.0f32, wide - 8.0f32, 4u64, UI_DIM)
+        return
+    }
+    let rows: u64 = most((cuts.len() + CUT_COLS - 1u64) / CUT_COLS, CUT_ROWS)
+    let first: u64 = least(ui_scroll(live, th, "bloodnet.encoder.cuts", marrow.rect(cx, y, wide, tall), marrow.rect(cx + wide + 1.0f32, y, 6.0f32, tall), rows.to_f32() * CELL, CELL), rows - CUT_ROWS)
+    for i in 0u64..CUT_COLS * CUT_ROWS {
+        let at: u64 = first * CUT_COLS + i
+        if at >= cuts.len() {
+            break
+        }
+        let c: Stack = cuts[at]
+        let r: marrow.Rect = marrow.rect(cx + (i % CUT_COLS).to_f32() * CELL, y + (i / CUT_COLS).to_f32() * CELL, CELL, CELL)
+        let name: str = live.names.label(c.item)
+        let pick: marrow.Interaction = ui_ghost("bloodnet.encoder.cut.${i}", name, c.item, c.count, c.item == live.craft.cut_to, r)
+        if pick.hovered && live.hand.is_empty() {
+            ui_tip("bloodnet.encoder.cut.tip", name)
+        }
+        if pick.clicked {
+            live.craft.cut_to = c.item
+            live.craft.stale = true
+        }
+    }
+}
+
+/// The slots of a processing pattern.
+priv fn draw_processing(mut live: Live, th: kit_vanilla.VanillaTheme, x: f32, y: f32) needs { marrow.Ui, marrow.Input } {
+    let held: u64 = live.hand.item
+    let inputs: Vec<Stack> = live.craft.inputs.clone()
+    if draw_amounts(live, th, "bloodnet.encoder.in", "Ingredient", inputs, IN_COLS, x, y) is .Some(hit) {
+        match hit {
+            .Left { at } => { live.craft.inputs[at] = live.dab_square(inputs[at], held, false) }
+            .Right { at } => { live.craft.inputs[at] = live.dab_square(inputs[at], held, true) }
+            .Middle { at } => { live.start_typing(Square { result: false, slot: at }) }
+        }
+        live.craft.stale = true
+    }
+    let outputs: Vec<Stack> = live.craft.outputs.clone()
+    if draw_amounts(live, th, "bloodnet.encoder.out", "Result", outputs, OUT_COLS, x + 94.0f32, y) is .Some(hit) {
+        match hit {
+            .Left { at } => { live.craft.outputs[at] = live.dab_square(outputs[at], held, false) }
+            .Right { at } => { live.craft.outputs[at] = live.dab_square(outputs[at], held, true) }
+            .Middle { at } => { live.start_typing(Square { result: true, slot: at }) }
+        }
+        live.craft.stale = true
+    }
+}
+
+/// Draws the Pattern Encoding Terminal.
+pub fn draw_encoder(mut live: Live) needs { marrow.Ui, marrow.Input } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let state: u64 = live.screen_state()
+    if draw_page(mut live, th, state) {
+        return
+    }
+    let b: TerminalView = draw_terminal(mut live, th, "bloodnet.encoder", live.board_title(), BOARD_SQUARES, state, PickFrom.Anything)
+    let px: Pixels = live.analyser.pixels.clone()
+    let modes: [PatternKind; 4] = [PatternKind.Crafting, PatternKind.Processing, PatternKind.Smithing, PatternKind.Stonecutting]
+    let icons: Vec<str> = ["crafting_table", "furnace", "smithing_table", "stonecutter"]
+    for i in 0u64..4u64 {
+        let r: marrow.Rect = marrow.rect(b.x + GAME_W + 1.0f32, b.foot - 174.0f32 + i.to_f32() * 21.0f32, CELL, CELL)
+        let icon: u64 = marrow.channel_hash("minecraft:${icons[i]}")
+        let hit: marrow.Interaction = ui_ghost("bloodnet.encoder.mode.${i}", modes[i].label(), icon, 1u64, live.craft.mode == modes[i], r)
+        if hit.hovered && live.hand.is_empty() {
+            ui_tip("bloodnet.encoder.mode.tip", modes[i].label())
+        }
+        if hit.clicked {
+            live.craft.mode = modes[i]
+            live.craft.stale = true
+        }
+    }
+    ui_text("bloodnet.encoder.mode", live.craft.mode.label(), b.x + 8.0f32, b.mid + 3.0f32, UI_TEXT)
+    // A square remembers what an item is, not its enchantments.
+    let held: u64 = live.hand.item
+    let x: f32 = b.x + 14.0f32
+    let y: f32 = b.foot - SQUARES_UP
+    let mode: PatternKind = live.craft.mode
+    if !live.cookbook.ready && mode != PatternKind.Processing {
+        ui_text("bloodnet.encoder.wait", "Reading the game's recipes..", x, y, UI_WARN)
+        draw_note(live, b.x + GAME_SLOTS, b.mid + 17.0f32, LIST_W)
+        return
+    }
+    match mode {
+        .Crafting => {
+            let grid: Vec<u64> = live.craft.grid.clone()
+            if draw_nine(mut live, "bloodnet.encoder.grid", grid, Vec.new<u64>(), x, y) is .Some(h) {
+                live.craft.grid[h.0] = if h.1 { 0u64 } else { held }
+                live.craft.stale = true
+            }
+        }
+        .Stonecutting => draw_cutting(mut live, th, x, y),
+        .Smithing => {
+            let parts: Vec<str> = ["Smithing template", "Item to upgrade", "Material"]
+            for i in 0u64..SMITH_SLOTS {
+                if draw_square(live, "bloodnet.encoder.smith.${i}", live.craft.smith[i], "${parts[i]}\nPick one up and click here", false, x + i.to_f32() * CELL, y + CELL) is .Some(right) {
+                    live.craft.smith[i] = if right { 0u64 } else { held }
+                    live.craft.stale = true
+                }
+            }
+        }
+        .Processing => draw_processing(mut live, th, x, y),
+    }
+    if live.craft.stale {
+        live.craft.redraft(live.cookbook, live.catalog)
+    }
+
+    // What it makes.
+    let good: bool = live.craft.draft is .Some(_)
+    if mode != PatternKind.Stonecutting {
+        kit_vanilla.mc_progress_arrow_sdk("bloodnet.encoder.arrow", 0.0f32, x + 64.0f32, y + 20.0f32)
+    }
+    if mode == PatternKind.Crafting || mode == PatternKind.Smithing {
+        let gives: Stack = if live.craft.draft is .Some(p) { p.outputs[0u64] } else { Stack { item: 0u64, count: 0u64 } }
+        let name: str = if good { "${gives.count} ${live.names.label(gives.item)}" } else { "These squares make nothing" }
+        let it: marrow.Interaction = ui_ghost_of("bloodnet.encoder.gives", name, live.grid.show(gives.item, gives.count), good, marrow.rect(x + 94.0f32, y + CELL, CELL, CELL))
+        if it.hovered && live.hand.is_empty() {
+            ui_tip("bloodnet.encoder.gives.tip", name)
+        }
+    }
+    let side: f32 = b.x + 134.0f32
+    if draw_switch(px, th, "bloodnet.encoder.clear", "Clear", GLYPH_CLOSE, true, side, y, 0u64) {
+        live.craft.clear_draft()
+    }
+    if mode != PatternKind.Processing {
+        let swaps: bool = live.craft.swaps
+        if draw_switch(px, th, "bloodnet.encoder.swaps", if swaps { "Substitutes: allowed" } else { "Substitutes: no" }, GLYPH_CO_PROCESSOR, swaps, side, y, 1u64) {
+            live.craft.swaps = !swaps
+            live.craft.stale = true
+        }
+    }
+    if mode == PatternKind.Crafting {
+        let fluids: bool = live.craft.fluids
+        if draw_switch(px, th, "bloodnet.encoder.fluids", if fluids { "Buckets: as fluids" } else { "Buckets: as items" }, GLYPH_DROP, fluids, side, y, 2u64) {
+            live.craft.fluids = !fluids
+            live.craft.stale = true
+        }
+    }
+
+    // The blank patterns, and the button that writes one.
+    let blanks: u64 = live.blank_patterns(state)
+    let bx: f32 = b.x + 146.0f32
+    let paper: marrow.Interaction = ui_ghost("bloodnet.encoder.blanks", "${group(blanks)} blank patterns", id_of("blank_pattern"), blanks, false, marrow.rect(bx, b.foot - 166.0f32, CELL, CELL))
+    if paper.hovered && live.hand.is_empty() {
+        ui_tip("bloodnet.encoder.blanks.tip", "${group(blanks)} blank patterns\nin storage and in your inventory")
+    }
+    let ready: bool = good && blanks > 0u64
+    let does: str = if ready { "Write the pattern" } else if good { "No blank pattern to write on" } else { "Nothing to write yet" }
+    if ui_knob_in(px, th, "bloodnet.encoder.write", does, GLYPH_ARROW_DOWN, marrow.rect(bx + 1.0f32, b.foot - 145.0f32, 16.0f32, 16.0f32), if ready { UI_OK } else { SWITCH_OFF }) is .Some(_) {
+        if ready {
+            live.actions.push(UiAction { kind: ACT_WRITE, slot: 0u64, item: 0u64, one: false, left: 0u64, age: 0u64 })
+        }
+    }
+    if mode == PatternKind.Processing {
+        if live.craft.typing is .Some(at) {
+            let line: f32 = b.foot - 103.0f32
+            ui_rect(b.x + GAME_SLOTS, line, LIST_W, 17.0f32, INK_PANEL)
+            draw_typing(mut live, th, at, b.x + GAME_SLOTS, line, LIST_W)
+        }
+    }
+    draw_note(live, b.x + GAME_SLOTS, b.mid + 17.0f32, LIST_W)
+}
+
+/// Blank patterns the player carries and the network `state` holds.
+pub fn Live.blank_patterns(live: Live, state: u64) -> u64 {
+    let blank: u64 = id_of("blank_pattern")
+    let n: u64 = if state < live.grid.states.len() { live.grid.states[state].ledger.available(blank, false) } else { 0u64 }
+    for h in live.inv {
+        if h.item == blank && h.aux == 0u64 {
+            n = n + h.count
+        }
+    }
+    n
+}
+
+/// Draws the Crafting Terminal.
+pub fn draw_crafter(mut live: Live) needs { marrow.Ui, marrow.Input } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let state: u64 = live.screen_state()
+    if draw_page(mut live, th, state) {
+        return
+    }
+    let b: TerminalView = draw_terminal(mut live, th, "bloodnet.crafter", live.board_title(), BOARD_SQUARES, state, PickFrom.Stored)
+    draw_craft_grid(mut live, th, b, state)
+    draw_note(live, b.x + GAME_SLOTS, b.mid + 17.0f32, LIST_W)
+}
+
+/// The crafting grid of the Terminal at `b`, and what it makes out of storage.
+priv fn draw_craft_grid(mut live: Live, th: kit_vanilla.VanillaTheme, b: TerminalView, state: u64) needs { marrow.Ui, marrow.Input } {
+    ui_text("bloodnet.crafter.title", "Crafting", b.x + 8.0f32, b.mid + 3.0f32, UI_TEXT)
+    let x: f32 = b.x + 25.0f32
+    let y: f32 = b.foot - SQUARES_UP
+    if !live.cookbook.ready {
+        ui_text("bloodnet.crafter.wait", "Reading the game's recipes..", b.x + 8.0f32, y, UI_WARN)
+        return
+    }
+    if live.craft.table_stale {
+        live.craft.table_stale = false
+        live.craft.table_gives = live.cookbook.craft_pattern(live.craft.table, false)
+    }
+    let gives: Stack = if live.craft.table_gives is .Some(p) { p.outputs[0u64] } else { Stack { item: 0u64, count: 0u64 } }
+    let lacks: Vec<u64> = Vec.new<u64>()
+    let notes: Vec<str> = Vec.new<str>()
+    if live.craft.table_gives is .Some(p) {
+        for l in p.inputs {
+            let have: u64 = if state == NONE { 0u64 } else { live.grid.states[state].ledger.available(l.item, false) }
+            if have < l.count {
+                lacks.push(l.item)
+                notes.push("${l.count - have} more ${live.names.label(l.item)} needed in storage")
+            }
+        }
+    }
+    let table: Vec<u64> = live.craft.table.clone()
+    if draw_nine(mut live, "bloodnet.crafter.grid", table, lacks, x, y) is .Some(h) {
+        live.craft.table[h.0] = if h.1 { 0u64 } else { live.hand.item }
+        live.craft.table_stale = true
+    }
+    if draw_switch(live.analyser.pixels.clone(), th, "bloodnet.crafter.clear", "Clear", GLYPH_CLOSE, true, b.x + 81.0f32, y, 0u64) {
+        live.craft.clear_table()
+    }
+    kit_vanilla.mc_progress_arrow_sdk("bloodnet.crafter.arrow", 0.0f32, b.x + 95.0f32, y + 20.0f32)
+    let ready: bool = gives.item != 0u64 && lacks.is_empty()
+    let name: str = if gives.item == 0u64 { "These squares make nothing" } else { "${gives.count} ${live.names.label(gives.item)}" }
+    let it: marrow.Interaction = ui_ghost_of("bloodnet.crafter.gives", name, live.grid.show(gives.item, gives.count), ready, marrow.rect(b.x + 133.0f32, y + CELL, CELL, CELL))
+    if it.hovered && live.hand.is_empty() {
+        if ready {
+            notes.push("Click to craft, Shift-click for a stack")
+        }
+        ui_tip("bloodnet.crafter.tip", if notes.is_empty() { name } else { "${name}\n${join_text(notes, "\n")}" })
+    }
+    if !lacks.is_empty() {
+        ui_text("bloodnet.crafter.lacks", "Too few stored", b.x + 84.0f32, y + 42.0f32, UI_WARN)
+    }
+    if ready && it.clicked {
+        live.actions.push(UiAction { kind: ACT_CRAFT, slot: 0u64, item: gives.item, one: !live.shift, left: 0u64, age: 0u64 })
+    }
+}

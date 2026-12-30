@@ -1,0 +1,22 @@
+{
+  "multipart": [
+    {
+      "when": {
+        "west": "true"
+      },
+      "apply": {
+        "model": "bloodnet:block/stand_in_screen",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "west": "false"
+      },
+      "apply": {
+        "model": "bloodnet:block/stand_in_bolt",
+        "y": 270
+      }
+    }
+  ]
+}

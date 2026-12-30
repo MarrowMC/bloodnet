@@ -1,0 +1,486 @@
+{
+  "parent": "minecraft:block/block",
+  "textures": {
+    "skin": "bloodnet:block/unseen",
+    "particle": "bloodnet:block/vein"
+  },
+  "elements": [
+    {
+      "from": [
+        0,
+        0,
+        0
+      ],
+      "to": [
+        16,
+        16,
+        2
+      ],
+      "faces": {
+        "north": {
+          "texture": "#skin",
+          "tintindex": 2,
+          "cullface": "north"
+        }
+      }
+    },
+    {
+      "from": [
+        0.02,
+        0.02,
+        0
+      ],
+      "to": [
+        15.98,
+        15.98,
+        2
+      ],
+      "faces": {
+        "down": {
+          "texture": "#skin",
+          "tintindex": 2
+        },
+        "up": {
+          "texture": "#skin",
+          "tintindex": 2
+        },
+        "south": {
+          "texture": "#skin",
+          "tintindex": 2
+        },
+        "west": {
+          "texture": "#skin",
+          "tintindex": 2
+        },
+        "east": {
+          "texture": "#skin",
+          "tintindex": 2
+        }
+      }
+    },
+    {
+      "from": [
+        0,
+        0,
+        0
+      ],
+      "to": [
+        16,
+        2,
+        2
+      ],
+      "faces": {
+        "north": {
+          "texture": "#skin",
+          "tintindex": 8,
+          "cullface": "north"
+        }
+      }
+    },
+    {
+      "from": [
+        0.02,
+        0.02,
+        0
+      ],
+      "to": [
+        15.98,
+        2,
+        2
+      ],
+      "faces": {
+        "down": {
+          "texture": "#skin",
+          "tintindex": 8
+        },
+        "up": {
+          "texture": "#skin",
+          "tintindex": 8
+        },
+        "south": {
+          "texture": "#skin",
+          "tintindex": 8
+        },
+        "west": {
+          "texture": "#skin",
+          "tintindex": 8
+        },
+        "east": {
+          "texture": "#skin",
+          "tintindex": 8
+        }
+      }
+    },
+    {
+      "from": [
+        0,
+        14,
+        0
+      ],
+      "to": [
+        16,
+        16,
+        2
+      ],
+      "faces": {
+        "north": {
+          "texture": "#skin",
+          "tintindex": 8,
+          "cullface": "north"
+        }
+      }
+    },
+    {
+      "from": [
+        0.02,
+        14,
+        0
+      ],
+      "to": [
+        15.98,
+        15.98,
+        2
+      ],
+      "faces": {
+        "down": {
+          "texture": "#skin",
+          "tintindex": 8
+        },
+        "up": {
+          "texture": "#skin",
+          "tintindex": 8
+        },
+        "south": {
+          "texture": "#skin",
+          "tintindex": 8
+        },
+        "west": {
+          "texture": "#skin",
+          "tintindex": 8
+        },
+        "east": {
+          "texture": "#skin",
+          "tintindex": 8
+        }
+      }
+    },
+    {
+      "from": [
+        0,
+        2,
+        0
+      ],
+      "to": [
+        2,
+        14,
+        2
+      ],
+      "faces": {
+        "north": {
+          "texture": "#skin",
+          "tintindex": 8,
+          "cullface": "north"
+        }
+      }
+    },
+    {
+      "from": [
+        0.02,
+        2,
+        0
+      ],
+      "to": [
+        2,
+        14,
+        2
+      ],
+      "faces": {
+        "down": {
+          "texture": "#skin",
+          "tintindex": 8
+        },
+        "up": {
+          "texture": "#skin",
+          "tintindex": 8
+        },
+        "south": {
+          "texture": "#skin",
+          "tintindex": 8
+        },
+        "west": {
+          "texture": "#skin",
+          "tintindex": 8
+        },
+        "east": {
+          "texture": "#skin",
+          "tintindex": 8
+        }
+      }
+    },
+    {
+      "from": [
+        14,
+        2,
+        0
+      ],
+      "to": [
+        16,
+        14,
+        2
+      ],
+      "faces": {
+        "north": {
+          "texture": "#skin",
+          "tintindex": 8,
+          "cullface": "north"
+        }
+      }
+    },
+    {
+      "from": [
+        14,
+        2,
+        0
+      ],
+      "to": [
+        15.98,
+        14,
+        2
+      ],
+      "faces": {
+        "down": {
+          "texture": "#skin",
+          "tintindex": 8
+        },
+        "up": {
+          "texture": "#skin",
+          "tintindex": 8
+        },
+        "south": {
+          "texture": "#skin",
+          "tintindex": 8
+        },
+        "west": {
+          "texture": "#skin",
+          "tintindex": 8
+        },
+        "east": {
+          "texture": "#skin",
+          "tintindex": 8
+        }
+      }
+    },
+    {
+      "from": [
+        0,
+        0,
+        0
+      ],
+      "to": [
+        16,
+        3,
+        2
+      ],
+      "faces": {
+        "north": {
+          "texture": "#skin",
+          "tintindex": 14,
+          "cullface": "north"
+        }
+      }
+    },
+    {
+      "from": [
+        0.02,
+        0.02,
+        0
+      ],
+      "to": [
+        15.98,
+        3,
+        2
+      ],
+      "faces": {
+        "down": {
+          "texture": "#skin",
+          "tintindex": 14
+        },
+        "up": {
+          "texture": "#skin",
+          "tintindex": 14
+        },
+        "south": {
+          "texture": "#skin",
+          "tintindex": 14
+        },
+        "west": {
+          "texture": "#skin",
+          "tintindex": 14
+        },
+        "east": {
+          "texture": "#skin",
+          "tintindex": 14
+        }
+      }
+    },
+    {
+      "from": [
+        0,
+        13,
+        0
+      ],
+      "to": [
+        16,
+        16,
+        2
+      ],
+      "faces": {
+        "north": {
+          "texture": "#skin",
+          "tintindex": 14,
+          "cullface": "north"
+        }
+      }
+    },
+    {
+      "from": [
+        0.02,
+        13,
+        0
+      ],
+      "to": [
+        15.98,
+        15.98,
+        2
+      ],
+      "faces": {
+        "down": {
+          "texture": "#skin",
+          "tintindex": 14
+        },
+        "up": {
+          "texture": "#skin",
+          "tintindex": 14
+        },
+        "south": {
+          "texture": "#skin",
+          "tintindex": 14
+        },
+        "west": {
+          "texture": "#skin",
+          "tintindex": 14
+        },
+        "east": {
+          "texture": "#skin",
+          "tintindex": 14
+        }
+      }
+    },
+    {
+      "from": [
+        0,
+        3,
+        0
+      ],
+      "to": [
+        3,
+        13,
+        2
+      ],
+      "faces": {
+        "north": {
+          "texture": "#skin",
+          "tintindex": 14,
+          "cullface": "north"
+        }
+      }
+    },
+    {
+      "from": [
+        0.02,
+        3,
+        0
+      ],
+      "to": [
+        3,
+        13,
+        2
+      ],
+      "faces": {
+        "down": {
+          "texture": "#skin",
+          "tintindex": 14
+        },
+        "up": {
+          "texture": "#skin",
+          "tintindex": 14
+        },
+        "south": {
+          "texture": "#skin",
+          "tintindex": 14
+        },
+        "west": {
+          "texture": "#skin",
+          "tintindex": 14
+        },
+        "east": {
+          "texture": "#skin",
+          "tintindex": 14
+        }
+      }
+    },
+    {
+      "from": [
+        13,
+        3,
+        0
+      ],
+      "to": [
+        16,
+        13,
+        2
+      ],
+      "faces": {
+        "north": {
+          "texture": "#skin",
+          "tintindex": 14,
+          "cullface": "north"
+        }
+      }
+    },
+    {
+      "from": [
+        13,
+        3,
+        0
+      ],
+      "to": [
+        15.98,
+        13,
+        2
+      ],
+      "faces": {
+        "down": {
+          "texture": "#skin",
+          "tintindex": 14
+        },
+        "up": {
+          "texture": "#skin",
+          "tintindex": 14
+        },
+        "south": {
+          "texture": "#skin",
+          "tintindex": 14
+        },
+        "west": {
+          "texture": "#skin",
+          "tintindex": 14
+        },
+        "east": {
+          "texture": "#skin",
+          "tintindex": 14
+        }
+      }
+    }
+  ]
+}

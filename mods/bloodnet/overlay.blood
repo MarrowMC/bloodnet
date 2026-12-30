@@ -1,0 +1,480 @@
+namespace bloodnet
+
+// The analyser in the world: what there is to draw of the network the Network Tool was last
+// pointed at. It is worked out when the network or its figures change; `overlay_draw.blood` draws
+// it with every frame, and `ui_tool.blood` writes on the screen what the shapes cannot say.
+
+/// A point in blocks from the root of the network.
+@derive(Copy)
+pub struct Point {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// One straight stretch of cable, from one end that can be seen to the other.
+@derive(Copy)
+pub struct Stretch {
+    pub a: Point
+    pub b: Point
+    /// Half as thick as the cable, in blocks.
+    pub half: f32
+    pub rgba: u32
+    pub voice: Voice
+    /// Tenths of an item a second from `a` to `b` and the other way.
+    pub along: u64
+    pub against: u64
+    /// Channels it carries, and how many it can.
+    pub channels: u64
+    pub limit: u64
+    /// What most of the items are.
+    pub item: u64
+    /// There is no cable here: it leads through a channel tunnel.
+    pub hop: bool
+}
+
+/// The skin around a piece of cable. Skins never overlap, so that they can be see-through.
+@derive(Copy)
+pub struct Skin3 {
+    pub lo: Point
+    pub hi: Point
+    pub rgba: u32
+    pub voice: Voice
+    /// The ends that something else lies against, one bit for each side.
+    pub shut: u8
+}
+
+/// A group of blocks and the colour of its outline.
+pub struct Shape {
+    pub group: Group
+    pub rgba: u32
+    pub voice: Voice
+}
+
+/// A Drive that is filled like a glass.
+@derive(Copy)
+pub struct Fill {
+    pub lo: Point
+    pub hi: Point
+    /// Thousandths of it that are in use.
+    pub pm: u64
+    pub rgba: u32
+    pub voice: Voice
+    /// The sides that another Drive stands against, one bit each.
+    pub shut: u8
+}
+
+/// Something worth saying about a place.
+pub struct Note {
+    /// Where it is about, and the top of what it is about.
+    pub at: Point
+    pub top: Point
+    pub pos: Pos
+    pub sign: u64
+    pub title: str
+    /// What to do about it, for a fault.
+    pub advice: str
+    /// An item to show beside it, or 0.
+    pub item: u64
+    pub rgba: u32
+    pub voice: Voice
+    /// The larger, the sooner it is shown.
+    pub weight: u64
+    /// How many blocks it is about.
+    pub count: u64
+}
+
+/// What the player looks at.
+pub struct Focus {
+    pub spot: Option<Pos>
+    /// The way from there to the Controller, only its corners.
+    pub path: Vec<Point>
+    /// How far it has come forward, from 0 to 1.
+    pub glow: f32
+    /// The network the path was found in.
+    priv shape: u64
+}
+
+/// The overlay as it was worked out last.
+pub struct Overlay {
+    shape: u64
+    beat: u64
+    layer: Layer
+    /// The devices of the network as groups, whatever the layer.
+    groups: Vec<Group>
+    pub wires: Vec<Stretch>
+    pub skins: Vec<Skin3>
+    pub shapes: Vec<Shape>
+    /// Those that are in trouble, over the others.
+    pub alarms: Vec<Shape>
+    pub fills: Vec<Fill>
+    pub notes: Vec<Note>
+    pub focus: Focus
+    /// When the last frame was drawn.
+    pub drawn_ns: u64
+    /// What the plate says about the layer, and that text in lines of this width.
+    pub means: str
+    pub means_lines: Vec<str>
+    pub means_room: f32
+}
+
+pub fn Overlay.new() -> Overlay {
+    Overlay {
+        shape: 0u64, beat: 0u64, layer: Layer.Health
+        groups: Vec.new<Group>(), wires: Vec.new<Stretch>(), skins: Vec.new<Skin3>(), shapes: Vec.new<Shape>()
+        alarms: Vec.new<Shape>(), fills: Vec.new<Fill>(), notes: Vec.new<Note>()
+        focus: Focus { spot: .None, path: Vec.new<Point>(), glow: 0.0f32, shape: 0u64 }
+        drawn_ns: 0u64, means: "", means_lines: Vec.new<str>(), means_room: 0.0f32
+    }
+}
+
+/// The space the block or part at `pos` takes up, `gap` blocks larger on every side: its middle,
+/// in blocks from the root, and half its size. A part is the flat plate on its face.
+pub fn Scan.extent(s: Scan, pos: Pos, gap: f32) -> (Point, Point) {
+    let zero: Pos = s.spots[s.root].pos
+    let c: Cuboid = if pos.is_part() { plate_box(pos.side) } else { Cuboid.of(0i16, 0i16, 0i16, 16i16, 16i16, 16i16) }
+    let px: f32 = 0.0625f32
+    let at: Point = Point {
+        x: offset(pos.x, zero.x).to_f32() + (c.x0 + c.x1 - 16i16).to_f32() * 0.5f32 * px
+        y: offset(pos.y, zero.y).to_f32() + (c.y0 + c.y1 - 16i16).to_f32() * 0.5f32 * px
+        z: offset(pos.z, zero.z).to_f32() + (c.z0 + c.z1 - 16i16).to_f32() * 0.5f32 * px
+    }
+    let half: Point = Point {
+        x: (c.x1 - c.x0).to_f32() * 0.5f32 * px + gap
+        y: (c.y1 - c.y0).to_f32() * 0.5f32 * px + gap
+        z: (c.z1 - c.z0).to_f32() * 0.5f32 * px + gap
+    }
+    (at, half)
+}
+
+/// Where the middle of a block or part is, in blocks from the root.
+pub fn Scan.point(s: Scan, pos: Pos) -> Point {
+    s.extent(pos, 0.0f32).0
+}
+
+/// Half as thick as a cable is, in blocks. Any other block counts as a thin one.
+pub fn Kind.cable_half(k: Kind) -> f32 {
+    match k {
+        .Vein => 0.15625f32,
+        .Nerve => 0.1875f32,
+        .Artery => 0.21875f32,
+        .Spine => 0.25f32,
+        _ => 0.125f32,
+    }
+}
+
+/// Neighbours in a straight line whose links look the same.
+priv struct Chain {
+    pub spots: Vec<u64>
+    pub face: u64
+    pub run: Run
+}
+
+/// Every straight run of links. Links are found once, from their lower end, and followed for as
+/// long as they look alike.
+priv fn chains(s: Scan, layer: Layer) -> Vec<Chain> {
+    let out: Vec<Chain> = Vec.new<Chain>()
+    for i in 0u64..s.spots.len() {
+        for face in [1u64, 3u64, 5u64] {
+            let there: u64 = s.next[i * 6u64 + face]
+            if there == NONE {
+                continue
+            }
+            if !s.spots[i].kind.is_cable() && !s.spots[there].kind.is_cable() {
+                // Two devices that touch: their outlines say so already.
+                continue
+            }
+            let run: Run = link_run(s, layer, i, there)
+            let before: u64 = s.next[i * 6u64 + face - 1u64]
+            if s.spots[i].kind.is_cable() && before != NONE && same_look(link_run(s, layer, before, i), run) {
+                continue
+            }
+            let spots: Vec<u64> = [i, there]
+            let end: u64 = there
+            while s.spots[end].kind.is_cable() {
+                let next: u64 = s.next[end * 6u64 + face]
+                if next == NONE {
+                    break
+                }
+                let more: Run = link_run(s, layer, end, next)
+                if !same_look(more, run) {
+                    break
+                }
+                run.along = most(run.along, more.along)
+                run.against = most(run.against, more.against)
+                end = next
+                spots.push(end)
+            }
+            out.push(Chain { spots, face, run })
+        }
+    }
+    // The longest first: at a crossing the skin goes on along the longest.
+    out.sort_by { (a: Chain, b: Chain) -> std.Ordering => b.spots.len().cmp(a.spots.len()) }
+    out
+}
+
+/// `p` moved `by` blocks along the axis that `face` lies on.
+priv fn moved(p: Point, face: u64, by: f32) -> Point {
+    match face / 2u64 {
+        0u64 => Point { y: p.y + by, ..p },
+        1u64 => Point { z: p.z + by, ..p },
+        _ => Point { x: p.x + by, ..p },
+    }
+}
+
+/// The box around the straight line from `a` to `b`, `half` to each side of it.
+priv fn box_along(a: Point, b: Point, face: u64, half: f32) -> (Point, Point) {
+    let (h0, h1, h2): (f32, f32, f32) = match face / 2u64 {
+        0u64 => (half, 0.0f32, half),
+        1u64 => (half, half, 0.0f32),
+        _ => (0.0f32, half, half),
+    }
+    (Point { x: a.x - h0, y: a.y - h1, z: a.z - h2 }, Point { x: b.x + h0, y: b.y + h1, z: b.z + h2 })
+}
+
+/// How far the skin stands off the cable.
+priv const SKIN_GAP: f32 = 0.012f32
+
+/// The colour of a stretch in the world. White is kept for what the player looks at and for the
+/// arrows, so the busiest cable is a clear blue.
+priv fn wire_color(s: Scan, layer: Layer, r: Run) -> u32 {
+    if layer == Layer.Health && s.summary.online {
+        LAY_CALM
+    } else if layer == Layer.Traffic {
+        flow_color(r.along + r.against, s.most_flow)
+    } else {
+        r.rgba
+    }
+}
+
+/// Adds the line and the skin of a chain. `taken` are the cables whose middle has a skin already.
+priv fn Overlay.add_chain(mut o: Overlay, s: Scan, layer: Layer, c: Chain, mut taken: Vec<bool>) {
+    let last: u64 = c.spots.len() - 1u64
+    let half: f32 = 0.0f32
+    for i in c.spots {
+        if s.spots[i].kind.is_cable() {
+            let own: f32 = s.spots[i].kind.cable_half()
+            half = if own > half { own } else { half }
+        }
+    }
+    let rgba: u32 = wire_color(s, layer, c.run)
+    let voice: Voice = layer.link_voice(c.run.rgba)
+    let first: u64 = c.spots[0u64]
+    let final: u64 = c.spots[last]
+    let from: Point = s.point(s.spots[first].pos)
+    let to: Point = s.point(s.spots[final].pos)
+    let a: Point = if s.spots[first].kind.is_cable() { from } else { moved(from, c.face, 0.5f32) }
+    let b: Point = if s.spots[final].kind.is_cable() { to } else { moved(to, c.face, -0.5f32) }
+    o.wires.push(Stretch { a, b, half, rgba, voice, along: c.run.along, against: c.run.against, channels: c.run.channels, limit: c.run.limit, item: c.run.item, hop: false })
+    let skin: f32 = half + SKIN_GAP
+    let start: Point = a
+    // An end that lies against a device or another skin is never seen.
+    let (low, high): (u8, u8) = (1u8 << c.face.to_u8() / 2u8 * 2u8, 2u8 << c.face.to_u8() / 2u8 * 2u8)
+    let shut: u8 = low
+    for k in 0u64..=last {
+        let i: u64 = c.spots[k]
+        let mid: Point = s.point(s.spots[i].pos)
+        let cable: bool = s.spots[i].kind.is_cable()
+        let edge: f32 = if cable { s.spots[i].kind.cable_half() + SKIN_GAP } else { 0.5f32 }
+        let free: bool = cable && !taken[i]
+        if free {
+            taken[i] = true
+        }
+        if k == 0u64 {
+            start = moved(mid, c.face, if free { -edge } else { edge })
+            shut = if free { 0u8 } else { low }
+            continue
+        }
+        if free && k < last {
+            continue
+        }
+        // Up to the far side of the last cable, or up to whatever has its own skin here.
+        let (lo, hi): (Point, Point) = box_along(start, moved(mid, c.face, if free { edge } else { -edge }), c.face, skin)
+        o.skins.push(Skin3 { lo, hi, rgba, voice, shut: if free { shut } else { shut | high } })
+        start = moved(mid, c.face, edge)
+        shut = low
+    }
+}
+
+/// Brings the overlay up to date. Cheap when nothing changed.
+pub fn Overlay.update(mut o: Overlay, s: Scan, layer: Layer) {
+    if o.shape == s.shape && o.beat == s.beat && o.layer == layer {
+        return
+    }
+    if o.shape != s.shape {
+        o.groups = s.join([if p.kind.is_cable() || p.kind == Kind.Hub { NONE } else { p.thing() } for p in s.spots])
+    }
+    o.shape = s.shape
+    o.beat = s.beat
+    o.layer = layer
+    o.wires.clear()
+    o.skins.clear()
+    o.shapes.clear()
+    o.alarms.clear()
+    o.fills.clear()
+    let taken: Vec<bool> = Vec.filled<bool>(s.spots.len(), false)
+    for c in chains(s, layer) {
+        o.add_chain(s, layer, c, mut taken)
+    }
+    for i in 0u64..s.spots.len() {
+        let p: Spot = s.spots[i]
+        if s.hops(i) {
+            // Straight through whatever is between the two ends of the tunnel.
+            let r: Run = hop_run(s, layer, p.parent, i)
+            o.wires.push(Stretch {
+                a: s.point(s.spots[p.parent].pos), b: s.point(p.pos), half: 0.0f32, rgba: wire_color(s, layer, r), voice: layer.link_voice(r.rgba)
+                along: r.along, against: r.against, channels: r.channels, limit: r.limit, item: r.item, hop: true
+            })
+        } else if p.kind.is_part() && p.parent != NONE {
+            // From its cable to the plate.
+            let r: Run = link_run(s, layer, p.parent, i)
+            let up: u64 = (p.pos.side % 2u8).to_u64()
+            let sign: f32 = if up == 1u64 { 1.0f32 } else { -1.0f32 }
+            let face: u64 = p.pos.side.to_u64()
+            let mid: Point = s.point(s.spots[p.parent].pos)
+            let near: Point = moved(mid, face, sign * (s.spots[p.parent].kind.cable_half() + SKIN_GAP))
+            let far: Point = moved(mid, face, sign * 0.375f32)
+            let rgba: u32 = wire_color(s, layer, r)
+            let voice: Voice = layer.link_voice(r.rgba)
+            o.wires.push(Stretch { a: mid, b: far, half: 0.125f32, rgba, voice, along: r.along, against: r.against, channels: r.channels, limit: r.limit, item: r.item, hop: false })
+            let (lo, hi): (Point, Point) = if up == 1u64 { box_along(near, far, face, 0.125f32 + SKIN_GAP) } else { box_along(far, near, face, 0.125f32 + SKIN_GAP) }
+            o.skins.push(Skin3 { lo, hi, rgba, voice, shut: 3u8 << p.pos.side / 2u8 * 2u8 })
+        }
+        if layer == Layer.Storage && s.voice(layer, i).rank() >= Voice.Plain.rank() {
+            o.fills.push(fill_of(s, i))
+        }
+    }
+    for g in o.groups {
+        // A group is as loud as its loudest member. One that is in trouble has an outline of its own
+        // and leaves the group as it is.
+        let voice: Voice = Voice.Silent
+        let rgba: u32 = LAY_CALM
+        for i in g.spots {
+            let v: Voice = s.voice(layer, i)
+            if v != Voice.Loud && v.rank() > voice.rank() {
+                voice = v
+                rgba = s.world_color(layer, i)
+            }
+        }
+        o.shapes.push(Shape { group: g.clone(), rgba, voice })
+    }
+    let tags: Vec<u64> = Vec.with_capacity<u64>(s.spots.len())
+    for i in 0u64..s.spots.len() {
+        tags.push(if s.voice(layer, i) == Voice.Loud && !(layer == Layer.Channels && s.spots[i].kind.is_cable()) { s.world_color(layer, i).to_u64() } else { NONE })
+    }
+    for g in s.join(tags) {
+        o.alarms.push(Shape { rgba: s.world_color(layer, g.spots[0u64]), voice: Voice.Loud, group: g.clone() })
+    }
+    o.notes = s.notes(layer, o.groups, o.wires)
+}
+
+/// How the Drive at spot `i` is filled.
+priv fn fill_of(s: Scan, i: u64) -> Fill {
+    let p: Spot = s.spots[i]
+    let (at, half): (Point, Point) = s.extent(p.pos, 0.0f32)
+    let shut: u8 = 0u8
+    for face in 0u8..6u8 {
+        if s.at.lookup(p.pos.step(face)) is .Some(n) {
+            if s.spots[n].kind == Kind.Drive {
+                shut = shut | (1u8 << face)
+            }
+        }
+    }
+    Fill {
+        lo: Point { x: at.x - half.x, y: at.y - half.y, z: at.z - half.z }
+        hi: Point { x: at.x + half.x, y: at.y + half.y, z: at.z + half.z }
+        pm: permille(p.held, p.room)
+        rgba: s.spot_color(Layer.Storage, i).0
+        voice: s.voice(Layer.Storage, i)
+        shut
+    }
+}
+
+/// How far away a block can still be looked at, in blocks.
+priv const LOOK_FAR: f64 = 32.0f64
+
+/// The spot the ray meets first, or `NONE`. Things far away count as a little larger than they
+/// are, so that they can be hit.
+pub fn Scan.met_by(s: Scan, r: Ray) -> u64 {
+    let best: f64 = LOOK_FAR
+    let hit: u64 = NONE
+    for i in 0u64..s.spots.len() {
+        let p: Pos = s.spots[i].pos
+        // Most blocks are nowhere near the line; that is quickly seen.
+        let (dx, dy, dz): (f64, f64, f64) = (p.x.to_f64() + 0.5f64 - r.x, p.y.to_f64() + 0.5f64 - r.y, p.z.to_f64() + 0.5f64 - r.z)
+        let along: f64 = dx * r.dx + dy * r.dy + dz * r.dz
+        if along < -1.0f64 || along > best + 1.0f64 {
+            continue
+        }
+        let off: f64 = dx * dx + dy * dy + dz * dz - along * along
+        let reach: f64 = 0.9f64 + along * 0.02f64
+        if off > reach * reach {
+            continue
+        }
+        let grow: i16 = (along * 0.12f64).to_i16()
+        let c: Cuboid = if p.is_part() {
+            plate_box(p.side)
+        } else if s.spots[i].kind.is_cable() {
+            Cuboid.of(4i16, 4i16, 4i16, 12i16, 12i16, 12i16)
+        } else {
+            Cuboid.of(0i16, 0i16, 0i16, 16i16, 16i16, 16i16)
+        }
+        let wide: Cuboid = Cuboid.of(c.x0 - grow, c.y0 - grow, c.z0 - grow, c.x1 + grow, c.y1 + grow, c.z1 + grow)
+        if r.meets(p.block(), wide) is .Some(t) {
+            if t < best {
+                best = t
+                hit = i
+            }
+        }
+    }
+    hit
+}
+
+/// The way from spot `i` to the first block of the Controller, or to the root when there is none:
+/// only the points where it turns, and the ends.
+pub fn Scan.path(s: Scan, i: u64) -> Vec<Point> {
+    let out: Vec<Point> = Vec.new<Point>()
+    let route: Vec<u64> = s.route(i)
+    for k in 0u64..route.len() {
+        let p: Point = s.point(s.spots[route[k]].pos)
+        let n: u64 = out.len()
+        if n >= 2u64 && in_line(out[n - 2u64], out[n - 1u64], p) {
+            out[n - 1u64] = p
+        } else {
+            out.push(p)
+        }
+        if s.spots[route[k]].kind == Kind.Heart {
+            break
+        }
+    }
+    out
+}
+
+/// True when the three points lie on one line along an axis.
+priv fn in_line(a: Point, b: Point, c: Point) -> bool {
+    (a.x == b.x && b.x == c.x && a.y == b.y && b.y == c.y) || (a.x == b.x && b.x == c.x && a.z == b.z && b.z == c.z) || (a.y == b.y && b.y == c.y && a.z == b.z && b.z == c.z)
+}
+
+/// Seconds it takes for what the player looks at to come forward.
+priv const GLOW_SECS: f32 = 0.16f32
+
+/// Follows the player's eye: `i` is the spot looked at now, or `NONE`, and `secs` the time since
+/// the last call.
+pub fn Focus.follow(mut f: Focus, s: Scan, i: u64, secs: f32) {
+    let step: f32 = secs / GLOW_SECS
+    if i == NONE {
+        f.glow = if f.glow > step { f.glow - step } else { 0.0f32 }
+        if f.glow == 0.0f32 {
+            f.spot = .None
+        }
+        return
+    }
+    let pos: Pos = s.spots[i].pos
+    let same: bool = if f.spot is .Some(was) { was == pos } else { false }
+    if !same || f.shape != s.shape {
+        f.spot = .Some(pos)
+        f.shape = s.shape
+        f.path = s.path(i)
+    }
+    f.glow = if f.glow + step < 1.0f32 { f.glow + step } else { 1.0f32 }
+}

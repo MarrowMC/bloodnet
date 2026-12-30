@@ -1,0 +1,7 @@
+{
+  "parent": "bloodnet:block/spine_run",
+  "textures": {
+    "skin": "bloodnet:block/orange_dyed_spine",
+    "particle": "bloodnet:block/orange_dyed_spine"
+  }
+}

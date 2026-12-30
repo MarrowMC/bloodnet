@@ -1,0 +1,22 @@
+{
+  "replace": false,
+  "values": [
+    "bloodnet:capillary",
+    "bloodnet:white_dyed_capillary",
+    "bloodnet:orange_dyed_capillary",
+    "bloodnet:magenta_dyed_capillary",
+    "bloodnet:light_blue_dyed_capillary",
+    "bloodnet:yellow_dyed_capillary",
+    "bloodnet:lime_dyed_capillary",
+    "bloodnet:pink_dyed_capillary",
+    "bloodnet:gray_dyed_capillary",
+    "bloodnet:light_gray_dyed_capillary",
+    "bloodnet:cyan_dyed_capillary",
+    "bloodnet:purple_dyed_capillary",
+    "bloodnet:blue_dyed_capillary",
+    "bloodnet:brown_dyed_capillary",
+    "bloodnet:green_dyed_capillary",
+    "bloodnet:red_dyed_capillary",
+    "bloodnet:black_dyed_capillary"
+  ]
+}

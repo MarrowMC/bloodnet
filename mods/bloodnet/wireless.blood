@@ -1,0 +1,184 @@
+namespace bloodnet
+
+/// The most Wireless Boosters a Wireless Access Point holds.
+pub const BOOSTERS_MAX: u64 = 64u64
+
+/// How far a Wireless Access Point with `boosters` boosters reaches, in blocks: usually 16, and 8 more with each
+/// of them.
+pub fn Tuning.reach_of(t: Tuning, boosters: u64) -> f64 {
+    (t.reach + t.booster_reach * least(boosters, BOOSTERS_MAX)).to_f64() / 1000.0f64
+}
+
+/// Energy `boosters` boosters use each tick on top of the Access Point's own 8 BU: 1 BU for the first, and for
+/// each one more a quarter of a BU more than for the one before. All 64 use 568 BU.
+pub fn Tuning.booster_draw(t: Tuning, boosters: u64) -> u64 {
+    let b: u64 = least(boosters, BOOSTERS_MAX)
+    b * (b + 7u64) * t.booster_energy / 8u64
+}
+
+/// The item with the Terminal in it, and the name of the key that opens it.
+pub const HANDSET_PATH: str = "wireless_terminal"
+/// The same with the Crafting Terminal.
+pub const CRAFT_HANDSET_PATH: str = "wireless_crafting_terminal"
+
+/// True for the items that are a Terminal to carry around. What is said here of Wireless Terminals
+/// goes for all of them.
+pub fn is_handset(item: u64) -> bool {
+    item == id_of(HANDSET_PATH) || item == id_of(CRAFT_HANDSET_PATH)
+}
+
+/// What a Wireless Terminal remembers. The item carries only `id`.
+@derive(Copy)
+pub struct Handset {
+    pub id: u64
+    /// The Wireless Access Point it was linked at, if `linked`.
+    pub link: Pos
+    pub linked: bool
+    /// Energy in its battery.
+    pub charge: u64
+    /// Ids of the View Cells in its five slots, 0 for an empty one.
+    pub views: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    pub cards: Upgrades = Upgrades { held: [0u8; 8] }
+}
+
+/// The cards a Wireless Terminal takes.
+pub fn handset_plan() -> CardPlan {
+    CardPlan { slots: 2u64, most: [(Upgrade.Energy, 2u64)] }
+}
+
+/// Energy its battery holds: as much again with each Energy Card.
+pub fn Handset.capacity(h: Handset, t: Tuning) -> u64 {
+    t.battery * (1u64 + h.cards.count(Upgrade.Energy))
+}
+
+/// A Wireless Access Point a player can reach right now.
+@derive(Copy)
+pub struct Signal {
+    /// Node index of the Access Point.
+    pub node: u64
+    /// How far away it is, in blocks.
+    pub distance: f64
+}
+
+/// Why a Wireless Terminal does not work.
+@derive(Copy, Eq)
+pub enum NoSignal {
+    /// It was never linked.
+    NotLinked,
+    /// The Access Point it was linked at is no longer there.
+    LinkGone,
+    /// The network is not running.
+    Offline { node: u64 },
+    /// Its battery is empty.
+    Empty,
+    /// The network has no Access Point in this dimension.
+    OtherWorld,
+    /// The nearest Access Point is `away` blocks off and reaches only `reach`.
+    Far { away: u64, reach: u64 },
+}
+
+/// The words a player gets for it.
+pub fn Grid.no_signal_text(g: Grid, why: NoSignal) -> str {
+    match why {
+        .NotLinked => "This Wireless Terminal is not linked. Use it on a Wireless Access Point.",
+        .LinkGone => "The Wireless Access Point this terminal was linked to is gone. Use it on another one.",
+        .Offline { node } => "The network is offline. ${g.offline_text(node)}",
+        .Empty => "The battery is empty. Use the terminal on an Energy Cell or an Energy Acceptor to charge it.",
+        .OtherWorld => "Out of range: the network has no Wireless Access Point in this dimension.",
+        .Far { away, reach } => "Out of range: the nearest Wireless Access Point is ${group(away)} blocks away and reaches ${group(reach)}.",
+    }
+}
+
+/// The Access Point that serves the handset for a player at `(x, y, z)` in `dim`: the nearest one
+/// of the network it is linked to. Failures are given in the order a player has to fix them.
+pub fn Grid.signal(g: Grid, h: Handset, dim: i32, x: f64, y: f64, z: f64) -> Result<Signal, NoSignal> {
+    if !h.linked {
+        return .Err(NoSignal.NotLinked)
+    }
+    let .Some(home) = g.graph.find(h.link) else { return .Err(NoSignal.LinkGone) }
+    if g.graph.nodes[home].kind != Kind.AccessPoint {
+        return .Err(NoSignal.LinkGone)
+    }
+    if !g.graph.running(g.graph.nodes[home].net) {
+        return .Err(NoSignal.Offline { node: home })
+    }
+    if h.charge == 0u64 {
+        return .Err(NoSignal.Empty)
+    }
+    let net: u64 = g.graph.nodes[home].net
+    let best: Option<Signal> = .None
+    let near: Option<Signal> = .None
+    for i in 0u64..g.graph.nodes.len() {
+        let pos: Pos = g.graph.nodes[i].pos
+        if g.graph.nodes[i].kind != Kind.AccessPoint || g.graph.nodes[i].net != net || pos.dim != dim || !g.graph.online(i) {
+            continue
+        }
+        let dx: f64 = pos.x.to_f64() + 0.5f64 - x
+        let dy: f64 = pos.y.to_f64() + 0.5f64 - y
+        let dz: f64 = pos.z.to_f64() + 0.5f64 - z
+        let d: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+        if near is .Some(n) {
+            if d < n.distance {
+                near = .Some(Signal { node: i, distance: d })
+            }
+        } else {
+            near = .Some(Signal { node: i, distance: d })
+        }
+        if d >= g.graph.tuning.reach_of(g.graph.nodes[i].boosters) {
+            continue
+        }
+        if best is .Some(b) {
+            if d < b.distance {
+                best = .Some(Signal { node: i, distance: d })
+            }
+        } else {
+            best = .Some(Signal { node: i, distance: d })
+        }
+    }
+    if best is .Some(b) {
+        return .Ok(b)
+    }
+    if near is .Some(n) {
+        return .Err(NoSignal.Far { away: n.distance.ceil().to_u64(), reach: g.graph.tuning.reach_of(g.graph.nodes[n.node].boosters).floor().to_u64() })
+    }
+    .Err(if g.graph.online(home) { NoSignal.OtherWorld } else { NoSignal.Offline { node: home } })
+}
+
+/// Energy a handset uses each tick it is open, `distance` blocks from its Access Point: usually
+/// one BU a block.
+pub fn Tuning.handset_draw(t: Tuning, distance: f64) -> u64 {
+    (distance * t.handset.to_f64()).ceil().to_u64()
+}
+
+/// Makes a new handset, not linked and not charged, and returns its id.
+pub fn Grid.new_handset(mut g: Grid) -> u64 {
+    let id: u64 = g.reach.next_handset
+    g.reach.next_handset = id + 1u64
+    let nowhere: Pos = Pos.at(0i32, 0i32, 0i32, 0i32)
+    g.reach.handsets.push(Handset { id, link: nowhere, linked: false, charge: 0u64 })
+    id
+}
+
+/// Index of the handset `id` in the records.
+pub fn Grid.handset_at(g: Grid, id: u64) -> Option<u64> {
+    for i in 0u64..g.reach.handsets.len() {
+        if g.reach.handsets[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Fills the battery of the handset at index `at` from the network of the block at `node`, and
+/// returns how much went in. The network keeps what it needs to stay up.
+pub fn Grid.charge_handset(mut g: Grid, at: u64, node: u64) -> u64 {
+    if !g.graph.online(node) {
+        return 0u64
+    }
+    let state: u64 = g.graph.nets[g.graph.nodes[node].net].state
+    let missing: u64 = minus(g.reach.handsets[at].capacity(g.graph.tuning), g.reach.handsets[at].charge)
+    let spare: u64 = if g.endless(state) { missing } else { minus(g.energy_of(state), g.boot_level(state)) }
+    let got: u64 = g.drain(state, least(missing, spare))
+    g.reach.handsets[at].charge = g.reach.handsets[at].charge + got
+    got
+}

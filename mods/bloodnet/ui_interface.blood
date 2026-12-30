@@ -1,0 +1,217 @@
+namespace bloodnet
+
+priv const SHELF_H: f32 = 230.0f32
+
+/// `UiAction.kind`: hand what is in slot `slot` of the open Interface to the player, and put
+/// what is in inventory slot `slot` into it.
+pub const ACT_SHELF_TAKE: u8 = 91u8
+pub const ACT_SHELF_PUT: u8 = 92u8
+
+/// Carries out what the player did with the slots of the Interface at `node`.
+pub fn Live.shelf_action(mut live: Live, node: u64, a: UiAction) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !live.grid.graph.nodes[node].kind.is_interface() {
+        return
+    }
+    if a.kind == ACT_SHELF_TAKE {
+        let have: Stack = live.grid.graph.nodes[node].shelf.have[a.slot]
+        if have.count == 0u64 || live.grid.stuff_of(have.item) == Stuff.Fluids {
+            return
+        }
+        let got: u64 = hand_over(mut live, have.item, have.count)
+        if got == 0u64 {
+            live.say("Your inventory is full.")
+        } else {
+            let _: u64 = live.grid.shelf_pull(node, a.slot, have.item, got, false)
+            live.dirty = true
+        }
+        return
+    }
+    let slot: u16 = inv_slot(a.slot)
+    let h: Held = live.grid.held(marrow.WorldRead.player_slot_get(live.screen_player, slot))
+    let item: u64 = live.grid.number_in(h)
+    let fits: u64 = live.grid.shelf_put(node, item, h.count, true)
+    if fits == 0u64 {
+        if h.count > 0u64 {
+            live.say("No slot takes this. A slot that is set takes only what it is set to.")
+        }
+    } else if live.grid.set_slot(live.screen_player, slot, Held { item: h.item, count: h.count - fits, aux: h.aux }) {
+        live.grid.note_stack(h.item, h.count)
+        let _: u64 = live.grid.shelf_put(node, item, fits, false)
+        live.dirty = true
+    }
+}
+
+/// How much one press of the small and of the large buttons changes the amount of `item`.
+priv fn Grid.shelf_steps(g: Grid, item: u64) -> (u64, u64) {
+    if g.stuff_of(item) == Stuff.Fluids { (BUCKET / 10u64, BUCKET) } else { (1u64, 10u64) }
+}
+
+/// A click on inventory slot `at` while the screen of the Interface at `node` is open: the item there
+/// and how many there are is what the picked slot, or the next empty one, is set to. With the right
+/// button a full bucket stands for its fluid, and any other item for one.
+priv fn Live.pick_wish(mut live: Live, node: u64, at: u64, right: bool) {
+    if at >= live.inv.len() || live.inv[at].item == 0u64 {
+        return
+    }
+    let slot: u64 = if live.bus_slot < SHELF_SLOTS && live.grid.graph.nodes[node].bus.list[live.bus_slot] == 0u64 { live.bus_slot } else { NONE }
+    if slot == NONE && live.offer_cards(node, at, right) {
+        return
+    }
+    for i in 0u64..SHELF_SLOTS {
+        if slot == NONE && live.grid.graph.nodes[node].bus.list[i] == 0u64 {
+            slot = i
+        }
+    }
+    if slot == NONE {
+        live.say("All nine slots are set. Right-click one to clear it.")
+        return
+    }
+    let item: u64 = live.inv[at].item
+    let count: u64 = if right { 1u64 } else { live.inv[at].count }
+    let fluid: u64 = if right { live.catalog.fluid_of_bucket(item) } else { 0u64 }
+    if fluid != 0u64 {
+        live.grid.fluids.insert(fluid, true)
+        item = fluid
+        count = BUCKET
+    }
+    live.grid.shelf_set(node, slot, item, count)
+    live.bus_slot = slot
+    live.dirty = true
+}
+
+/// One of the slots: `st` as it is shown, with a line under a fluid.
+priv fn draw_shelf_slot(live: Live, id: str, label: str, st: Stack, lit: bool, r: marrow.Rect) -> marrow.Interaction needs { marrow.Ui } {
+    let fluid: bool = st.item != 0u64 && live.grid.stuff_of(st.item) == Stuff.Fluids
+    let it: marrow.Interaction = ui_ghost_of(id, if st.item == 0u64 { label.clone() } else { live.names.label(st.item) }, live.grid.show(live.catalog.icon_of(st.item), if fluid { 1u64 } else { st.count }), lit, r)
+    if fluid {
+        ui_rect(r.x + 2.0f32, r.y + 15.0f32, 14.0f32, 1.0f32, 0x4AA3DFFFu32)
+    }
+    it
+}
+
+/// The nine slots as they are set, and right below them what is in them, in the columns of the
+/// inventory.
+priv fn draw_shelf(mut live: Live, node: u64, x: f32, y: f32) needs { marrow.Ui } {
+    for i in 0u64..SHELF_SLOTS {
+        let at: f32 = x + i.to_f32() * 18.0f32
+        let want: Stack = Stack { item: live.grid.graph.nodes[node].bus.list[i], count: live.grid.graph.nodes[node].shelf.much[i] }
+        let top: marrow.Rect = marrow.rect(at, y, 18.0f32, 18.0f32)
+        let it: marrow.Interaction = draw_shelf_slot(live, "bloodnet.shelf.want.${i}", "Not set", want, live.bus_slot == i, top)
+        if it.hovered {
+            ui_tip("bloodnet.shelf.want.tip", if want.item == 0u64 {
+                "Click an item in your inventory to keep it in stock\nRight-click a full bucket there for its fluid"
+            } else {
+                "Keeps ${amount_exact(live.grid.stuff_of(want.item), want.count)} ${live.names.label(want.item)}\nClick to change how many, right-click to clear"
+            })
+        }
+        if it.right_clicked {
+            live.grid.shelf_set(node, i, 0u64, 0u64)
+            live.dirty = true
+        }
+        if it.clicked {
+            live.bus_slot = i
+        }
+        let have: Stack = live.grid.graph.nodes[node].shelf.have[i]
+        let low: marrow.Rect = marrow.rect(at, y + 18.0f32, 18.0f32, 18.0f32)
+        let held: marrow.Interaction = draw_shelf_slot(live, "bloodnet.shelf.have.${i}", "Empty", have, false, low)
+        if held.hovered {
+            let fluid: bool = have.count > 0u64 && live.grid.stuff_of(have.item) == Stuff.Fluids
+            ui_tip("bloodnet.shelf.have.tip", if have.count == 0u64 {
+                "Empty\nShift-click something in your inventory to put it in"
+            } else {
+                "${amount_exact(live.grid.stuff_of(have.item), have.count)} ${live.names.label(have.item)}${if fluid { "" } else { "\nClick to take it" }}"
+            })
+        }
+        if held.clicked && have.count > 0u64 {
+            ask(mut live, ACT_SHELF_TAKE, i)
+        }
+    }
+}
+
+/// The buttons that change how many the picked slot is set to.
+priv fn draw_much(mut live: Live, th: kit_vanilla.VanillaTheme, node: u64, x: f32, y: f32) needs { marrow.Ui } {
+    let slot: u64 = live.bus_slot
+    if slot >= SHELF_SLOTS || live.grid.graph.nodes[node].bus.list[slot] == 0u64 {
+        ui_text("bloodnet.shelf.hint", "Click a slot to say how many", x, y + 3.0f32, UI_DIM)
+        return
+    }
+    let item: u64 = live.grid.graph.nodes[node].bus.list[slot]
+    let much: u64 = live.grid.graph.nodes[node].shelf.much[slot]
+    let stuff: Stuff = live.grid.stuff_of(item)
+    let (small, large): (u64, u64) = live.grid.shelf_steps(item)
+    let full: u64 = live.grid.shelf_most(item)
+    let next: u64 = much
+    let words: [str; 2] = if stuff == Stuff.Fluids { ["1", "0.1"] } else { ["10", "1"] }
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.shelf.less.0", "-${words[0]}", true, marrow.rect(x, y, 22.0f32, 13.0f32)) {
+        next = most(minus(much, large), small)
+    }
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.shelf.less.1", "-${words[1]}", true, marrow.rect(x + 23.0f32, y, 22.0f32, 13.0f32)) {
+        next = most(minus(much, small), small)
+    }
+    let shown: str = amount_exact(stuff, much)
+    ui_text("bloodnet.shelf.much", shown, (x + 69.0f32 - ui_text_w(shown) * 0.5f32).floor(), y + 3.0f32, UI_TEXT)
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.shelf.more.1", "+${words[1]}", true, marrow.rect(x + 93.0f32, y, 22.0f32, 13.0f32)) {
+        next = much + small
+    }
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.shelf.more.0", "+${words[0]}", true, marrow.rect(x + 116.0f32, y, 22.0f32, 13.0f32)) {
+        // From one it goes to ten, not to eleven.
+        next = if much == small { large } else { much + large }
+    }
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.shelf.full", "Full", true, marrow.rect(x + 139.0f32, y, 23.0f32, 13.0f32)) {
+        next = full
+    }
+    if next != much {
+        live.grid.shelf_set(node, slot, item, next)
+        live.dirty = true
+    }
+}
+
+/// The Interface screen: what it keeps, what is in it, how that is going, its card and priority, and
+/// the player's inventory to choose from.
+pub fn draw_interface(mut live: Live) needs { marrow.Ui } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let .Some(node) = live.grid.graph.find(live.screen_pos) else {
+        live.want_close = true
+        return
+    }
+    let kind: Kind = live.grid.graph.nodes[node].kind
+    if !kind.is_interface() {
+        live.want_close = true
+        return
+    }
+    let (ox, oy): (f32, f32) = ui_slim(th, "bloodnet.shelf", kind.label(), SHELF_H)
+    if kit_vanilla.mc_button_sdk(th, "bloodnet.close", "Done", true, marrow.rect(ox + GAME_W - 46.0f32, oy + 3.0f32, 38.0f32, 13.0f32)) {
+        live.want_close = true
+    }
+    if live.grid.graph.nodes[node].upgrades.has(Upgrade.Fuzzy) {
+        let wear: Wear = live.grid.graph.nodes[node].wear
+        if side_choice(th, "bloodnet.shelf.wear", wear.word(), "Fuzzy Card\n${wear.text()}", ox, oy, 0u64) {
+            live.grid.graph.nodes[node].wear = wear.next()
+            live.grid.graph.nodes[node].bus.stir()
+            live.dirty = true
+        }
+    }
+    let x: f32 = ox + GAME_SLOTS
+    ui_text("bloodnet.shelf.title", "Keeps in stock, and has here", x, oy + 18.0f32, UI_TEXT)
+    draw_shelf(mut live, node, x, oy + 28.0f32)
+    draw_side_cards(mut live, node, ox, oy)
+    draw_much(mut live, th, node, x, oy + 66.0f32)
+
+    let online: bool = live.grid.graph.online(node)
+    let note: BusNote = live.grid.graph.nodes[node].bus.note
+    let color: u32 = if !online { UI_BAD } else if note is .Moving | .Fresh | .Crafting { UI_OK } else { UI_WARN }
+    marrow.Ui.surface(marrow.rect(x, oy + 81.0f32, LIST_W, 36.0f32), ui_fill(UI_WELL, UI_LINE))
+    ui_rect(x, oy + 81.0f32, 2.0f32, 36.0f32, color)
+    let doing: str = if online { live.grid.shelf_text(node, live.names) } else { live.grid.offline_text(node) }
+    let _: f32 = ui_paragraph("bloodnet.shelf.doing", doing, x + 6.0f32, oy + 85.0f32, LIST_W - 10.0f32, 3u64, if color == UI_OK { UI_TEXT } else { color })
+    draw_rank(mut live, th, node, x, oy + 119.0f32)
+    let (slot, act): (i32, marrow.SlotAction) = live.draw_bag(th, x, oy + 135.0f32)
+    if slot < 0i32 {
+        return
+    }
+    if act is .QuickMove {
+        ask(mut live, ACT_SHELF_PUT, slot.to_u64())
+    } else if act is .PickupAll | .PickupHalf {
+        live.pick_wish(node, slot.to_u64(), act is .PickupHalf)
+    }
+}

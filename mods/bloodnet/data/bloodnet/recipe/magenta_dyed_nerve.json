@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "group": "bloodnet:dyed_nerve",
+  "pattern": [
+    "CCC",
+    "CDC",
+    "CCC"
+  ],
+  "key": {
+    "C": "#bloodnet:nerve",
+    "D": "minecraft:magenta_dye"
+  },
+  "result": {
+    "id": "bloodnet:magenta_dyed_nerve",
+    "count": 8
+  }
+}
