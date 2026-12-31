@@ -81,7 +81,7 @@ priv fn no_skin() -> Skin {
 
 pub fn load_skin(path: str) -> Skin needs { marrow.Core, marrow.Gpu, marrow.Assets } {
     let skin: Skin = no_skin()
-    let hash: u64 = marrow.channel_hash("assets/bloodnet/parts/${path}.part")
+    let hash: u64 = marrow.channel_hash("assets/bloodnet/data/parts/${path}.bin")
     let buf: Vec<u8> = Vec.filled<u8>(PART_FILE_MAX, 0u8)
     let got: i64 = marrow.Assets.read_asset(hash, mut buf.view_of_mut())
     if got <= 0i64 || got.to_u64() > PART_FILE_MAX {

@@ -176,7 +176,7 @@ pub fn ArtFile.decode(bytes: [u8]) -> Option<ArtFile> {
 priv fn LineArt.load(mut a: LineArt) needs { marrow.Core, marrow.Gpu, marrow.Assets } {
     a.ready = true
     let buf: Vec<u8> = Vec.filled<u8>(FAB_FILE_MAX, 0u8)
-    let got: i64 = marrow.Assets.read_asset(marrow.channel_hash("assets/bloodnet/live/fab.pix"), mut buf.view_of_mut())
+    let got: i64 = marrow.Assets.read_asset(marrow.channel_hash("assets/bloodnet/data/live/fab.bin"), mut buf.view_of_mut())
     if got < 0i64 || got.to_u64() > FAB_FILE_MAX {
         marrow.Core.log(marrow.LogLevel.Error, "bloodnet: cannot read the pictures of the fabrication lines (${got})")
         return
