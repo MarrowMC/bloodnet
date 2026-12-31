@@ -757,18 +757,18 @@ def main():
         shown = parts.TORCHES[path]() if path in parts.TORCHES else model
         write_model(path, shown)
         write(f"assets/{NS}/models/item/{path}.json", {"parent": f"{NS}:block/{path}", "display": part_display(path, shown)})
-        write(f"assets/{NS}/parts/{path}.part", parts.encode(model, dyed=path in parts.DYED))
+        write(f"assets/{NS}/data/parts/{path}.bin", parts.encode(model, dyed=path in parts.DYED))
         lang[f"item.{NS}.{path}"] = name
     for path, make in parts.SWITCHED:
-        write(f"assets/{NS}/parts/{path}.part", parts.encode(make(), dyed=path in parts.DYED))
+        write(f"assets/{NS}/data/parts/{path}.bin", parts.encode(make(), dyed=path in parts.DYED))
     for path, model, glass in parts.cables():
-        write(f"assets/{NS}/parts/{path}.part", parts.encode(model, glass, True))
+        write(f"assets/{NS}/data/parts/{path}.bin", parts.encode(model, glass, True))
     for path, data in parts.lines():
-        write(f"assets/{NS}/parts/{path}.part", data)
+        write(f"assets/{NS}/data/parts/{path}.bin", data)
     for model in tunnels.meshes():
-        write(f"assets/{NS}/parts/{model.name}.part", parts.encode(model))
-    write(f"assets/{NS}/parts/jar.part", parts.encode(parts.jar(), True))
-    write(f"assets/{NS}/parts/workcell_light.part", parts.encode(providers.assembler_light()))
+        write(f"assets/{NS}/data/parts/{model.name}.bin", parts.encode(model))
+    write(f"assets/{NS}/data/parts/jar.bin", parts.encode(parts.jar(), True))
+    write(f"assets/{NS}/data/parts/workcell_light.bin", parts.encode(providers.assembler_light()))
     # A cable or a Hub with parts is one of these blocks, one for each set of faces that carry
     # something (see `stand_in_path` in defs.blood). The mod draws the cable and its parts, but
     # Marrow draws a mod's meshes after water and stained glass, so nothing of them shows behind
@@ -835,8 +835,8 @@ def main():
     for name in WIPED:
         write_recipe("wipe_" + name, {"type": "minecraft:crafting_shapeless", "category": "misc", "ingredients": [bn(name)]},
                      "blank_pattern", 1)
-    write(f"assets/{NS}/live/drive.pix", drives.picture_file())
-    write(f"assets/{NS}/live/fab.pix", wafers.file())
+    write(f"assets/{NS}/data/live/drive.bin", drives.picture_file())
+    write(f"assets/{NS}/data/live/fab.bin", wafers.file())
     write("wafers_gen.blood", wafers.blood())
     write("rigs_gen.blood", wafers.rigs())
     looks_blood()
