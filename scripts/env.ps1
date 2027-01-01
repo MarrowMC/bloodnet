@@ -7,7 +7,7 @@
 
 $local = Join-Path $env:USERPROFILE '.local'
 $llvmBin = Join-Path $local 'llvm-21.1.8\bin'      # Clang, lld-link, LLVM-C.dll
-$bloodBin = Join-Path $local 'blood-0.0.29\bin'    # blood.exe, bdev.exe
+$bloodBin = Join-Path $local 'blood-0.0.30\bin'    # blood.exe, bdev.exe
 $marrowShare = Join-Path $local 'share\marrow'     # Minecraft itself
 
 foreach ($dir in @($llvmBin, $bloodBin)) {
