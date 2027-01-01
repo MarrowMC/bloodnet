@@ -14,9 +14,6 @@ pub enum Errand {
     Swap,
 }
 
-/// Longest side of a piece that can be turned or carried to another dimension. The game takes
-/// no larger pictures.
-pub const TURN_SIDE: i32 = 48i32
 /// Blocks between a port and the piece it sets down when no pylons say where.
 priv const APART: i32 = 2i32
 /// How far from its port a piece can be set down.
@@ -140,12 +137,6 @@ pub fn Grid.errand_fault(g: Grid, node: u64, berth: u64, frame: PylonFrame, what
     if what != Errand.Lift {
         let at: u64 = g.reach.spatial.piece_at(b.piece)
         let size: Bounds = g.reach.spatial.pieces[at].size
-        if size.longest() > TURN_SIDE && b.turn != 0u8 {
-            return .Some("A piece of more than ${TURN_SIDE} blocks on a side cannot be turned.")
-        }
-        if size.longest() > TURN_SIDE && g.reach.spatial.pieces[at].dim != b.pos.dim {
-            return .Some("A piece of more than ${TURN_SIDE} blocks on a side stays in the dimension it is from.")
-        }
         if what == Errand.Swap && size.turned(b.turn) != frame.inner.bare() {
             return .Some("What is in the cell is ${size_text(size.turned(b.turn))}, and the pylons frame ${size_text(frame.inner)}. They must be the same.")
         }
