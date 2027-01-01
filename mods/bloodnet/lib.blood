@@ -43,6 +43,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.WorldWrite } {
             live.unwire.clear()
             live.replaced = Replaced.new()
             live.reach = ReachLive.new()
+            live.catalog.revision = .None
             live.cookbook = Cookbook.new()
             live.craft = CraftUi.new()
             live.stock = StockList.new()

@@ -4,25 +4,52 @@ namespace bloodnet
 // says what is on it. When that data is lost, or a stand-in got there by a command, only the blank
 // block is left. It is then turned into what can still be told from it.
 
-/// Layers of 16 blocks that are searched, and the lowest block of the first.
+/// Layers of 16 blocks that are searched, the lowest block of the first, and layers per tick.
 priv const MEND_LAYERS: i32 = 24i32
 priv const MEND_BOTTOM: i32 = -64i32
-/// Ticks between two looks for chunks that were loaded in the meantime.
+priv const MEND_STEP: i32 = 4i32
+/// Ticks between looks for the first loaded chunks when a recovery pass starts.
 priv const MEND_EVERY: u64 = 40u64
-/// Most chunks that are looked at in one go.
+/// Most chunks queued and remembered in one recovery pass.
 priv const MEND_CHUNKS: u64 = 2048u64
+/// A world without a legacy save whose age at load is within this many ticks is treated as new.
+priv const MEND_FRESH_TICKS: i64 = 200i64
 
 /// The search for stand-ins that bloodnet knows nothing about.
 pub struct Mending {
-    /// True in a world that bloodnet has no data for.
+    /// True while a world without a `BNETSAV2` save still needs its one-time recovery pass.
     pub on: bool
-    /// Chunks still to search, as positions of their corner, and those that were searched.
+    /// True when an older `BNETSAV1` save is present, so the world is never treated as new.
+    pub legacy: bool
+    /// True once the world's age has been checked.
+    pub checked: bool
+    /// True once the initially loaded chunks have been queued; later exploration is not scanned.
+    pub gathered: bool
+    /// Next 16-block layer (`0..MEND_LAYERS`) to search in the chunk at the back of `todo`.
+    pub layer: i32
+    /// Chunks still to search, as positions of their corner, and those that were queued.
     pub todo: Vec<Pos>
     pub seen: Map<Pos, bool>
+    /// Reused 16x16x16 section buffer, allocated only while a recovery pass is running.
+    pub states: Vec<u32>
 }
 
 pub fn Mending.new() -> Mending {
-    Mending { on: false, todo: Vec.new<Pos>(), seen: Map.new<Pos, bool>() }
+    Mending {
+        on: false,
+        legacy: false,
+        checked: false,
+        gathered: false,
+        layer: 0i32,
+        todo: Vec.new<Pos>(),
+        seen: Map.new<Pos, bool>(),
+        states: Vec.new<u32>(),
+    }
+}
+
+/// Ends the recovery pass and releases its queued chunks and scratch buffer.
+pub fn Mending.stop(mut m: Mending) {
+    m = Mending.new()
 }
 
 /// How far `p` is from `(x, z)`, squared.
@@ -70,19 +97,49 @@ pub fn Live.mend(mut live: Live, pos: Pos, state: u32) -> bool {
     true
 }
 
-/// Searches one loaded chunk a tick for blank stand-ins, in a world that bloodnet has no data for.
+/// Runs one bounded recovery pass over the initially loaded chunks of an existing world that has no
+/// `BNETSAV2` save, scanning at most `MEND_STEP` 16x16x16 layers per tick. Brand-new worlds stop at
+/// once without scanning; stand-ins outside the initial pass are still mended on click or placement.
 pub fn Live.run_mending(mut live: Live) needs { marrow.Core, marrow.WorldRead } {
-    if !live.mending.on || live.shapes.off {
+    if !live.mending.on {
+        return
+    }
+    if !live.mending.checked {
+        if live.mending.legacy {
+            live.mending.checked = true
+        } else if marrow.WorldRead.world_info(0i32) is .Some(info) {
+            if info.game_time <= live.grid.tick.to_i64() + MEND_FRESH_TICKS {
+                live.mending.stop()
+                return
+            }
+            live.mending.checked = true
+        } else if live.grid.tick % MEND_EVERY == 0u64 {
+            live.mending.checked = true
+        } else {
+            return
+        }
+    }
+    if live.shapes.off {
         return
     }
     if live.mending.todo.is_empty() {
+        if live.mending.gathered {
+            live.mending.stop()
+            return
+        }
         if live.grid.tick % MEND_EVERY != 0u64 {
             return
         }
         let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
         let loaded: Vec<marrow.ChunkCoord> = Vec.filled<marrow.ChunkCoord>(MEND_CHUNKS, marrow.chunk_coord_empty())
         let n: u32 = marrow.WorldRead.loaded_chunks(dim, 0u32, mut loaded.view_of_mut())
+        if n == 0u32 {
+            return
+        }
         for i in 0u64..n.to_u64() {
+            if live.mending.seen.len() >= MEND_CHUNKS {
+                break
+            }
             let corner: Pos = Pos.at(dim, loaded[i].cx * 16i32, 0i32, loaded[i].cz * 16i32)
             if !live.mending.seen.contains(corner) {
                 live.mending.seen.insert(corner, true)
@@ -93,28 +150,46 @@ pub fn Live.run_mending(mut live: Live) needs { marrow.Core, marrow.WorldRead } 
         let at: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
         let (x, z): (i32, i32) = (at.x.floor().to_i32() - 8i32, at.z.floor().to_i32() - 8i32)
         live.mending.todo.sort_by { (a: Pos, b: Pos) -> std.Ordering => b.apart(x, z).cmp(a.apart(x, z)) }
+        live.mending.gathered = true
+        live.mending.layer = 0i32
+        if live.mending.todo.is_empty() {
+            live.mending.stop()
+        }
         return
+    }
+    if live.mending.states.len() != 4096u64 {
+        live.mending.states = Vec.filled<u32>(4096u64, 0u32)
     }
     let last: u64 = live.mending.todo.len() - 1u64
     let corner: Pos = live.mending.todo[last]
-    live.mending.todo.truncate(last)
-    let states: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    let from: i32 = live.mending.layer
+    let end: i32 = if from + MEND_STEP < MEND_LAYERS { from + MEND_STEP } else { MEND_LAYERS }
     let mended: u64 = 0u64
-    for layer in 0i32..MEND_LAYERS {
+    for layer in from..end {
         let y: i32 = MEND_BOTTOM + layer * 16i32
-        let _: u32 = marrow.WorldRead.get_blocks(corner.dim, corner.x, y, corner.z, 16u32, 16u32, 16u32, mut states.view_of_mut())
+        let _: u32 = marrow.WorldRead.get_blocks(corner.dim, corner.x, y, corner.z, 16u32, 16u32, 16u32, mut live.mending.states.view_of_mut())
         for i in 0u64..4096u64 {
+            let st: u32 = live.mending.states[i]
             // Vanilla blocks have the low numbers, and an unloaded place the highest.
-            if states[i] < live.shapes.first || states[i] == marrow.BLOCK_UNLOADED {
+            if st < live.shapes.first || st == marrow.BLOCK_UNLOADED {
                 continue
             }
             let k: i32 = i.to_i32()
-            if live.mend(Pos.at(corner.dim, corner.x + k % 16i32, y + k / 256i32, corner.z + k / 16i32 % 16i32), states[i]) {
+            if live.mend(Pos.at(corner.dim, corner.x + k % 16i32, y + k / 256i32, corner.z + k / 16i32 % 16i32), st) {
                 mended += 1u64
             }
         }
     }
+    if end >= MEND_LAYERS {
+        live.mending.todo.truncate(last)
+        live.mending.layer = 0i32
+    } else {
+        live.mending.layer = end
+    }
     if mended > 0u64 {
         marrow.Core.log(marrow.LogLevel.Warn, "bloodnet: put ${mended} blocks right whose parts are not in the world's save")
+    }
+    if live.mending.todo.is_empty() && live.mending.gathered {
+        live.mending.stop()
     }
 }

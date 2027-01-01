@@ -203,3 +203,99 @@ test "the game's lists are read as Marrow writes them" {
     assert named.read_tags(tags.view_of()[0u64..tags.len() - 1u64]) is .None
     assert from_hex("0aff").view_of() == [10u8, 255u8] && from_hex("0g").is_empty()
 }
+
+priv fn pt_vcat_hex(count: u32) -> str {
+    let b: Vec<u8> = Vec.new<u8>()
+    b.push_u32_le(0x54414356u32)
+    b.push_u32_le(1u32)
+    b.push_u32_le(count)
+    b.push_u32_le(0u32)
+    for i in 0u32..count {
+        let path: str = "a:${i}"
+        let name: str = "N${i}"
+        b.push(0u8)
+        b.push(64u8)
+        b.push_u16_le(path.len().to_u16())
+        b.push_u16_le(name.len().to_u16())
+        b.push_u16_le(0u16)
+        b.push_u32_le(0u32)
+        b.push_u64_le(0u64)
+        b.push_str(path)
+        b.push_str(name)
+    }
+    prim.encode_hex_bytes(b.view_of())
+}
+
+priv fn pt_mtag_hex(member: u64) -> str {
+    let b: Vec<u8> = Vec.new<u8>()
+    for v in [0x4741544Du32, 1u32, 1u32, 1u32, 0u32, 0u32, 1u32, 1u32, 1u32, 1u32, 0u32, 0u32] {
+        b.push_u32_le(v)
+    }
+    b.push_u64_le(60u64)
+    b.push_u32_le(0u32)
+    b.push_u32_le(1u32)
+    b.push_u64_le(member)
+    prim.encode_hex_bytes(b.view_of())
+}
+
+test "the catalogue is not re-read every 200 ticks until data_revision changes or a world loads" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let v1: str = pt_vcat_hex(1u32)
+    let v2: str = pt_vcat_hex(2u32)
+    let t1: str = pt_mtag_hex(8u64)
+    let t2: str = pt_mtag_hex(9u64)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.service_bus.data_revision = 1u64
+        st.config.insert("ui.vanilla_catalog_vcat_hex", v1.clone())
+        st.config.insert("ui.vanilla_tags_mtag_hex", t1.clone())
+    })
+
+    let live: Live = live_fresh()
+    provide { marrow.SimHost(s) } {
+        live.grid.tick = 1u64
+        live.run_catalog()
+    }
+    assert live.catalog.ready() && live.catalog.things.len() == 1u64 && live.catalog.revision == .Some(1u64)
+    assert live.catalog.members(60u64) == [8u64]
+
+    // Changing the backing strings without bumping data_revision is ignored on tick 201 (no re-fetch).
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.config.insert("ui.vanilla_catalog_vcat_hex", v2.clone())
+    })
+    provide { marrow.SimHost(s) } {
+        live.grid.tick = 201u64
+        live.run_catalog()
+    }
+    assert live.catalog.things.len() == 1u64 && live.catalog.revision == .Some(1u64)
+
+    // Bumping data_revision (as /reload does) re-reads the catalogue.
+    marrow.sim_set_data_revision(s, 2u64)
+    provide { marrow.SimHost(s) } {
+        live.grid.tick = 401u64
+        live.run_catalog()
+    }
+    assert live.catalog.things.len() == 2u64 && live.catalog.revision == .Some(2u64)
+
+    // A same-length tag change on /reload is also picked up.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.config.insert("ui.vanilla_tags_mtag_hex", t2.clone())
+    })
+    marrow.sim_set_data_revision(s, 3u64)
+    provide { marrow.SimHost(s) } {
+        live.grid.tick = 601u64
+        live.run_catalog()
+    }
+    assert live.catalog.members(60u64) == [9u64] && live.catalog.revision == .Some(3u64)
+
+    // Clearing revision (as on_world_load does) re-checks once and latches the current revision.
+    live.catalog.revision = .None
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.config.insert("ui.vanilla_catalog_vcat_hex", v1.clone())
+    })
+    provide { marrow.SimHost(s) } {
+        live.grid.tick = 801u64
+        live.run_catalog()
+    }
+    assert live.catalog.things.len() == 1u64 && live.catalog.revision == .Some(3u64)
+}
