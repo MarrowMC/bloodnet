@@ -335,3 +335,110 @@ test "a stand-in without anything behind it becomes a cable or air" {
     assert live.mend(a.step(FACE_UP), held)
     assert live.hung.len() == 1u64 && live.hung[0u64].state == 0u32
 }
+
+test "a fresh world skips mending and writes an empty save so later loads stay off" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_world_info(s, 0i32, marrow.WorldInfo { game_time: 1i64, ..marrow.world_info_empty() })
+    marrow.sim_set_chunk_loaded(s, 0i32, 0i32, 0i32, true)
+
+    let live: Live = live_fresh()
+    live.shapes = Shapes.new()
+    provide { marrow.SimHost(s) } {
+        live.hydrate()
+        assert live.dirty && live.mending.on && !live.mending.legacy
+        live.grid.tick = 1u64
+        live.run_mending()
+        // Stopped immediately on a fresh world without queueing chunks or allocating scratch.
+        assert !live.mending.on && live.mending.todo.is_empty() && live.mending.seen.is_empty() && live.mending.states.is_empty()
+        live.persist(true)
+        assert !live.dirty
+    }
+
+    // Even after the world ages, reloading sees the persisted empty BNETSAV2 blob and stays off.
+    marrow.sim_set_world_info(s, 0i32, marrow.WorldInfo { game_time: 50000i64, ..marrow.world_info_empty() })
+    let again: Live = live_fresh()
+    again.shapes = Shapes.new()
+    provide { marrow.SimHost(s) } {
+        again.hydrate()
+    }
+    assert !again.mending.on && !again.dirty && !again.save_broken
+}
+
+test "mending recovers an older or legacy world in bounded 4-layer steps and stops after one pass" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_world_info(s, 0i32, marrow.WorldInfo { game_time: 1000i64, ..marrow.world_info_empty() })
+    marrow.sim_set_chunk_loaded(s, 0i32, 0i32, 0i32, true)
+
+    let live: Live = live_fresh()
+    live.shapes = Shapes.new()
+    let cabled: u32 = live.shapes.stand_in(9u8, 1u8, true)
+    // Y = 64 sits in layer 8 (MEND_BOTTOM = -64, 8 * 16 = 128), so step 3 (layers 8..12) reaches it.
+    let target: Pos = Pos.at(0i32, 2i32, 64i32, 3i32)
+    provide { marrow.SimHost(s) } {
+        marrow.WorldWrite.set_block(0i32, target.x, target.y, target.z, cabled)
+        live.hydrate()
+        assert live.mending.on && !live.mending.legacy
+
+        // Tick 40 gathers the initially loaded chunk without scanning it yet.
+        live.grid.tick = 40u64
+        live.run_mending()
+        assert live.mending.gathered && live.mending.todo.len() == 1u64 && live.mending.seen.len() == 1u64 && live.mending.layer == 0i32
+
+        // Steps 1 and 2 scan layers 0..4 and 4..8 (4 sections / 16,384 blocks per tick).
+        live.grid.tick = 41u64
+        live.run_mending()
+        assert live.mending.layer == 4i32 && live.grid.graph.find(target) is .None
+        live.grid.tick = 42u64
+        live.run_mending()
+        assert live.mending.layer == 8i32 && live.grid.graph.find(target) is .None
+
+        // Step 3 scans layers 8..12 and mends the orphaned stand-in at Y = 64.
+        live.grid.tick = 43u64
+        live.run_mending()
+        assert live.mending.layer == 12i32 && live.grid.graph.find(target) is .Some(_)
+
+        // Steps 4..6 finish layers 12..24, turn mending off, and release todo/seen/states.
+        for t in [44u64, 45u64, 46u64] {
+            live.grid.tick = t
+            live.run_mending()
+        }
+        assert !live.mending.on && live.mending.todo.is_empty() && live.mending.seen.is_empty() && live.mending.states.is_empty()
+
+        // Newly explored chunks loaded later do not restart mending.
+        marrow.sim_set_chunk_loaded(s, 0i32, 5i32, 5i32, true)
+        live.grid.tick = 80u64
+        live.run_mending()
+        assert !live.mending.on && live.mending.seen.is_empty()
+    }
+
+    // A legacy BNETSAV1 blob still triggers recovery even when game_time is 0.
+    let leg_s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move leg_s)
+    marrow.sim_set_world_info(leg_s, 0i32, marrow.WorldInfo { game_time: 0i64, ..marrow.world_info_empty() })
+    let leg: Live = live_fresh()
+    leg.shapes = Shapes.new()
+    provide { marrow.SimHost(leg_s) } {
+        assert marrow.Save.save_blob(OLD_SAVE_KEY, [1u8, 2u8, 3u8])
+        leg.hydrate()
+        assert leg.mending.on && leg.mending.legacy
+        leg.grid.tick = 1u64
+        leg.run_mending()
+        assert leg.mending.on && leg.mending.checked
+    }
+
+    // seen is capped at MEND_CHUNKS (2048).
+    let cap: Live = live_fresh()
+    cap.shapes = Shapes.new()
+    cap.mending.on = true
+    cap.mending.checked = true
+    for i in 0u64..MEND_CHUNKS {
+        cap.mending.seen.insert(Pos.at(0i32, i.to_i32() * 16i32, 0i32, 9999i32), true)
+    }
+    provide { marrow.SimHost(s) } {
+        cap.grid.tick = 40u64
+        cap.run_mending()
+    }
+    assert !cap.mending.on && cap.mending.seen.is_empty()
+}

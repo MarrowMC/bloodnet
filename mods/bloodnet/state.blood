@@ -5,6 +5,8 @@ priv const LIVE_GEN: u64 = 1u64
 /// Key of bloodnet's world save: "BNETSAV2". Worlds from before stock moved into cells have
 /// theirs under "BNETSAV1", which is never touched.
 pub const SAVE_KEY: u64 = 0x424E_4554_5341_5632u64
+/// Key of the older "BNETSAV1" save, probed read-only to spot worlds that predate `SAVE_KEY`.
+priv const OLD_SAVE_KEY: u64 = 0x424E_4554_5341_5631u64
 priv const SAVE_FIRST_READ: u64 = 65536u64
 priv const SAVE_MAX_BYTES: u64 = 16000000u64
 /// Ticks a message stays on screen.
@@ -562,7 +564,11 @@ pub fn Live.hydrate(mut live: Live) needs { marrow.Core, marrow.Save } {
     let buf: Vec<u8> = Vec.filled<u8>(SAVE_FIRST_READ, 0u8)
     let total: i64 = marrow.Save.load_blob(SAVE_KEY, mut buf.view_of_mut())
     if total == -1i64 || total == 0i64 {
+        // Persist an empty save so later loads know this world has already been seen.
+        live.dirty = true
+        let none: [u8; 0] = []
         live.mending.on = true
+        live.mending.legacy = marrow.Save.load_blob(OLD_SAVE_KEY, mut none) > 0i64
         return
     }
     if total < 0i64 {

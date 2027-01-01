@@ -45,11 +45,13 @@ pub struct Catalog {
     pub wears: Map<u64, bool>
     /// Lengths of the two lists it was read from, to notice when they change.
     pub size: (u64, u64)
+    /// `Data.data_revision()` when the lists were last checked, or `.None` before the first check.
+    pub revision: Option<u64>
 }
 
 /// A catalogue of nothing.
 pub fn Catalog.empty() -> Catalog {
-    Catalog { things: Vec.new<Thing>(), thing_at: Map.new<u64, u64>(), tags: Vec.new<Tag>(), tag_at: Map.new<u64, u64>(), mods: Vec.new<str>(), wears: Map.new<u64, bool>(), size: (0u64, 0u64) }
+    Catalog { things: Vec.new<Thing>(), thing_at: Map.new<u64, u64>(), tags: Vec.new<Tag>(), tag_at: Map.new<u64, u64>(), mods: Vec.new<str>(), wears: Map.new<u64, bool>(), size: (0u64, 0u64), revision: .None }
 }
 
 /// True once it was read.
@@ -256,19 +258,30 @@ priv const CATALOG_LATER: u64 = 200u64
 /// Reads the catalogue once Marrow has it, and again when it changes: after a data pack was
 /// reloaded, or a world was opened with other mods. Every program, and
 /// what every Fuzzy Card covers, is then worked out anew.
-pub fn Live.run_catalog(mut live: Live) needs { marrow.Core, marrow.WorldRead } {
+pub fn Live.run_catalog(mut live: Live) needs { marrow.Core, marrow.Data, marrow.WorldRead } {
     if live.grid.tick % (if live.catalog.ready() { CATALOG_LATER } else { CATALOG_EVERY }) != 1u64 {
+        return
+    }
+    let revision: u64 = marrow.Data.data_revision()
+    if live.catalog.ready() && live.catalog.revision == .Some(revision) {
         return
     }
     let things: str = marrow.Core.cfg_get_str(CFG_THINGS, "")
     let tags: str = marrow.Core.cfg_get_str(CFG_TAGS, "")
     let size: (u64, u64) = (things.len(), tags.len())
-    if things.len() == 0u64 || tags.len() == 0u64 || size == live.catalog.size {
+    if things.len() == 0u64 || tags.len() == 0u64 {
+        return
+    }
+    if live.catalog.ready() && live.catalog.revision is .None && size == live.catalog.size {
+        live.catalog.revision = .Some(revision)
         return
     }
     let c: Catalog = Catalog.empty()
     c.size = size
     let good: bool = c.read_things(from_hex(things).view_of()) is .Some(_) && c.read_tags(from_hex(tags).view_of()) is .Some(_)
+    if good {
+        c.revision = .Some(revision)
+    }
     for t in c.things {
         if !t.fluid && (marrow.WorldRead.item_details_for(t.id, 0u32) ?? marrow.item_details_empty()).max_damage > 0u32 {
             c.wears.insert(t.id, true)
