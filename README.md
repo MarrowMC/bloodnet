@@ -2,6 +2,8 @@
 
 A digital storage and logistics network for Minecraft 26.4.1, in the spirit of Applied Energistics 2.
 It runs on the [Marrow](https://github.com/MarrowMC/marrow) mod loader and is written in Blood.
+It needs a Marrow newer than v0.3.30, or a build of Marrow's `main` branch, for the calls that move
+blocks in spatial storage.
 All code and art are original.
 
 The look is a dark machine with hints of red: the Controller is a block of dark steel with fine
