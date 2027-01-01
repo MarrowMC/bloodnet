@@ -98,6 +98,10 @@ priv struct Toy {
     note: str
     /// The player stands in the box until then.
     inside_until: u64
+    /// From then on an operator lets time run; 0 for never.
+    defied_at: u64
+    /// The game refuses to copy or turn what is in the box or in the piece.
+    guarded: bool
 }
 
 priv fn Toy.new(seed: u64) -> Toy {
@@ -132,6 +136,8 @@ priv fn Toy.new(seed: u64) -> Toy {
         why: ""
         note: ""
         inside_until: 0u64
+        defied_at: 0u64
+        guarded: false
     }
 }
 
@@ -570,18 +576,32 @@ priv fn Toy.step(mut w: Toy, mut g: Grid) {
         for a in acts {
             match a {
                 .Do { order } => {
+                    if w.guarded && order is .Clone {
+                        j.bad = .Some(Halt.Guarded)
+                        continue
+                    }
                     w.order(order)
                     if order is .Flush {
                         j.ticket = w.flush
+                        j.denied = j.ticket == 0u64
                     }
                 }
-                .Ask { q } => j.yes.push(w.answer(q)),
+                .Ask { q } => {
+                    if w.guarded && q is .Put | .Turn {
+                        j.bad = .Some(Halt.Guarded)
+                        j.yes.push(false)
+                    } else {
+                        j.yes.push(w.answer(q))
+                    }
+                }
                 .Unwire { pos } => {}
                 .Note { piece } => {}
                 .Paint { pos, face } => {}
             }
         }
-        w.frozen = !over && j.stands(w.tick)
+        let hold: bool = !over && j.stands(w.tick)
+        w.frozen = hold && (w.defied_at == 0u64 || w.tick < w.defied_at)
+        j.loose = j.loose || w.frozen != hold
         if j.halt is .Some(h) {
             w.why = h.text()
         }
@@ -726,6 +746,8 @@ priv fn Toy.twin(w: Toy, seed: u64) -> Toy {
     t.placed = w.placed.clone()
     t.busy_player = w.busy_player
     t.inside_until = w.inside_until
+    t.defied_at = w.defied_at
+    t.guarded = w.guarded
     move t
 }
 
@@ -1494,10 +1516,75 @@ test "nothing is lost when the game stops saving in the middle of a move" {
             w.finish(mut g)
             if !t.check(w, g) {
                 undone = undone + 1u64
-                assert w.why == Halt.Unsaved.text()
+                assert w.why == Halt.NoSaves.text()
             }
         }
         assert undone > 3u64
+    }
+}
+
+test "a move on a server that does not save is called off at once" {
+    for lift in [false, true] {
+        let t: Trial = Trial { lift, lay: !lift, turn: 0u8, animals: 2u32, player: false }
+        let w: Toy = Toy.new(5u64)
+        w.hears = Hears.Never
+        let g: Grid = t.start(mut w)
+        let from: u64 = w.tick
+        while g.reach.spatial.haul is .Some {
+            w.step(mut g)
+            // Nothing is done to the world yet, so it need not stand still.
+            assert !w.frozen && w.tick < from + 200u64
+        }
+        w.finish(mut g)
+        assert !t.check(w, g) && w.why == Halt.NoSaves.text()
+    }
+}
+
+/// An operator's `/tick unfreeze` or `/tick sprint`, at any moment of a move.
+test "nothing is lost when an operator lets time run in the middle of a move" {
+    for t in [
+        Trial { lift: true, lay: false, turn: 0u8, animals: 2u32, player: false },
+        Trial { lift: false, lay: true, turn: 1u8, animals: 2u32, player: false },
+        Trial { lift: true, lay: true, turn: 0u8, animals: 2u32, player: false },
+    ] {
+        let undone: u64 = 0u64
+        let all: u64 = 0u64
+        for wait in 0u64..140u64 {
+            let w: Toy = Toy.new(wait + 3u64)
+            let g: Grid = t.start(mut w)
+            for _ in 0u64..wait {
+                w.step(mut g)
+            }
+            if g.reach.spatial.haul is .None {
+                break
+            }
+            all = all + 1u64
+            w.defied_at = w.tick
+            w.finish(mut g)
+            if !t.check(w, g) {
+                undone = undone + 1u64
+                assert w.why == Halt.Running.text()
+            }
+        }
+        // It was tried before and after the point of no return.
+        assert undone > 3u64 && undone < all
+    }
+}
+
+test "a piece that the game does not copy stays where it is" {
+    for t in [
+        Trial { lift: true, lay: false, turn: 0u8, animals: 2u32, player: false },
+        Trial { lift: false, lay: true, turn: 0u8, animals: 2u32, player: false },
+        Trial { lift: false, lay: true, turn: 1u8, animals: 2u32, player: false },
+    ] {
+        let w: Toy = Toy.new(9u64)
+        w.guarded = true
+        let g: Grid = t.start(mut w)
+        let from: u64 = w.tick
+        w.finish(mut g)
+        // Else it took the time of everything that is tried again and again.
+        assert w.tick < from + 400u64
+        assert !t.check(w, g) && w.why == Halt.Guarded.text()
     }
 }
 

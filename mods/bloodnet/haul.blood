@@ -81,6 +81,14 @@ pub enum Halt {
     Stuck,
     /// What was written to disk was not there afterwards.
     Unsaved,
+    /// The server does not save at all.
+    NoSaves,
+    /// An operator lets time run.
+    Running,
+    /// The game does not let it be copied: a block or a creature for operators only.
+    Guarded,
+    /// Too much is alive or loose in one place to turn it.
+    Crowd,
     /// The port is gone.
     NoPort,
 }
@@ -96,6 +104,10 @@ pub fn Halt.text(h: Halt) -> str {
         .NoTurn => "The piece does not turn without a change. Nothing was moved.",
         .Stuck => "The place for it in the strip did not load or save in time. Nothing was moved.",
         .Unsaved => "The game did not save the copy. Nothing was moved.",
+        .NoSaves => "The world is not being saved right now, as after /save-off. Nothing was moved.",
+        .Running => "The world cannot stand still, because an operator lets time run. Nothing was moved.",
+        .Guarded => "It holds a spawner, a command block or a minecart with one, and those cannot be moved.",
+        .Crowd => "Too many animals and items are in one place to turn the piece or take it to another dimension.",
         .NoPort => "The Spatial IO Port is gone.",
     }
 }
@@ -352,6 +364,12 @@ pub struct Haul {
     /// The last save that is over, and whether all of it is on disk.
     pub saved: u64
     pub sound: bool
+    /// The game refused the last save that was asked for.
+    pub denied: bool
+    /// The game refused to hold time, so an operator lets it run. It is not asked again.
+    pub loose: bool
+    /// Why the game refused to copy something.
+    pub bad: Option<Halt>
 }
 
 /// `Piece.plot` before the piece has one.
@@ -383,6 +401,8 @@ priv const RENEW_BLOCKS: u64 = 256u64
 priv const RENEW_LOTS: u64 = 128u64
 /// Ticks to wait for a save that was asked for.
 priv const SAVE_PATIENCE: u64 = 400u64
+/// The same at the very start, when the game refuses to save.
+priv const DENIED_PATIENCE: u64 = 20u64
 /// Plots tried before giving up on finding an empty one.
 priv const SCOUT_TRIES: u64 = 64u64
 /// A move that has not started.
@@ -428,6 +448,9 @@ pub fn Haul.new(port: Pos, place: Bounds, need: u64) -> Haul {
         flushed: false
         saved: 0u64
         sound: false
+        denied: false
+        loose: false
+        bad: .None
     }
 }
 
@@ -779,6 +802,17 @@ priv fn Haul.jump(mut j: Haul, s: Spatial, to: Script) {
     j.hush()
 }
 
+/// True while the move can be called off at any moment. Later there is less to lose in going on. In
+/// setting down that is so as soon as the animals go: no step of the way back is about them.
+priv fn Haul.may_stop(j: Haul) -> bool {
+    for i in 0u64..least(j.at + 1u64, j.steps.len()) {
+        if j.steps[i] is .Herd { to: .Place, .. } {
+            return false
+        }
+    }
+    j.stage == HaulStage.Work
+}
+
 /// Forgets the questions that were asked.
 priv fn Haul.hush(mut j: Haul) {
     j.asks.clear()
@@ -786,9 +820,9 @@ priv fn Haul.hush(mut j: Haul) {
 }
 
 /// True while time has to stand still in the world: `frozen`, but for the moments in which the game
-/// lets go of chunks.
+/// lets go of chunks, and not after an operator had it go on.
 pub fn Haul.stands(j: Haul, tick: u64) -> bool {
-    j.frozen && tick >= j.moving
+    j.frozen && tick >= j.moving && !j.loose
 }
 
 /// Every box that has to stay loaded now.
@@ -937,6 +971,13 @@ pub fn Grid.hear_save(mut g: Grid, tick: u64, writing: u64) {
 /// Does as much of the move as fits in one tick. Returns true when it is over.
 pub fn Grid.run_haul(mut g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>) -> bool {
     let room: u64 = j.pace
+    if !j.undoing {
+        if j.bad is .Some(why) {
+            j.stop(g.reach.spatial, why)
+        } else if j.loose && j.may_stop() {
+            j.stop(g.reach.spatial, Halt.Running)
+        }
+    }
     for _ in 0u64..32u64 {
         if j.at >= j.steps.len() {
             return true
@@ -1032,7 +1073,8 @@ priv fn Grid.haul_step(mut g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>, m
                 // Not all of it is on disk, or the mod was not told. Once more.
                 j.ticket = 0u64
             }
-            if tick < j.since + SAVE_PATIENCE {
+            let patience: u64 = if goal == Goal.Begun && j.denied && !j.undoing { DENIED_PATIENCE } else { SAVE_PATIENCE }
+            if tick < j.since + patience {
                 if j.ticket == 0u64 {
                     j.flushed = false
                     out.push(Act.Do { order: Order.Flush })
@@ -1041,7 +1083,7 @@ priv fn Grid.haul_step(mut g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>, m
             }
             j.ticket = 0u64
             if !j.undoing && j.stage == HaulStage.Work {
-                return .Stop { why: Halt.Unsaved }
+                return .Stop { why: if j.denied { Halt.NoSaves } else { Halt.Unsaved } }
             }
             // There is no way back from here, so the move goes on without it.
             if goal.deed() is .Some(d) {
@@ -1454,6 +1496,10 @@ priv fn Grid.step_same(mut g: Grid, mut j: Haul, a: Side, b: Side, beasts: bool,
     let from: Bounds = j.span(g.reach.spatial, a)
     let to: Bounds = j.span(g.reach.spatial, b)
     let turn: u8 = if b == Side.Fresh { j.turn } else { 0u8 }
+    if b == Side.Place && j.loose {
+        // Time runs in the box already, so it need not be the same any more.
+        return .Next
+    }
     if j.sub == 0u64 {
         j.sub = 1u64
         j.todo = from.cuts()
