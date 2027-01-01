@@ -92,11 +92,10 @@ test "four turns bring the landing place back" {
         g.reach.spatial.turn_berth(0u64)
     }
     assert g.reach.spatial.landing(g.reach.spatial.berths[0u64]) == first
-    // The game takes no picture of a larger piece than this.
+    // A large piece turns as well.
     g.reach.spatial.pieces[0u64].size.w = 60i32
-    assert fault_of(g, Errand.Lay) == "fine"
     g.reach.spatial.berths[0u64].turn = 1u8
-    assert fault_of(g, Errand.Lay) == "A piece of more than 48 blocks on a side cannot be turned."
+    assert fault_of(g, Errand.Lay) == "fine"
 }
 
 test "the picture on the screen shows the front of a piece" {
