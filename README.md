@@ -421,18 +421,21 @@ Terminal. It has View Cell slots of its own. Two Energy Cards fit in it, and eac
 4. Carry the cell to any port, turn the piece, move the box that shows where it lands, and set it
    down. Swap does both at once with a piece of the same size.
 
-Lifting a house takes about two seconds and setting it down one. The world stands still for one
-second of the first and just over half a second of the second. The game saves several times during a
-move, and each time it writes every dimension, so the stop grows with how much of the world is not
-saved yet. It also grows with the piece: a full cube of 32 blocks a side stands still for one to two
-seconds, one of 64 for 4, and one of 126 for 26. When the game does not save at once, a move goes
-the slow way and takes about a minute.
+Lifting a house takes four to five seconds and setting it down just over one. The world stands still
+for about one second of each. The game saves several times during a move, and each time it writes
+every dimension, so the stop grows with how much of the world is not saved yet. It also grows with
+the piece: a full cube of 32 blocks a side stands still for about one and a half seconds, and one of
+64 for four. All mods together get four such saves in four seconds, so a move may wait for its turn.
 
 All of its energy has to be there up front. It is called off, with the reason, when something is in
 the way, when someone stands in the box, when half a door, bed or Crafting CPU is outside it, or when
-a block cannot be moved: portals, bedrock, command, structure and jigsaw blocks, and blocks of other
-mods. Who steps into the box during a move has two seconds to leave it again. When a move is called
-off, nothing was moved, and the energy is back.
+a block cannot be moved: portals, bedrock, spawners, command, structure and jigsaw blocks, and blocks
+of other mods. The same goes for a server that does not save, as after `/save-off`, and for an
+operator who lets time run with `/tick unfreeze` or `/tick sprint`; late in a move, it is finished
+instead. Who steps into the box during a move has two seconds to leave it again. When a move is
+called off, nothing was moved, and the energy is back.
+
+None of this runs a game command, so the mod does not ask for `.Host`, the right to do anything.
 
 The pieces lie in the world itself, far from everything: from x and z 29,000,000 on, at y 190 in the
 Overworld and 128 in the Nether and the End, 160 blocks from one to the next. Only what is being moved is
