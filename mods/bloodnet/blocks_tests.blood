@@ -37,5 +37,5 @@ test "what a player cannot take is never moved" {
             refused = refused + 1u64
         }
     }
-    assert refused == 16u64
+    assert refused == 18u64
 }

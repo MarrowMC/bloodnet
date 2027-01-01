@@ -1,7 +1,7 @@
 namespace bloodnet
 
-// The side of spatial storage that touches the world: it looks at the blocks, passes the orders
-// of a move (haul.blood) on to the game, and hears the answers.
+// The side of spatial storage that touches the world: it looks at the blocks, carries out the orders
+// of a move (haul.blood), and answers its questions.
 
 /// `UiAction.kind`: put the spatial cell in an inventory slot into a Spatial IO Port.
 pub const ACT_JAR_IN: u8 = 63u8
@@ -25,6 +25,11 @@ pub const SPOT_SHOWN: u64 = 48u64
 priv const SPOT_EVERY: u64 = 20u64
 /// Ticks the place is still shown after the screen was closed.
 priv const SPOT_TICKS: u64 = 400u64
+/// Ticks that chunks stay loaded and that time stands still if the mod says nothing more, and how
+/// often it does.
+priv const CHUNK_TICKS: u32 = 1200u32
+priv const CHUNK_AGAIN: u64 = 200u64
+priv const STILL_TICKS: u32 = 100u32
 
 /// A look at the box in the pylons, before it is lifted.
 pub struct Gaze {
@@ -58,8 +63,8 @@ pub fn Landing.new(at: Bounds) -> Landing {
 pub struct JarLive {
     /// The game's blocks, once they were needed.
     atlas: Option<Atlas>
-    /// The counters that the questions need exist.
-    counters: bool
+    /// Time stands still because of a move.
+    still: bool
     pub look: Option<Gaze>
     /// The last whole look at the landing place, and the one that is going on.
     pub spot: Landing
@@ -79,7 +84,7 @@ pub struct JarLive {
 pub fn JarLive.new() -> JarLive {
     let nowhere: Pos = Pos.at(0i32, 0i32, 0i32, 0i32)
     JarLive {
-        atlas: .None, counters: false, look: .None, spot: Landing.new(Bounds.none()), next: Landing.new(Bounds.none())
+        atlas: .None, still: false, look: .None, spot: Landing.new(Bounds.none()), next: Landing.new(Bounds.none())
         show: nowhere, until: 0u64, note: "", note_at: nowhere, note_bad: false, views: Vec.new<JarView>()
     }
 }
@@ -501,8 +506,164 @@ pub fn Live.spill_jar(mut live: Live, pos: Pos) {
 
 // ---------------------------------------------------------------- moving
 
+priv fn area_of(s: Bounds) -> marrow.BlockRegion {
+    marrow.BlockRegion { dim: s.dim, x: s.x, y: s.y, z: s.z, size_x: s.w.to_u32(), size_y: s.h.to_u32(), size_z: s.d.to_u32() }
+}
+
+priv fn state_called(name: str) -> u32 needs { marrow.WorldRead } {
+    // A state that no block has: then nothing is changed.
+    marrow.WorldRead.block_state_id(name) ?? marrow.REGION_ANY_STATE
+}
+
+priv fn barrier() -> u32 needs { marrow.WorldRead } {
+    state_called("minecraft:barrier")
+}
+
+/// Is there nothing but air? Not if it is not loaded.
+priv fn is_bare(s: Bounds) -> bool needs { marrow.WorldRead } {
+    marrow.WorldRead.region_first_block(area_of(s), marrow.REGION_ANY_STATE) == marrow.REGION_NONE
+}
+
+/// Copies a box, turned if asked. False if the game did not. If it never will, `bad` tells why.
+priv fn copy_box(from: Bounds, to: Bounds, turn: u8, beasts: bool, mut bad: Option<Halt>) -> bool needs { marrow.WorldWrite } {
+    let status: i32 = marrow.WorldWrite.region_clone(area_of(from), to.dim, to.x, to.y, to.z, turn, if beasts { marrow.REGION_ENTITIES } else { 0u32 }).status
+    if status == marrow.REGION_ERR_OPERATOR {
+        bad = .Some(Halt.Guarded)
+    } else if status == marrow.REGION_ERR_ENTITY_LIMIT {
+        bad = .Some(Halt.Crowd)
+    }
+    status == marrow.REGION_OK
+}
+
+/// The corners of a box, a little inside, so that what only touches it is not in it.
+priv fn corners(s: Bounds) -> (marrow.Vec3d, marrow.Vec3d) {
+    let lo: marrow.Vec3d = marrow.Vec3d { x: s.x.to_f64() + 0.001f64, y: s.y.to_f64() + 0.001f64, z: s.z.to_f64() + 0.001f64 }
+    let hi: marrow.Vec3d = marrow.Vec3d { x: (s.x + s.w).to_f64() - 0.001f64, y: (s.y + s.h).to_f64() - 0.001f64, z: (s.z + s.d).to_f64() - 0.001f64 }
+    (lo, hi)
+}
+
+/// How many things are in the box that are alive or loose: of the type `kind`, or of all for 0.
+priv fn count_beasts(s: Bounds, kind: u64) -> u64 needs { marrow.WorldRead } {
+    let ids: [ai.EntityId; 1] = [ai.ENTITY_NULL; 1]
+    let infos: [marrow.EntityInfo; 1] = [marrow.entity_info_empty(); 1]
+    let (lo, hi): (marrow.Vec3d, marrow.Vec3d) = corners(s)
+    marrow.WorldRead.entity_query_infos(s.dim, lo, hi, kind, mut ids[0u64..0u64], mut infos[0u64..0u64]).to_u64()
+}
+
+priv fn count_players(s: Bounds) -> u64 needs { marrow.WorldRead } {
+    count_beasts(s, marrow.channel_hash("minecraft:player"))
+}
+
+/// Moves what is alive or loose in one box to the same place in another. True if there was nothing
+/// to move. The game tells where everything is once in every tick, so it takes a second look.
+priv fn herd(from: Bounds, to: Bounds) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let many: u64 = least(count_beasts(from, 0u64), marrow.ENTITY_QUERY_INFOS_MAX)
+    if many == 0u64 {
+        return true
+    }
+    let ids: Vec<ai.EntityId> = Vec.filled<ai.EntityId>(many, ai.ENTITY_NULL)
+    let infos: Vec<marrow.EntityInfo> = Vec.filled<marrow.EntityInfo>(many, marrow.entity_info_empty())
+    let (lo, hi): (marrow.Vec3d, marrow.Vec3d) = corners(from)
+    let got: u64 = least(marrow.WorldRead.entity_query_infos(from.dim, lo, hi, 0u64, mut ids[0u64..many], mut infos[0u64..many]).to_u64(), many)
+    // What rides on something else comes along with that.
+    let riders: Map<u64, bool> = Map.new<u64, bool>()
+    for i in 0u64..got {
+        let on: [ai.EntityId; 16] = [ai.ENTITY_NULL; 16]
+        let n: u32 = marrow.WorldRead.entity_passengers(ids[i], mut on)
+        for k in 0u64..least(n.to_u64(), 16u64) {
+            riders.insert(on[k].bits, true)
+        }
+    }
+    let none: bool = true
+    for i in 0u64..got {
+        let e: marrow.EntityInfo = infos[i]
+        let at: Pos = Pos.at(from.dim, e.pos.x.floor().to_i32(), e.pos.y.floor().to_i32(), e.pos.z.floor().to_i32())
+        if (e.flags & marrow.ENTITY_FLAG_PLAYER) != 0u32 || riders.contains(ids[i].bits) || !from.has(at) {
+            continue
+        }
+        none = false
+        let there: marrow.Vec3d = marrow.Vec3d { x: e.pos.x + (to.x - from.x).to_f64(), y: e.pos.y + (to.y - from.y).to_f64(), z: e.pos.z + (to.z - from.z).to_f64() }
+        let _: ai.EntityId = marrow.WorldWrite.entity_teleport(ids[i], to.dim, there, e.yaw, e.pitch, 0u32)
+    }
+    none
+}
+
+/// Carries out an order of a move, but for the one to save.
+priv fn obey(order: Order, mut bad: Option<Halt>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let any: u32 = marrow.REGION_ANY_STATE
+    match order {
+        .Flush => {}
+        .Force { at, on } => {
+            for (cx, cz, reach) in chunk_squares(at) {
+                let _: bool = marrow.WorldWrite.chunk_ticket(at.dim, cx, cz, reach, if on { CHUNK_TICKS } else { 0u32 })
+            }
+        }
+        .Forget { at } => {
+            for c in chunk_list(at) {
+                let _: bool = marrow.WorldWrite.chunk_force(c.dim, c.x >> 4i32, c.z >> 4i32, false)
+            }
+        }
+        .Clone { from, to } => { let _: bool = copy_box(from, to, 0u8, false, mut bad) }
+        .Wall { at } => { let _: i64 = marrow.WorldWrite.region_fill(area_of(at), barrier(), any, 0u32) }
+        .Unwall { at } => { let _: i64 = marrow.WorldWrite.region_fill(area_of(at), 0u32, barrier(), 0u32) }
+        .Bar { at, clear_of } => {
+            if count_players(clear_of) == 0u64 {
+                let _: i64 = marrow.WorldWrite.region_fill(area_of(at), barrier(), 0u32, 0u32)
+            }
+        }
+        .Gulp { from, to, gently } => {
+            // The rest of the box goes all the same.
+            let unheard: Option<Halt> = .None
+            if !is_bare(from) && (!gently || is_bare(to)) && !copy_box(from, to, 0u8, false, mut unheard) {
+                return
+            }
+            let _: i64 = marrow.WorldWrite.region_fill(area_of(from), barrier(), any, 0u32)
+        }
+        .Calm { at } => { let _: i64 = marrow.WorldWrite.region_fill(area_of(at), 0u32, state_called("minecraft:cave_air"), 0u32) }
+        .Seal { at, on } => {
+            let one: Bounds = Bounds { dim: at.dim, x: at.x, y: at.y, z: at.z, w: 1i32, h: 1i32, d: 1i32 }
+            let _: i64 = marrow.WorldWrite.region_fill(area_of(one), if on { barrier() } else { 0u32 }, any, 0u32)
+        }
+    }
+}
+
+/// Answers a question of a move.
+priv fn answer(q: Question, mut bad: Option<Halt>) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let any: u32 = marrow.REGION_ANY_STATE
+    match q {
+        .Same { a, b, turn } => marrow.WorldRead.region_diff(area_of(a), b.dim, b.x, b.y, b.z, turn, 0u32, any) == marrow.REGION_NONE,
+        .Swallow { at, like } => {
+            let yes: bool = marrow.WorldRead.region_diff(area_of(at), like.dim, like.x, like.y, like.z, 0u8, marrow.REGION_SKIP_AIR, barrier()) == marrow.REGION_NONE
+            let _: i64 = marrow.WorldWrite.region_fill(area_of(at), barrier(), if yes { any } else { 0u32 }, 0u32)
+            yes
+        }
+        .Empty { at } => is_bare(at),
+        // One layer is enough to ask after the chunks.
+        .Loaded { at } => marrow.WorldRead.region_loaded(area_of(Bounds { h: 1i32, ..at }), true),
+        .Players { at } => count_players(at) > 0u64,
+        .Beasts { at } => count_beasts(at, 0u64) > count_players(at),
+        // Before this version it was a Spatial Pylon. There is nothing else in the margin.
+        .Sealed { at } => marrow.WorldRead.region_first_block(marrow.BlockRegion { dim: at.dim, x: at.x, y: at.y, z: at.z, size_x: 1u32, size_y: 1u32, size_z: 1u32 }, any) == 0i64,
+        .Put { from, to } => {
+            let _: i64 = marrow.WorldWrite.region_fill(area_of(to), 0u32, barrier(), 0u32)
+            let first: i64 = marrow.WorldRead.region_first_block(area_of(to), any)
+            first >= 0i64 || (first == marrow.REGION_NONE && copy_box(from, to, 0u8, false, mut bad))
+        }
+        .Herd { from, to } => herd(from, to),
+        .Turn { from, to, turn, beasts } => copy_box(from, to, turn, beasts, mut bad),
+    }
+}
+
+/// Stops time in the world or lets it go on. Time goes on by itself soon after the mod stops asking.
+/// False when an operator does not let it stand still.
+priv fn Live.hold_time(mut live: Live, on: bool) -> bool needs { marrow.WorldWrite } {
+    let heard: bool = if on || live.reach.jar.still { marrow.WorldWrite.tick_hold(if on { STILL_TICKS } else { 0u32 }) } else { true }
+    live.reach.jar.still = on
+    heard || !on
+}
+
 /// One tick of spatial storage.
-pub fn Live.run_spatial(mut live: Live) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Admin } {
+pub fn Live.run_spatial(mut live: Live) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     if live.save_broken || live.shapes.off {
         return
     }
@@ -514,35 +675,40 @@ pub fn Live.run_spatial(mut live: Live) needs { marrow.Core, marrow.WorldRead, m
     }
     live.run_look()
     live.run_spot()
-    for o in live.grid.reach.spatial.wake(live.grid.tick) {
-        for c in o.commands() {
-            marrow.Admin.exec_cmd(c)
-        }
+    let tick: u64 = live.grid.tick
+    let none: Option<Halt> = .None
+    for o in live.grid.reach.spatial.wake(tick) {
+        obey(o, mut none)
     }
     let haul: Option<Haul> = std.mem.replace<Option<Haul>>(mut live.grid.reach.spatial.haul, .None)
-    let .Some(j) = haul else { return }
-    if !live.reach.jar.counters {
-        live.reach.jar.counters = true
-        marrow.Admin.exec_cmd(scores_command())
+    let .Some(j) = haul else {
+        let _: bool = live.hold_time(false)
+        return
     }
     // What has just arrived in a tunnel goes along with it.
     let _: bool = live.grid.collect_tunnels()
+    let news: marrow.WorldSaveState = marrow.WorldRead.world_save_state()
+    j.saved = news.done
+    j.sound = news.ok
     let acts: Vec<Act> = Vec.new<Act>()
-    let over: bool = live.grid.run_haul(mut j, live.grid.tick, mut acts)
+    let over: bool = live.grid.run_haul(mut j, tick, mut acts)
     live.dirty = true
+    if tick % CHUNK_AGAIN == 0u64 {
+        for at in j.boxes() {
+            obey(Order.Force { at, on: true }, mut none)
+        }
+    }
     for a in acts {
         match a {
             .Do { order } => {
-                for c in order.commands() {
-                    marrow.Admin.exec_cmd(c)
+                if order is .Flush {
+                    j.ticket = marrow.WorldWrite.world_save()
+                    j.denied = j.ticket == 0u64
+                } else {
+                    obey(order, mut j.bad)
                 }
             }
-            .Ask { mark, q } => {
-                marrow.Admin.exec_cmd(mark_command(mark))
-                for c in q.commands(mark) {
-                    marrow.Admin.exec_cmd(c)
-                }
-            }
+            .Ask { q } => j.yes.push(answer(q, mut j.bad)),
             .Unwire { pos } => live.unwire.push(pos),
             .Note { piece } => live.note_hung(piece),
             .Paint { pos, face } => {
@@ -559,6 +725,9 @@ pub fn Live.run_spatial(mut live: Live) needs { marrow.Core, marrow.WorldRead, m
                 }
             }
         }
+    }
+    if !live.hold_time(!over && j.stands(tick)) {
+        j.loose = true
     }
     if !over {
         live.grid.reach.spatial.haul = .Some(move j)
@@ -618,19 +787,6 @@ pub fn Live.being_moved(live: Live, p: Pos) -> bool {
     } else {
         false
     }
-}
-
-/// Hears that a block of ours in the strip went away. True if that is all there is to say about it.
-pub fn Live.hear_break(mut live: Live, p: Pos) -> bool {
-    if !in_strip(p) {
-        return false
-    }
-    let haul: Option<Haul> = std.mem.replace<Option<Haul>>(mut live.grid.reach.spatial.haul, .None)
-    if haul is .Some(j) {
-        j.hear_mark(p)
-        live.grid.reach.spatial.haul = .Some(move j)
-    }
-    true
 }
 
 /// Hears that the chunk `(cx, cz)` of `dim` was written to disk and let go of.

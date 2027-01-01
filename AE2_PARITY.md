@@ -162,7 +162,7 @@ Every device that both mods have takes the same cards as in AE2, and as many of 
 | P2P Tunnels for redstone and light | - | No |  |
 | ME Wireless Access Point, Wireless Booster | The same two | Yes | With boosters the range and the energy use grow in another way |
 | Spatial Pylon | Spatial Pylon | Yes | A move costs another amount of energy |
-| Spatial IO Port | Spatial IO Port | Partly | Does not move blocks of other mods and does not start by redstone. Lifting a house takes two seconds and setting it down one, with the world frozen for half of that; AE2's is instant |
+| Spatial IO Port | Spatial IO Port | Partly | Does not move blocks of other mods or spawners and does not start by redstone. Lifting a house takes four to five seconds and setting it down one, with the world frozen for about one second of each; AE2's is instant |
 | Spatial cells, 2, 16 and 128 | The same three sizes | Yes |  |
 | Spatial Anchor | - | No | Keeps a network's chunks loaded |
 | ME Quantum Ring, ME Quantum Link Chamber | - | No | On hold |

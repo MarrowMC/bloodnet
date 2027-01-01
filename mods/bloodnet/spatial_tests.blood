@@ -69,18 +69,48 @@ test "a bigger piece costs more, and so do too few pylons" {
     assert Tuning.usual().move_cost_of(most_of_all, 0u64) < 0xFFFF_FFFF_FFFF_FFFFu64 / 1000u64
 }
 
-test "no piece is stored so near to the desk that the game cannot let go of it" {
+test "the first plot of the Overworld is not given to a piece" {
     let s: Spatial = Spatial.new()
-    let desk: Pos = desk_corner()
-    for _ in 0u64..5u64 {
-        assert plot_corner(0i32, s.new_plot(0i32)).x / 16i32 - desk.x / 16i32 > 13i32
+    assert s.new_plot(0i32) == 1u64 && s.new_plot(0i32) == 2u64
+    assert s.new_plot(-1i32) == 0u64 && s.new_plot(1i32) == 0u64
+}
+
+test "squares of chunks cover a box and reach no further than they may" {
+    for start in [-40i32, 0i32, 29000008i32] {
+        for side in [1i32, 9i32, 16i32, 17i32, 40i32, 128i32, 136i32, 200i32] {
+            let s: Bounds = Bounds { dim: 0i32, x: start, y: 0i32, z: start + 5i32, w: side, h: 1i32, d: 141i32 - least(side.to_u64(), 140u64).to_i32() }
+            let squares: Vec<(i32, i32, u8)> = chunk_squares(s)
+            for c in chunk_list(s) {
+                let covered: bool = false
+                for (x, z, reach) in squares {
+                    let r: i32 = reach.to_i32()
+                    assert r <= 4i32
+                    let (cx, cz): (i32, i32) = (c.x >> 4i32, c.z >> 4i32)
+                    covered = covered || (cx >= x - r && cx <= x + r && cz >= z - r && cz <= z + r)
+                }
+                assert covered
+            }
+        }
     }
-    // The row behind it, too.
-    s.plots[0u64] = STRIP_ROW
-    assert s.new_plot(0i32) == STRIP_ROW + 2u64
-    assert (plot_corner(0i32, 2u64 * STRIP_ROW).z - desk.z) / 16i32 > 13i32
-    // There is no desk in the Nether.
-    assert s.new_plot(-1i32) == 0u64
+    // The widest piece with its margin takes one.
+    assert chunk_squares(Bounds { dim: 0i32, x: STRIP_START, y: 0i32, z: STRIP_START, w: 136i32, h: 1i32, d: 136i32 }).len() == 1u64
+}
+
+test "a part of a turned box lies where its blocks go" {
+    let s: Bounds = Bounds { w: 20i32, h: 2i32, d: 18i32, ..Bounds.none() }
+    for turn in 0u8..4u8 {
+        let whole: Bounds = s.turned(turn)
+        for c in s.cuts() {
+            let p: Bounds = s.turn_part(turn, c)
+            assert p.volume() == c.volume() && p.x + p.w <= whole.w && p.z + p.d <= whole.d
+            for i in 0u64..c.volume() {
+                let (x, y, z): (i32, i32, i32) = c.spot(i)
+                let (tx, tz): (i32, i32) = s.turn_spot(turn, c.x + x, c.z + z)
+                let (px, pz): (i32, i32) = c.turn_spot(turn, x, z)
+                assert p.x + px == tx && p.z + pz == tz && y < p.h
+            }
+        }
+    }
 }
 
 test "plots do not overlap and stay inside the world" {

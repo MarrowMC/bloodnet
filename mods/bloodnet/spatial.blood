@@ -157,6 +157,8 @@ pub const STRIP_PITCH: i32 = 160i32
 pub const STRIP_ROW: u64 = 6000u64
 /// Rows that fit before the edge of the world.
 pub const STRIP_ROWS: u64 = 6000u64
+/// Plots after the last used one that a move of an older version may have taken.
+priv const OLD_PLOTS: u64 = 5u64
 /// Blocks between the edge of a plot and the piece in it. The seals of a move go here.
 pub const STRIP_MARGIN: i32 = 8i32
 
@@ -185,18 +187,6 @@ pub fn plot_corner(dim: i32, plot: u64) -> Pos {
     let x: i32 = STRIP_START + (plot % STRIP_ROW).to_i32() * STRIP_PITCH
     let z: i32 = STRIP_START + (plot / STRIP_ROW).to_i32() * STRIP_PITCH
     Pos.at(dim, x, strip_floor(dim) ?? 0i32, z)
-}
-
-/// Where the marks of the questions go that a move asks: the first plot of the Overworld, which is
-/// never given to a piece.
-pub fn desk_corner() -> Pos {
-    plot_corner(0i32, 0u64)
-}
-
-/// True for the desk and the plots around it. The desk is loaded during a move, and the game does
-/// not write a chunk to disk and let go of it while one within 13 chunks has to stay loaded.
-pub fn near_desk(dim: i32, plot: u64) -> bool {
-    dim == 0i32 && plot % STRIP_ROW < 2u64 && plot / STRIP_ROW < 2u64
 }
 
 /// Where a piece this size lies in plot `plot` of `dim`.
@@ -297,14 +287,15 @@ pub struct Spatial {
     pub pieces: Vec<Piece>
     pub next_piece: u64
     pub berths: Vec<Berth>
-    /// The next plot that was never used, in the Overworld, the Nether and the End.
+    /// The next plot that was never used, in the Overworld, the Nether and the End. Older versions
+    /// used the first of the Overworld for something else, so it is never given to a piece.
     pub plots: Vec<u64>
     /// The move that is going on, if any. There is never more than one in a world.
     pub haul: Option<Haul>
-    /// Boxes that moves kept loaded and let go of, and whether one save has gone by since. The
-    /// game notes what is kept loaded only when it saves, and may have stopped before that.
+    /// Boxes that an older version of the mod had the game keep loaded, and whether one save has gone
+    /// by since they were let go of. The game notes that only when it saves, and may stop before.
     pub loose: Vec<(Bounds, bool)>
-    /// Just read from the save, so what is loose has to be let go of once more. Not saved.
+    /// Just read from the save, so what is loose has to be let go of. Not saved.
     pub sweep: bool
     /// The tick at which the game will next save by itself, as far as is known. Not saved.
     pub due: u64
@@ -358,25 +349,24 @@ pub fn Spatial.berth(mut s: Spatial, pos: Pos) -> u64 {
 /// of everything that was ever moved stays in the strip.
 pub fn Spatial.new_plot(mut s: Spatial, dim: i32) -> u64 {
     let i: u64 = strip_index(dim)
-    while near_desk(dim, s.plots[i]) {
-        s.plots[i] = s.plots[i] + 1u64
-    }
     let plot: u64 = s.plots[i]
     s.plots[i] = plot + 1u64
     plot
 }
 
-/// The next `n` plots of `dim` that will be given out.
-pub fn Spatial.next_plots(s: Spatial, dim: i32, n: u64) -> Vec<u64> {
-    let out: Vec<u64> = Vec.new<u64>()
-    let plot: u64 = s.plots[strip_index(dim)]
-    while out.len() < n {
-        if !near_desk(dim, plot) {
-            out.push(plot)
+/// Notes everything that an older version of the mod may have had the game keep loaded: what it
+/// remembered itself, and the plots it may have taken right before the game stopped.
+pub fn Spatial.note_old(mut s: Spatial) {
+    let plots: Vec<(i32, u64)> = [(0i32, 0u64)]
+    for dim in [0i32, -1i32, 1i32] {
+        for i in 0u64..OLD_PLOTS {
+            plots.push((dim, s.plots_used(dim) + i))
         }
-        plot = plot + 1u64
     }
-    out
+    for (dim, plot) in plots {
+        let c: Pos = plot_corner(dim, plot)
+        s.loose.push((Bounds { dim, x: c.x, y: c.y, z: c.z, w: STRIP_PITCH, h: 1i32, d: STRIP_PITCH }, false))
+    }
 }
 
 /// Plots of `dim` that were given out so far.

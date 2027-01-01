@@ -18,10 +18,11 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mods", "b
 
 # Blocks that are never moved: the ones a player cannot take, the ones that run commands, and the
 # ones that mean something to the game at the place they are in. This is the game's own tag
-# `wither_immune` and the Nether portal; spatial storage asks the game for the same tag.
+# `wither_immune`, the Nether portal, and the spawners, which Marrow copies only for operators.
 REFUSED = {"bedrock", "barrier", "jigsaw", "structure_block", "command_block", "chain_command_block",
            "repeating_command_block", "end_portal", "end_portal_frame", "end_gateway", "nether_portal",
-           "moving_piston", "light", "reinforced_deepslate", "test_block", "test_instance_block"}
+           "moving_piston", "light", "reinforced_deepslate", "test_block", "test_instance_block",
+           "spawner", "trial_spawner"}
 LIQUIDS = {"water", "lava", "bubble_column"}
 # How the small model draws a block whose shape is not in its model file, by the end of its id:
 # s small, h half, t thin. Everything else without a shape is a whole block.
