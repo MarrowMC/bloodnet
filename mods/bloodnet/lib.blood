@@ -70,7 +70,7 @@ pub fn on_world_save() needs { marrow.Core, marrow.Save, marrow.WorldRead, marro
             if live.grid.graph.nodes.len() > 0u64 {
                 live.dirty = true
             }
-            live.grid.hear_save(live.grid.tick)
+            live.grid.hear_save(live.grid.tick, marrow.WorldRead.world_save_state().writing)
             live.persist(true)
         }
     }
@@ -89,7 +89,7 @@ pub fn on_block_place() needs { marrow.Core, marrow.Save, marrow.WorldRead, marr
                 live.want_open = false
             }
             let pos: Pos = Pos.at(ev.dim, ev.x, ev.y, ev.z)
-            // What stands in the strip is a mark, or waits for a move back.
+            // What stands in the strip waits for a move back.
             if in_strip(pos) {
                 return
             }
@@ -141,7 +141,8 @@ pub fn on_block_break() needs { marrow.Core, marrow.Save, marrow.WorldRead, marr
             defer live_release(handle, persisted, move live)
             live.hydrate()
             let pos: Pos = Pos.at(ev.dim, ev.x, ev.y, ev.z)
-            if live.hear_break(pos) {
+            // What goes away in the strip is part of a move.
+            if in_strip(pos) {
                 return
             }
             if live.being_moved(pos) {
@@ -391,7 +392,7 @@ pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
 }
 
 /// `.ServerTick`: one step of every network, and whatever the open screen asked for.
-pub fn on_server_tick() needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Admin } {
+pub fn on_server_tick() needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     match live_acquire_wait() {
         .Busy => {}
         .Ready { handle, persisted, slot } => {

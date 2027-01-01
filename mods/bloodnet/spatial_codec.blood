@@ -212,15 +212,14 @@ priv fn put_haul(mut out: Vec<u8>, j: Haul) {
     put_span(mut out, j.origin)
     out.push_u64_le(j.need)
     out.push_u64_le(j.paid)
-    put_spans(mut out, j.held)
-    out.push(if j.kept_known { 1u8 } else { 0u8 })
-    put_small(mut out, j.kept.len())
-    for p in j.kept {
-        put_pos(mut out, p)
-    }
+    // Older versions wrote what the game kept loaded here.
+    put_spans(mut out, Vec.new<Bounds>())
+    out.push(0u8)
+    put_small(mut out, 0u64)
 }
 
-priv fn get_haul(mut r: std.bytes.Reader) -> Option<Haul> {
+/// Reads a move. Chunks that an older version had the game keep loaded for it are added to `loose`.
+priv fn get_haul(mut r: std.bytes.Reader, mut loose: Vec<Bounds>) -> Option<Haul> {
     let port: Pos = get_pos(mut r)?
     let place: Bounds = get_span(mut r)?
     let j: Haul = Haul.new(port, place, 0u64)
@@ -232,14 +231,26 @@ priv fn get_haul(mut r: std.bytes.Reader) -> Option<Haul> {
     j.origin = get_span(mut r)?
     j.need = r.u64_le()?
     j.paid = r.u64_le()?
-    j.held = get_spans(mut r)?
-    j.kept_known = r.u8()? == 1u8
-    let kept: u64 = get_small(mut r)?
-    for _ in 0u64..kept {
-        j.kept.push(get_pos(mut r)?)
+    for at in get_spans(mut r)? {
+        loose.push(at)
+    }
+    // Chunks of the box itself were only kept loaded once it was known which of them somebody else
+    // keeps loaded.
+    let near: bool = r.u8()? == 1u8
+    let theirs: Map<Pos, bool> = Map.new<Pos, bool>()
+    for _ in 0u64..get_small(mut r)? {
+        theirs.insert(get_pos(mut r)?, true)
+    }
+    for c in chunk_list(place) {
+        if near && !theirs.contains(c) {
+            loose.push(Bounds { dim: c.dim, x: c.x, y: c.y, z: c.z, w: 1i32, h: 1i32, d: 1i32 })
+        }
     }
     .Some(move j)
 }
+
+/// The last byte. It is missing in saves from before moves held chunks by themselves.
+priv const FORMAT: u8 = 1u8
 
 /// True once there is something to save.
 pub fn Spatial.touched(s: Spatial) -> bool {
@@ -273,6 +284,7 @@ pub fn Spatial.put(s: Spatial, mut out: Vec<u8>, fluids: Map<u64, bool>) {
         out.push(0u8)
     }
     put_spans(mut out, [at for (at, _) in s.loose])
+    out.push(FORMAT)
 }
 
 /// Reads it back. A move that was going on is made ready to go on or to be undone. The numbers
@@ -301,18 +313,24 @@ pub fn Spatial.get(mut s: Spatial, data: Vec<u8>, mut fluids: Map<u64, bool>) ->
         s.pieces.push(get_piece(mut r, mut fluids)?)
     }
     if r.u8()? == 1u8 {
-        let j: Haul = get_haul(mut r)?
-        // It is not loaded now, or not yet. What the move still needs it holds again.
-        s.loose = [(at, false) for at in j.may_hold(s)]
-        j.held.clear()
+        let loose: Vec<Bounds> = Vec.new<Bounds>()
+        let j: Haul = get_haul(mut r, mut loose)?
+        for at in j.homes(s) {
+            loose.push(at)
+        }
+        s.loose = [(at, false) for at in loose]
         j.resume(s)
         s.haul = .Some(move j)
     }
-    // Saves from before moves remembered this end here.
-    if r.remaining() > 0u64 {
-        for at in get_spans(mut r)? {
-            s.loose.push((at, false))
-        }
+    let more: Vec<Bounds> = if r.remaining() > 0u64 { get_spans(mut r)? } else { Vec.new<Bounds>() }
+    if r.remaining() == 0u64 {
+        s.note_old()
+    } else {
+        // Nothing but what is not surely let go of yet.
+        s.loose.clear()
+    }
+    for at in more {
+        s.loose.push((at, false))
     }
     s.sweep = true
     .Some(true)

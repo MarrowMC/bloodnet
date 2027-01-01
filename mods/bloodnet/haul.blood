@@ -19,8 +19,7 @@ namespace bloodnet
 // the blocks first, then the animals, and tells us before it writes the mod's own data. By then all
 // the rest is on disk, so what that means for the move is noted in the same save. Within the
 // blocks, and within the animals, the order is not known: what must not be on disk before
-// something else takes a save of its own. A game that does not save when it is asked to gets the
-// time it needs: 10 seconds for blocks, and its next save for animals.
+// something else takes a save of its own.
 //
 // If the game stops at any point, the next load looks at the save and at the seal, and knows
 // whether to go on or to go back. Going on repeats a step, so each step must do no harm the
@@ -29,7 +28,8 @@ namespace bloodnet
 //
 // A move is a list of steps. The steps give orders and ask questions (see orders.blood) and know
 // nothing of the game itself, so the tests run them against a small world of their own and cut
-// the power at every single tick.
+// the power at every single tick. A question is answered in the tick it is asked in, and the steps
+// hear the answer in the next.
 
 /// How far a move is, as far as the save must know.
 @derive(Copy, Eq)
@@ -71,13 +71,11 @@ pub enum Halt {
     Players,
     /// Something alive or loose is where the piece would land.
     Beasts,
-    /// Something in the piece rides on something else, which a turn would take apart.
-    Riders,
     /// This place is not empty.
     Blocked { at: Pos },
     /// This place was not the same in the copy.
     Changed { at: Pos },
-    /// Turned and turned back, the piece was not the same.
+    /// Once turned, the piece was not the same.
     NoTurn,
     /// The strip did not load or save in time.
     Stuck,
@@ -93,7 +91,6 @@ pub fn Halt.text(h: Halt) -> str {
         .NoEnergy { need } => "This takes ${bu(need)} BU at once, and the network does not have that much.",
         .Players => "Someone is standing in the box.",
         .Beasts => "Something alive or loose is where the piece would land.",
-        .Riders => "Something in the cell rides on something else. It cannot be turned like that.",
         .Blocked { at } => "There is a block in the way at ${at.x} ${at.y} ${at.z}.",
         .Changed { at } => "The copy was not the same at ${at.x} ${at.y} ${at.z}. Nothing was moved.",
         .NoTurn => "The piece does not turn without a change. Nothing was moved.",
@@ -114,9 +111,8 @@ pub enum Side {
     Laid,
     /// Where it lay when the move began. The seal for setting down goes here.
     Origin,
-    /// A new plot for that piece, turned, and one to turn it back in for comparison.
+    /// A new plot for that piece, turned.
     Fresh,
-    Back,
 }
 
 /// What a seal says.
@@ -153,8 +149,7 @@ priv enum Deed {
     Cancel,
 }
 
-/// What a save of everything at once is for. That also says what to do instead when the game does
-/// not make it.
+/// What a save of everything at once is for.
 @derive(Copy, Eq)
 priv enum Goal {
     /// The save knows of the move.
@@ -221,10 +216,6 @@ priv enum Step {
     Quiet,
     /// Has the game write everything to disk at once, and goes on when it is there.
     Flush { goal: Goal },
-    /// Has the game save within 15 seconds.
-    Nudge,
-    /// Waits until the game has saved.
-    Await,
     Freeze { on: bool },
     /// Finds a plot that is empty, and holds it.
     Scout { side: Side },
@@ -242,7 +233,6 @@ priv enum Step {
     /// Goes on only if no player is in the box, or waits a while for that.
     NoPlayers { wait: bool },
     NoBeasts,
-    NoRiders,
     /// Notes whether anything alive or loose came along.
     Beasts { side: Side },
     Copy { from: Side, to: Side },
@@ -251,11 +241,8 @@ priv enum Step {
     Same { a: Side, b: Side, beasts: bool },
     /// Goes on only if the seal `Proof` came back from the disk with the copy. With the same
     /// questions it compares the copy with the box, and copies again what changed there, if that is
-    /// little. When the game does not save at once, the copy has to be unloaded again to get it on
-    /// disk: goes back to the `Release` before this, but not for ever, since the world goes on for
-    /// a moment each time and a machine in the box may never rest.
+    /// little.
     Renew,
-    SameCount { a: Side, b: Side },
     Herd { from: Side, to: Side },
     /// Clears the box where it is the same as `side`. Something that changed meanwhile is copied
     /// there first when `keep` is set, and else left standing.
@@ -269,8 +256,8 @@ priv enum Step {
     /// Copies the piece into the box, each part only where there is nothing yet.
     Put,
     Mark { side: Side, seal: Seal, on: bool },
-    Shoot { side: Side, beasts: bool },
-    Print { side: Side, turn: u8 },
+    /// Copies the piece that is set down to its new plot, turned.
+    Turn { beasts: bool },
     Pause { ticks: u64 },
     Do { deed: Deed },
     /// Goes on with one list or the other.
@@ -289,7 +276,8 @@ priv enum Go {
 /// Something a move wants done in the world this tick.
 pub enum Act {
     Do { order: Order },
-    Ask { mark: Pos, q: Question },
+    /// The answers go into `Haul.yes`, one after the other.
+    Ask { q: Question },
     /// The block of ours at `pos` was taken away and needs its power port closed.
     Unwire { pos: Pos },
     /// The blocks of ours at `pos` in the lifted copy belong to the piece from now on. Those that
@@ -320,15 +308,16 @@ pub struct Haul {
     pub paid: u64
     /// Boxes in the strip that are kept loaded.
     pub held: Vec<Bounds>
-    /// Chunks of the box that someone else keeps loaded.
-    pub kept: Vec<Pos>
-    pub kept_known: bool
 
     // Not saved.
     pub phase: Phase
     pub halt: Option<Halt>
     /// True while the world stands still.
     pub frozen: bool
+    /// Until this tick the world goes on all the same.
+    moving: u64
+    /// The box in the world is kept loaded as well.
+    near: bool
     /// Blocks to copy or clear in one tick.
     pub pace: u64
     steps: Vec<Step>
@@ -343,76 +332,59 @@ pub struct Haul {
     barred: bool
     /// The seal that was put down last.
     seal: Option<Seal>
-    /// How often turning was started over, and how often a changed copy was written again.
+    /// How often turning was started over.
     again: u64
-    rounds: u64
     renewed: u64
     tries: u64
     trying: u64
     fresh: u64
-    back: u64
     todo: Vec<Bounds>
     chunks: Vec<Pos>
     unloaded: Vec<Pos>
-    // The questions that were asked, and what was heard.
+    /// The questions that were asked, in which tick, and the answers.
     asks: Vec<Question>
     asked: u64
-    bank: i32
-    yes: Vec<bool>
-    ended: bool
-    /// The tick in which was heard, together with a save, that no player is in the box.
-    alone: u64
-    saves: u64
-    /// The save that was asked for is made, and what it is for is noted in it.
+    pub yes: Vec<bool>
+    /// The save that was asked for; 0 for none.
+    pub ticket: u64
+    /// What it is for is noted in it.
     flushed: bool
-    /// The game does not save when it is asked to. What is left is done without that.
-    slow: bool
+    /// The last save that is over, and whether all of it is on disk.
+    pub saved: u64
+    pub sound: bool
 }
 
 /// `Piece.plot` before the piece has one.
 pub const PLOT_NONE: u64 = 0xFFFF_FFFFu64
-/// Questions in one batch, at most. The commands of one tick must fit on the way to the game.
-priv const BATCH: u64 = 24u64
-/// Orders with several commands each that are given in one tick.
-priv const ORDERS: u64 = 48u64
+/// Questions in one batch, at most.
+priv const BATCH: u64 = 48u64
 /// Blocks compared in one tick.
 priv const COMPARE_BLOCKS: u64 = 36864u64
-/// Ticks before a question is asked again.
-priv const ASK_AGAIN: u64 = 20u64
-/// Ticks for a plot to load or to be written.
+/// Ticks for a plot to load, and for other things that the game does in its own time.
 priv const STRIP_PATIENCE: u64 = 1200u64
-/// Ticks for a plot to be let go of when the game saves at once.
+/// Ticks for a plot to be let go of.
 priv const UNLOAD_PATIENCE: u64 = 200u64
+/// Ticks to try and move animals. One that will not go stays.
+priv const HERD_PATIENCE: u64 = 40u64
 /// Ticks a player has to step out of the box while the world stands still.
 priv const PLAYER_PATIENCE: u64 = 40u64
 /// Ticks after which nothing moves any more in a chunk that was let go of.
 priv const STRIP_REST: u64 = 2u64
-/// Ticks that another thread of the game takes at most to write a chunk that was unloaded.
-priv const WRITE_TICKS: u64 = 20u64
-/// Ticks to wait for the marks to load before a save.
-priv const FLUSH_PATIENCE: u64 = 100u64
 /// Ticks between two saves that the game makes by itself, and how close the next may be.
 priv const GAME_SAVES: u64 = 6000u64
 priv const SAVE_NEAR: u64 = 100u64
-/// Ticks between two times that the stopped world goes on for a moment.
+/// Ticks between two times that the stopped world goes on for a moment, and for how many. The game
+/// only lets go of a chunk that was used when time passes.
 priv const TICK_AGAIN: u64 = 20u64
-/// Blocks that are copied again as a whole when one of them changed, how many such lots may have
-/// changed, and how often the copy is written again for that.
+priv const TICK_ON: u64 = 4u64
+/// Blocks that are copied again as a whole when one of them changed, and how many such lots may
+/// have changed.
 priv const RENEW_BLOCKS: u64 = 256u64
 priv const RENEW_LOTS: u64 = 128u64
-priv const RENEW_ROUNDS: u64 = 3u64
-/// Ticks after which the game has written a chunk that changed: it waits up to 10 seconds
-/// between two writes of the same one.
-priv const SETTLE_TICKS: u64 = 220u64
-/// Ticks to wait for the save that was asked for, before asking again.
+/// Ticks to wait for a save that was asked for.
 priv const SAVE_PATIENCE: u64 = 400u64
-/// Plots one move takes, but for those it finds in use.
-priv const PLOTS_AT_ONCE: u64 = 3u64
 /// Plots tried before giving up on finding an empty one.
 priv const SCOUT_TRIES: u64 = 64u64
-/// Layers of marks. Each batch uses the next, so that a late answer is not taken for a new one.
-priv const BANKS: i32 = 4i32
-
 /// A move that has not started.
 pub fn Haul.new(port: Pos, place: Bounds, need: u64) -> Haul {
     Haul {
@@ -427,11 +399,11 @@ pub fn Haul.new(port: Pos, place: Bounds, need: u64) -> Haul {
         need
         paid: 0u64
         held: Vec.new<Bounds>()
-        kept: Vec.new<Pos>()
-        kept_known: false
         phase: Phase.Looking
         halt: .None
         frozen: false
+        moving: 0u64
+        near: false
         pace: CUT_BLOCKS
         steps: Vec.new<Step>()
         at: 0u64
@@ -442,24 +414,20 @@ pub fn Haul.new(port: Pos, place: Bounds, need: u64) -> Haul {
         barred: false
         seal: .None
         again: 0u64
-        rounds: 0u64
         renewed: 0u64
         tries: 0u64
         trying: 0u64
         fresh: 0u64
-        back: 0u64
         todo: Vec.new<Bounds>()
         chunks: Vec.new<Pos>()
         unloaded: Vec.new<Pos>()
         asks: Vec.new<Question>()
         asked: 0u64
-        bank: 0i32
         yes: Vec.new<bool>()
-        ended: false
-        alone: 0u64
-        saves: 0u64
+        ticket: 0u64
         flushed: false
-        slow: false
+        saved: 0u64
+        sound: false
     }
 }
 
@@ -469,61 +437,6 @@ priv fn add_all(mut to: Vec<Step>, from: Vec<Step>) {
     for s in from {
         to.push(s)
     }
-}
-
-/// Lets the game save everything so far, notes that, and waits until the note is saved. The mod's
-/// own data are written every few seconds, but animals only when the game saves. So the note may
-/// not be made before that.
-priv fn settle_steps(deed: Deed) -> Vec<Step> {
-    [
-        Step.Now { phase: Phase.Settling },
-        Step.Nudge,
-        Step.Pause { ticks: SETTLE_TICKS },
-        Step.Await,
-        Step.Do { deed },
-        Step.Nudge,
-        Step.Await,
-    ]
-}
-
-/// What to do instead of a save of everything at once.
-priv fn Haul.slow_steps(j: Haul, s: Spatial, goal: Goal) -> Vec<Step> {
-    let out: Vec<Step> = Vec.new<Step>()
-    match goal {
-        .Begun | .Returned => add_all(mut out, [Step.Nudge, Step.Await]),
-        .Stored => out.push(Step.Pause { ticks: WRITE_TICKS }),
-        .Renewed => {
-            if j.rounds < RENEW_ROUNDS {
-                add_all(mut out, [
-                    Step.Release,
-                    Step.Pause { ticks: WRITE_TICKS },
-                    Step.Hold { side: Side.Lifted },
-                    Step.Renew,
-                ])
-            }
-        }
-        .Good => add_all(mut out, [Step.Release, Step.Pause { ticks: WRITE_TICKS }, Step.Hold { side: Side.Lifted }]),
-        .Cleared => add_all(mut out, settle_steps(Deed.Cleared)),
-        .GivenUp => add_all(mut out, settle_steps(Deed.GiveUp)),
-        .Turned => add_all(mut out, [Step.Release, Step.Pause { ticks: WRITE_TICKS }, Step.Do { deed: Deed.Moved }]),
-        .Vacant | .Unsealed => add_all(mut out, [Step.Release, Step.Pause { ticks: WRITE_TICKS }]),
-        .Laid => {
-            // The game writes animals only when it saves. Until then the strip has to stay as it is
-            // on disk, so the world stands still.
-            if !has_beasts(s, j.laid) {
-                add_all(mut out, [Step.Release, Step.Freeze { on: false }])
-            }
-            add_all(mut out, settle_steps(Deed.Settled))
-        }
-        .Emptied => add_all(mut out, [
-            Step.Release,
-            Step.Freeze { on: false },
-            Step.Pause { ticks: SETTLE_TICKS },
-            Step.Freeze { on: true },
-        ]),
-        .Opened => out.push(Step.Pause { ticks: SETTLE_TICKS }),
-    }
-    out
 }
 
 /// Takes our barriers out of the box and ends the move.
@@ -537,28 +450,19 @@ priv fn open_steps(end: Deed) -> Vec<Step> {
     ]
 }
 
-/// Gives the piece to be set down a new plot, turned and in the dimension it is needed in.
-/// Turning it back and comparing shows that nothing was lost on the way. With `scouted`, the two
-/// plots for that are there already.
-priv fn turn_steps(turn: u8, beasts: bool, scouted: bool) -> Vec<Step> {
+/// Gives the piece to be set down a new plot, turned and in the dimension it is needed in. With
+/// `scouted` that plot is there already.
+priv fn turn_steps(beasts: bool, scouted: bool) -> Vec<Step> {
     let s: Vec<Step> = [Step.Now { phase: Phase.Turning }, Step.Hold { side: Side.Laid }]
-    if beasts {
-        s.push(Step.NoRiders)
-    }
     if !scouted {
-        add_all(mut s, [Step.Scout { side: Side.Fresh }, Step.Scout { side: Side.Back }])
+        s.push(Step.Scout { side: Side.Fresh })
     }
     add_all(mut s, [
-        Step.Shoot { side: Side.Laid, beasts },
-        Step.Print { side: Side.Fresh, turn },
-        Step.Shoot { side: Side.Fresh, beasts: false },
-        Step.Print { side: Side.Back, turn: (4u8 - turn) & 3u8 },
-        Step.Same { a: Side.Laid, b: Side.Back, beasts: false },
+        Step.Hold { side: Side.Fresh },
+        Step.Turn { beasts },
+        Step.Same { a: Side.Laid, b: Side.Fresh, beasts: false },
+        Step.Flush { goal: Goal.Turned },
     ])
-    if beasts {
-        s.push(Step.SameCount { a: Side.Laid, b: Side.Fresh })
-    }
-    s.push(Step.Flush { goal: Goal.Turned })
     s
 }
 
@@ -610,7 +514,7 @@ priv fn Haul.cleared_steps(j: Haul, s: Spatial, turns: bool, check: bool) -> Vec
     }
     let out: Vec<Step> = [Step.Quiet, Step.Freeze { on: true }]
     if turns {
-        add_all(mut out, turn_steps(j.turn, has_beasts(s, j.laid), false))
+        add_all(mut out, turn_steps(has_beasts(s, j.laid), false))
     }
     add_all(mut out, j.lay_steps(s, check))
     out
@@ -630,8 +534,8 @@ priv fn Haul.first_steps(j: Haul, s: Spatial) -> Vec<Step> {
     }
     add_all(mut out, checks)
     if j.turns(s) {
-        // These are empty, so they can be found while the world goes on.
-        add_all(mut out, [Step.Scout { side: Side.Fresh }, Step.Scout { side: Side.Back }])
+        // It is empty, so it can be found while the world goes on.
+        out.push(Step.Scout { side: Side.Fresh })
     }
     add_all(mut out, [
         Step.Quiet,
@@ -642,7 +546,7 @@ priv fn Haul.first_steps(j: Haul, s: Spatial) -> Vec<Step> {
         Step.Pause { ticks: 2u64 },
     ])
     if j.turns(s) {
-        add_all(mut out, turn_steps(j.turn, has_beasts(s, j.laid), true))
+        add_all(mut out, turn_steps(has_beasts(s, j.laid), true))
     }
     if j.lifted == 0u64 {
         add_all(mut out, checks)
@@ -763,7 +667,7 @@ priv fn Haul.script(j: Haul, s: Spatial, which: Script) -> Vec<Step> {
         .LayAgain => {
             add_all(mut out, [Step.Now { phase: Phase.Waiting }, Step.NoPlayers { wait: true }])
             if j.turns(s) {
-                add_all(mut out, turn_steps(j.turn, has_beasts(s, j.laid), false))
+                add_all(mut out, turn_steps(has_beasts(s, j.laid), false))
             }
             add_all(mut out, j.lay_steps(s, false))
         }
@@ -881,6 +785,21 @@ priv fn Haul.hush(mut j: Haul) {
     j.asked = 0u64
 }
 
+/// True while time has to stand still in the world: `frozen`, but for the moments in which the game
+/// lets go of chunks.
+pub fn Haul.stands(j: Haul, tick: u64) -> bool {
+    j.frozen && tick >= j.moving
+}
+
+/// Every box that has to stay loaded now.
+pub fn Haul.boxes(j: Haul) -> Vec<Bounds> {
+    let out: Vec<Bounds> = j.held.clone()
+    if j.near {
+        out.push(j.place)
+    }
+    out
+}
+
 /// Leaves what the move was doing and undoes it.
 priv fn Haul.stop(mut j: Haul, s: Spatial, why: Halt) {
     j.halt = .Some(why)
@@ -906,10 +825,6 @@ priv fn Haul.span(j: Haul, s: Spatial, side: Side) -> Bounds {
             let at: u64 = s.piece_at(j.laid)
             plot_span(j.place.dim, j.fresh, s.pieces[at].size.turned(s.pieces[at].turned + j.turn))
         }
-        .Back => {
-            let at: u64 = s.piece_at(j.laid)
-            plot_span(s.pieces[at].dim, j.back, s.pieces[at].size.turned(s.pieces[at].turned))
-        }
     }
 }
 
@@ -918,9 +833,9 @@ priv fn with_margin(home: Bounds) -> Bounds {
     Bounds { x: home.x - STRIP_MARGIN, z: home.z - STRIP_MARGIN, w: home.w + STRIP_MARGIN, d: home.d + STRIP_MARGIN, ..home }
 }
 
-/// Every box in the strip that may be kept loaded for a move that was just read from the save.
-pub fn Haul.may_hold(j: Haul, s: Spatial) -> Vec<Bounds> {
-    let out: Vec<Bounds> = j.held.clone()
+/// Every box in the strip that the pieces of the move lie in.
+pub fn Haul.homes(j: Haul, s: Spatial) -> Vec<Bounds> {
+    let out: Vec<Bounds> = Vec.new<Bounds>()
     for home in [home_of(s, j.lifted), home_of(s, j.laid), j.origin] {
         if home.volume() > 0u64 && in_strip(Pos.at(home.dim, home.x, home.y, home.z)) {
             out.push(with_margin(home))
@@ -929,7 +844,7 @@ pub fn Haul.may_hold(j: Haul, s: Spatial) -> Vec<Bounds> {
     out
 }
 
-/// The corner next to a piece where the marks, the seals and the Structure Block go.
+/// The corner next to a piece where the seals go.
 priv fn margin_of(home: Bounds) -> Bounds {
     Bounds { x: home.x - STRIP_MARGIN, z: home.z - STRIP_MARGIN, w: STRIP_MARGIN, h: 16i32, d: STRIP_MARGIN, ..home }
 }
@@ -942,18 +857,6 @@ priv fn seal_of(home: Bounds, seal: Seal) -> Pos {
         .Proof => 10i32,
     }
     Pos.at(home.dim, home.x - 4i32, home.y + up, home.z - 4i32)
-}
-
-/// Where the mark for question `i` of a batch goes.
-priv fn Haul.mark(j: Haul, i: u64) -> Pos {
-    let desk: Pos = desk_corner()
-    Pos { x: desk.x + (i % 8u64).to_i32(), y: desk.y + j.bank, z: desk.z + (i / 8u64).to_i32(), ..desk }
-}
-
-/// The box to keep loaded for the marks.
-priv fn desk_span() -> Bounds {
-    let desk: Pos = desk_corner()
-    Bounds { dim: desk.dim, x: desk.x, y: desk.y, z: desk.z, w: 8i32, h: 1i32, d: 8i32 }
 }
 
 /// One block in every chunk that the box touches.
@@ -969,42 +872,18 @@ pub fn chunk_list(s: Bounds) -> Vec<Pos> {
 
 // ---------------------------------------------------------------- questions and answers
 
-/// Asks what is in `asks` and returns true once all answers are in `yes`.
+/// Asks what is in `asks`, and returns true in the next tick, when all answers are in `yes`.
 priv fn Haul.heard(mut j: Haul, tick: u64, mut out: Vec<Act>) -> bool {
-    if j.asked != 0u64 && j.ended {
+    if j.asked != 0u64 {
         j.asked = 0u64
         return true
     }
-    if j.asked != 0u64 && tick < j.asked + ASK_AGAIN {
-        return false
-    }
-    j.bank = (j.bank + 1i32) % BANKS
-    out.push(Act.Do { order: Order.Force { at: desk_span(), on: true } })
     j.asked = tick
-    j.ended = false
-    j.yes = Vec.filled<bool>(j.asks.len(), false)
-    for i in 0u64..j.asks.len() {
-        out.push(Act.Ask { mark: j.mark(i), q: j.asks[i].clone() })
+    j.yes.clear()
+    for q in j.asks {
+        out.push(Act.Ask { q })
     }
-    out.push(Act.Ask { mark: j.mark(j.asks.len()), q: Question.Always })
     false
-}
-
-/// Notes that the block of ours at `p` in the strip went away. That is how answers arrive.
-pub fn Haul.hear_mark(mut j: Haul, p: Pos) {
-    if j.asked == 0u64 {
-        return
-    }
-    for i in 0u64..j.asks.len() + 1u64 {
-        if j.mark(i) == p {
-            if i < j.yes.len() {
-                j.yes[i] = true
-            } else {
-                j.ended = true
-            }
-            return
-        }
-    }
 }
 
 /// Notes that the game wrote the chunk with the block `p` to disk and let go of it.
@@ -1012,63 +891,31 @@ pub fn Haul.hear_unload(mut j: Haul, p: Pos) {
     j.unloaded.push(p)
 }
 
-/// After a load, lets go once more of what moves let go of before: gives the orders for that. Also
-/// notes when the game will save by itself, which it does for the first time some while later.
+/// After a load of a save from before moves held chunks by themselves, has the game let go of what
+/// it was told to keep loaded: gives the orders for that. Also notes when the game will save by
+/// itself, which it does for the first time some while later.
 pub fn Spatial.wake(mut s: Spatial, tick: u64) -> Vec<Order> {
-    let out: Vec<Order> = Vec.new<Order>()
     if s.due == 0u64 {
         s.due = tick + GAME_SAVES
     }
-    if s.sweep {
-        s.sweep = false
-        for (at, _) in s.loose {
-            out.push(Order.Force { at, on: false })
-        }
-        // A save begins with the list of what is kept loaded and ends with our data. When it was
-        // cut in between, that list has plots of which we do not know: the next ones.
-        out.push(Order.Force { at: desk_span(), on: false })
-        for dim in [0i32, -1i32, 1i32] {
-            for plot in s.next_plots(dim, PLOTS_AT_ONCE) {
-                let c: Pos = plot_corner(dim, plot)
-                out.push(Order.Force { at: Bounds { dim, x: c.x, y: c.y, z: c.z, w: STRIP_PITCH, h: 1i32, d: STRIP_PITCH }, on: false })
-            }
-        }
+    if !s.sweep {
+        return Vec.new<Order>()
     }
-    out
+    s.sweep = false
+    [Order.Forget { at } for (at, _) in s.loose]
 }
 
-/// Has the game write everything to disk at once. The two marks tell whether it was that save when
-/// one is heard: the first goes away right before it, and the last right after. Before the box is
-/// cleared a question goes with the save of the seal: is a player in the box?
-priv fn Haul.flush(mut j: Haul, tick: u64, mut out: Vec<Act>) {
-    j.bank = (j.bank + 1i32) % BANKS
-    j.asks = [Question.Always]
-    if j.steps[j.at] is .Flush { goal: .Good } {
-        j.asks.push(Question.Players { at: j.place })
-    }
-    j.asked = tick
-    j.ended = false
-    j.yes = Vec.filled<bool>(j.asks.len(), false)
-    out.push(Act.Do { order: Order.Force { at: desk_span(), on: true } })
-    out.push(Act.Ask { mark: j.mark(0u64), q: Question.Always })
-    out.push(Act.Do { order: Order.Flush })
-    for i in 1u64..j.asks.len() {
-        out.push(Act.Ask { mark: j.mark(i), q: j.asks[i].clone() })
-    }
-    out.push(Act.Ask { mark: j.mark(j.asks.len()), q: Question.Always })
-}
-
-/// Notes that the game saves, right before the mod's data is written. If a move asked for it, all
-/// the rest is on disk by now, so what the save was for is noted in this same save.
-pub fn Grid.hear_save(mut g: Grid, tick: u64) {
+/// Notes that the game saves, right before the mod's data is written. `writing` is the number of
+/// the save if somebody asked for it, else 0. If a move did, all the rest is on disk by now, so
+/// what the save was for is noted in this same save.
+pub fn Grid.hear_save(mut g: Grid, tick: u64, writing: u64) {
     // The game may write its list of chunks a moment after our data, so a box in the strip is
     // remembered until the save after this one. Others may keep a chunk elsewhere loaded.
     g.reach.spatial.loose = [(at, true) for (at, seen) in g.reach.spatial.loose if !seen && in_strip(Pos.at(at.dim, at.x, at.y, at.z))]
     let ours: bool = false
     let haul: Option<Haul> = std.mem.replace<Option<Haul>>(mut g.reach.spatial.haul, .None)
     if haul is .Some(j) {
-        j.saves = j.saves + 1u64
-        if j.at < j.steps.len() && j.sub == 1u64 && !j.flushed && !j.ended && !j.yes.is_empty() && j.yes[0u64] {
+        if j.at < j.steps.len() && !j.flushed && j.ticket != 0u64 && writing >= j.ticket {
             if j.steps[j.at] is .Flush { goal } {
                 ours = true
                 j.flushed = true
@@ -1089,18 +936,6 @@ pub fn Grid.hear_save(mut g: Grid, tick: u64) {
 
 /// Does as much of the move as fits in one tick. Returns true when it is over.
 pub fn Grid.run_haul(mut g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>) -> bool {
-    let over: bool = g.run_steps(mut j, tick, mut out)
-    for a in out {
-        if a is .Do { order: .Force { at, on } } {
-            if !on {
-                g.reach.spatial.loose.push((at, false))
-            }
-        }
-    }
-    over
-}
-
-priv fn Grid.run_steps(mut g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>) -> bool {
     let room: u64 = j.pace
     for _ in 0u64..32u64 {
         if j.at >= j.steps.len() {
@@ -1155,8 +990,8 @@ priv fn Haul.advance(mut j: Haul) {
     j.hush()
 }
 
-/// Asks one question and waits for the answer.
-priv fn Haul.ask_one(mut j: Haul, move q: Question, tick: u64, mut out: Vec<Act>) -> Option<bool> {
+/// Asks one question and waits for the answer. After `hush` it asks again.
+priv fn Haul.ask_one(mut j: Haul, q: Question, tick: u64, mut out: Vec<Act>) -> Option<bool> {
     if j.asks.is_empty() {
         j.asks.push(q)
     }
@@ -1187,61 +1022,35 @@ priv fn Grid.haul_step(mut g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>, m
             }
             if j.sub == 0u64 {
                 j.sub = 1u64
-                j.flushed = false
-                j.ended = false
-                if !j.slow {
-                    j.flush(tick, mut out)
-                    return .Wait
+                j.ticket = 0u64
+            }
+            if j.ticket != 0u64 && j.saved >= j.ticket {
+                if j.flushed && j.sound {
+                    j.ticket = 0u64
+                    return .Next
                 }
-            } else if j.flushed {
-                if j.ended && j.yes.len() == 2u64 && !j.yes[1u64] {
-                    j.alone = tick
-                }
-                return .Next
-            } else if !j.ended && tick < j.since + FLUSH_PATIENCE {
-                // The marks are not loaded yet.
-                if tick >= j.asked + ASK_AGAIN {
-                    j.flush(tick, mut out)
+                // Not all of it is on disk, or the mod was not told. Once more.
+                j.ticket = 0u64
+            }
+            if tick < j.since + SAVE_PATIENCE {
+                if j.ticket == 0u64 {
+                    j.flushed = false
+                    out.push(Act.Do { order: Order.Flush })
                 }
                 return .Wait
             }
-            j.slow = true
-            let list: Vec<Step> = [j.steps[i] for i in 0u64..j.at]
-            add_all(mut list, j.slow_steps(g.reach.spatial, goal))
-            for i in j.at + 1u64..j.steps.len() {
-                list.push(j.steps[i])
+            j.ticket = 0u64
+            if !j.undoing && j.stage == HaulStage.Work {
+                return .Stop { why: Halt.Unsaved }
             }
-            j.steps = move list
-            .Again
-        }
-        .Nudge => {
-            out.push(Act.Do { order: Order.Save })
-            g.reach.spatial.due = least(g.reach.spatial.due, tick + 300u64)
+            // There is no way back from here, so the move goes on without it.
+            if goal.deed() is .Some(d) {
+                return g.haul_deed(mut j, d, mut out)
+            }
             .Next
-        }
-        .Await => {
-            if j.sub == 0u64 {
-                j.saves = 0u64
-                j.sub = 1u64
-                return .Wait
-            }
-            if j.sub == 1u64 {
-                if j.saves == 0u64 {
-                    if tick >= j.since + SAVE_PATIENCE {
-                        j.sub = 0u64
-                        out.push(Act.Do { order: Order.Save })
-                    }
-                    return .Wait
-                }
-                // A moment for the files themselves.
-                j.sub = 2u64
-                j.since = tick
-            }
-            if tick < j.since + 10u64 { .Wait } else { .Next }
         }
         .Freeze { on } => {
             j.frozen = on
-            out.push(Act.Do { order: Order.Freeze { on } })
             .Next
         }
         .Pause { ticks } => {
@@ -1271,16 +1080,13 @@ priv fn Grid.haul_step(mut g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>, m
         }
         .Vacant => g.step_vacant(mut j, tick, mut out),
         .NoPlayers { wait } => {
-            if j.sub == 0u64 && j.alone == tick {
-                // Asked right after the save, and heard just now.
-                return .Next
-            }
             match j.ask_one(Question.Players { at: j.place }, tick, mut out) {
                 .None => .Wait,
                 .Some(yes) => {
                     if !yes {
                         .Next
                     } else if wait && (j.undoing || tick < j.since + PLAYER_PATIENCE) {
+                        j.hush()
                         .Wait
                     } else {
                         .Stop { why: Halt.Players }
@@ -1304,19 +1110,6 @@ priv fn Grid.haul_step(mut g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>, m
                 }
             }
         }
-        .NoRiders => {
-            match j.ask_one(Question.Riders { at: j.span(g.reach.spatial, Side.Laid) }, tick, mut out) {
-                .None => .Wait,
-                .Some(yes) => if yes { .Stop { why: Halt.Riders } } else { .Next },
-            }
-        }
-        .SameCount { a, b } => {
-            let q: Question = Question.SameCount { a: j.span(g.reach.spatial, a), b: j.span(g.reach.spatial, b) }
-            match j.ask_one(q, tick, mut out) {
-                .None => .Wait,
-                .Some(yes) => if yes { .Next } else { .Stop { why: Halt.NoTurn } },
-            }
-        }
         .Copy { from, to } => {
             let a: Bounds = j.span(g.reach.spatial, from)
             let b: Bounds = j.span(g.reach.spatial, to)
@@ -1332,27 +1125,22 @@ priv fn Grid.haul_step(mut g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>, m
             }
             .Next
         }
-        .Put => {
-            let a: Bounds = j.span(g.reach.spatial, Side.Laid)
-            let cuts: Vec<Bounds> = j.place.chunk_cuts()
-            let orders: u64 = 0u64
-            while j.sub < cuts.len() {
-                let c: Bounds = cuts[j.sub]
-                if (room < j.pace && room < c.volume()) || orders >= ORDERS {
-                    return .Wait
-                }
-                room = room - least(room, c.volume())
-                orders = orders + 1u64
-                out.push(Act.Do { order: Order.Put { from: a.inner(c), to: j.place.inner(c) } })
-                j.sub = j.sub + 1u64
-            }
-            .Next
-        }
+        .Put => g.step_put(mut j, tick, mut out),
+        .Turn { beasts } => g.step_turn(mut j, beasts, tick, mut out),
         .Same { a, b, beasts } => g.step_same(mut j, a, b, beasts, tick, mut out),
         .Renew => g.step_renew(mut j, tick, mut out),
         .Herd { from, to } => {
-            out.push(Act.Do { order: Order.Herd { from: j.span(g.reach.spatial, from), to: j.span(g.reach.spatial, to) } })
-            .Next
+            match j.ask_one(Question.Herd { from: j.span(g.reach.spatial, from), to: j.span(g.reach.spatial, to) }, tick, mut out) {
+                .None => .Wait,
+                .Some(yes) => {
+                    if yes || tick > j.since + HERD_PATIENCE {
+                        .Next
+                    } else {
+                        j.hush()
+                        .Wait
+                    }
+                }
+            }
         }
         .Clear { side, keep } => g.step_clear(mut j, side, keep, tick, mut out),
         .Wall | .Bar | .Open => {
@@ -1375,30 +1163,30 @@ priv fn Grid.haul_step(mut g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>, m
             } else if j.seal == .Some(seal) {
                 j.seal = .None
             }
-            out.push(Act.Do { order: Order.Seal { at: seal_of(j.span(g.reach.spatial, side), seal), on } })
-            .Next
+            let at: Pos = seal_of(j.span(g.reach.spatial, side), seal)
+            if j.asked == 0u64 {
+                out.push(Act.Do { order: Order.Seal { at, on } })
+            }
+            let q: Question = if on { Question.Sealed { at } } else { Question.Empty { at: Bounds { dim: at.dim, x: at.x, y: at.y, z: at.z, w: 1i32, h: 1i32, d: 1i32 } } }
+            match j.ask_one(q, tick, mut out) {
+                .None => .Wait,
+                .Some(yes) => {
+                    if yes {
+                        .Next
+                    } else if tick < j.since + STRIP_PATIENCE {
+                        j.hush()
+                        .Wait
+                    } else {
+                        .Stop { why: Halt.Stuck }
+                    }
+                }
+            }
         }
         .IfSealed { side, seal, yes, no } => {
             match j.ask_one(Question.Sealed { at: seal_of(j.span(g.reach.spatial, side), seal) }, tick, mut out) {
                 .None => .Wait,
                 .Some(sealed) => .Jump { to: if sealed { yes } else { no } },
             }
-        }
-        .Shoot { side, beasts } => {
-            if j.sub == 0u64 {
-                let s: Bounds = j.span(g.reach.spatial, side)
-                j.sub = 1u64
-                out.push(Act.Do { order: Order.Shoot { from: s, desk: Pos.at(s.dim, s.x - 2i32, s.y + 12i32, s.z - 2i32), beasts } })
-            }
-            // A moment for the picture to be taken.
-            if tick < j.since + 2u64 { .Wait } else { .Next }
-        }
-        .Print { side, turn } => {
-            if j.sub == 0u64 {
-                j.sub = 1u64
-                out.push(Act.Do { order: Order.Print { to: j.span(g.reach.spatial, side), turn } })
-            }
-            if tick < j.since + 2u64 { .Wait } else { .Next }
         }
         .Do { deed } => g.haul_deed(mut j, deed, mut out),
     }
@@ -1415,18 +1203,9 @@ priv fn Haul.loosen(mut j: Haul, mut out: Vec<Act>) {
 /// Lets go of every chunk that is kept loaded for the move.
 priv fn Haul.let_go(mut j: Haul, mut out: Vec<Act>) {
     j.loosen(mut out)
-    out.push(Act.Do { order: Order.Force { at: desk_span(), on: false } })
-    if !j.kept_known {
-        return
-    }
-    for p in chunk_list(j.place) {
-        let theirs: bool = false
-        for k in j.kept {
-            theirs = theirs || k == p
-        }
-        if !theirs {
-            out.push(Act.Do { order: Order.Force { at: Bounds { dim: p.dim, x: p.x, y: p.y, z: p.z, w: 1i32, h: 1i32, d: 1i32 }, on: false } })
-        }
+    if j.near {
+        j.near = false
+        out.push(Act.Do { order: Order.Force { at: j.place, on: false } })
     }
 }
 
@@ -1438,22 +1217,21 @@ priv fn Grid.step_scout(mut g: Grid, mut j: Haul, side: Side, tick: u64, mut out
     // 0 and 3: take a plot. 1: wait until it is loaded. 2: is it empty?
     if j.sub == 0u64 || j.sub == 3u64 {
         j.tries = j.tries + 1u64
-        let dim: i32 = if side == Side.Back { j.span(g.reach.spatial, Side.Laid).dim } else { j.place.dim }
+        let dim: i32 = j.place.dim
         if j.tries > SCOUT_TRIES || g.reach.spatial.plots_used(dim) >= STRIP_ROW * STRIP_ROWS {
             return .Stop { why: Halt.Stuck }
         }
         let plot: u64 = g.reach.spatial.new_plot(dim)
-        match side {
-            .Lifted => { j.trying = plot }
-            .Fresh => { j.fresh = plot }
-            _ => { j.back = plot }
+        if lifted {
+            j.trying = plot
+        } else {
+            j.fresh = plot
         }
         let at: Bounds = if lifted { plot_span(j.place.dim, plot, j.place) } else { j.span(g.reach.spatial, side) }
         out.push(Act.Do { order: Order.Force { at: with_margin(at), on: true } })
         j.held.push(with_margin(at))
         j.sub = 1u64
         j.since = tick
-        j.chunks.clear()
         j.hush()
     }
     let home: Bounds = if lifted { plot_span(j.place.dim, j.trying, j.place) } else { j.span(g.reach.spatial, side) }
@@ -1481,6 +1259,7 @@ priv fn Grid.step_scout(mut g: Grid, mut j: Haul, side: Side, tick: u64, mut out
             if !y {
                 // Something is here already, a mountain or an old piece: on to the next plot.
                 out.push(Act.Do { order: Order.Force { at: with_margin(home), on: false } })
+                j.held.truncate(j.held.len() - 1u64)
                 j.sub = 3u64
                 return .Wait
             }
@@ -1495,28 +1274,16 @@ priv fn Grid.step_scout(mut g: Grid, mut j: Haul, side: Side, tick: u64, mut out
     .Next
 }
 
-/// Asks after every chunk of a box until all are loaded.
+/// Asks whether all of a box is loaded, tick after tick, until it is.
 priv fn Haul.wait_loaded(mut j: Haul, at: Bounds, tick: u64, mut out: Vec<Act>) -> bool {
-    if j.chunks.is_empty() {
-        j.chunks = chunk_list(at)
-        j.hush()
-    }
     if j.asks.is_empty() {
-        for i in 0u64..least(BATCH, j.chunks.len()) {
-            j.asks.push(Question.Loaded { at: j.chunks[j.chunks.len() - 1u64 - i] })
-        }
+        j.asks.push(Question.Loaded { at })
     }
     if !j.heard(tick, mut out) {
         return false
     }
     j.hush()
-    for y in j.yes {
-        if !y {
-            return false
-        }
-        j.chunks.truncate(j.chunks.len() - 1u64)
-    }
-    j.chunks.is_empty()
+    j.yes[0u64]
 }
 
 priv fn Grid.step_hold(mut g: Grid, mut j: Haul, side: Side, tick: u64, mut out: Vec<Act>) -> Go {
@@ -1526,45 +1293,19 @@ priv fn Grid.step_hold(mut g: Grid, mut j: Haul, side: Side, tick: u64, mut out:
     }
     let at: Bounds = if side == Side.Place { s } else { with_margin(s) }
     if j.sub == 0u64 {
-        for h in j.held {
+        for h in j.boxes() {
             if h == at {
                 // It was waited for before.
                 return .Next
             }
         }
-        j.sub = if side == Side.Place && !j.kept_known { 1u64 } else { 2u64 }
-        j.chunks = chunk_list(at)
-    }
-    if j.sub == 1u64 {
-        // Which chunks of the box does somebody else keep loaded? Those are left alone later.
-        while !j.chunks.is_empty() {
-            if j.asks.is_empty() {
-                for i in 0u64..least(BATCH, j.chunks.len()) {
-                    j.asks.push(Question.Kept { at: j.chunks[j.chunks.len() - 1u64 - i] })
-                }
-            }
-            if !j.heard(tick, mut out) {
-                return .Wait
-            }
-            j.hush()
-            for i in 0u64..j.yes.len() {
-                if j.yes[i] {
-                    j.kept.push(j.chunks[j.chunks.len() - 1u64])
-                }
-                j.chunks.truncate(j.chunks.len() - 1u64)
-            }
-        }
-        j.kept_known = true
-        j.sub = 2u64
-    }
-    if j.sub == 2u64 {
         out.push(Act.Do { order: Order.Force { at, on: true } })
-        if side != Side.Place {
+        if side == Side.Place {
+            j.near = true
+        } else {
             j.held.push(at)
         }
-        j.sub = 3u64
-        j.since = tick
-        j.chunks.clear()
+        j.sub = 1u64
     }
     if j.wait_loaded(at, tick, mut out) {
         return .Next
@@ -1589,10 +1330,10 @@ priv fn Haul.step_release(mut j: Haul, tick: u64, mut out: Vec<Act>) -> Go {
             if !gone {
                 // Two ticks after letting go nothing in the strip moves any more, so time may
                 // pass.
-                if j.frozen && (tick - j.since) % TICK_AGAIN == 2u64 {
-                    out.push(Act.Do { order: Order.Tick })
+                if (tick - j.since) % TICK_AGAIN == 2u64 {
+                    j.moving = tick + TICK_ON
                 }
-                return if tick > j.since + (if j.slow { STRIP_PATIENCE } else { UNLOAD_PATIENCE }) { .Stop { why: Halt.Stuck } } else { .Wait }
+                return if tick > j.since + UNLOAD_PATIENCE { .Stop { why: Halt.Stuck } } else { .Wait }
             }
         }
     }
@@ -1640,10 +1381,79 @@ priv fn Grid.step_vacant(mut g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>)
     .Next
 }
 
+/// Copies the piece into the box, each part only where there is nothing yet.
+priv fn Grid.step_put(mut g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>) -> Go {
+    let from: Bounds = j.span(g.reach.spatial, Side.Laid)
+    if j.sub == 0u64 {
+        j.sub = 1u64
+        j.todo = j.place.chunk_cuts()
+    }
+    while !j.todo.is_empty() {
+        if j.asks.is_empty() {
+            let size: u64 = 0u64
+            for c in j.todo {
+                size = size + c.volume()
+                if j.asks.len() >= BATCH || (!j.asks.is_empty() && size > j.pace) {
+                    break
+                }
+                j.asks.push(Question.Put { from: from.inner(c), to: j.place.inner(c) })
+            }
+        }
+        if !j.heard(tick, mut out) {
+            return .Wait
+        }
+        j.hush()
+        // What was put down already is not touched the second time.
+        let all: bool = true
+        for y in j.yes {
+            all = all && y
+        }
+        if all {
+            j.todo = [j.todo[i] for i in j.yes.len()..j.todo.len()]
+            continue
+        }
+        if tick > j.since + STRIP_PATIENCE {
+            if !j.undoing {
+                return .Stop { why: Halt.Stuck }
+            }
+            // The piece is not given up, but the world need not wait for it.
+            j.frozen = false
+        }
+        return .Wait
+    }
+    .Next
+}
+
+/// Copies the piece that is set down to its new plot, turned.
+priv fn Grid.step_turn(mut g: Grid, mut j: Haul, beasts: bool, tick: u64, mut out: Vec<Act>) -> Go {
+    let from: Bounds = j.span(g.reach.spatial, Side.Laid)
+    let to: Bounds = j.span(g.reach.spatial, Side.Fresh)
+    if j.sub == 0u64 {
+        j.sub = 1u64
+        j.todo = from.cuts()
+    }
+    while !j.todo.is_empty() {
+        if j.asks.is_empty() {
+            let c: Bounds = j.todo[0u64]
+            j.asks.push(Question.Turn { from: from.inner(c), to: to.inner(from.turn_part(j.turn, c)), turn: j.turn, beasts })
+        }
+        if !j.heard(tick, mut out) {
+            return .Wait
+        }
+        j.hush()
+        if !j.yes[0u64] {
+            return .Stop { why: Halt.NoTurn }
+        }
+        j.todo = [j.todo[i] for i in 1u64..j.todo.len()]
+    }
+    .Next
+}
+
 /// Compares two boxes. A cut that differs is halved until a block that differs is known.
 priv fn Grid.step_same(mut g: Grid, mut j: Haul, a: Side, b: Side, beasts: bool, tick: u64, mut out: Vec<Act>) -> Go {
     let from: Bounds = j.span(g.reach.spatial, a)
     let to: Bounds = j.span(g.reach.spatial, b)
+    let turn: u8 = if b == Side.Fresh { j.turn } else { 0u8 }
     if j.sub == 0u64 {
         j.sub = 1u64
         j.todo = from.cuts()
@@ -1656,7 +1466,7 @@ priv fn Grid.step_same(mut g: Grid, mut j: Haul, a: Side, b: Side, beasts: bool,
                 if j.asks.len() >= BATCH || (!j.asks.is_empty() && size > COMPARE_BLOCKS) {
                     break
                 }
-                j.asks.push(Question.Same { a: from.inner(c), b: to.inner(c) })
+                j.asks.push(Question.Same { a: from.inner(c), b: to.inner(from.turn_part(turn, c)), turn })
             }
             if beasts && j.sub == 1u64 {
                 j.asks.push(Question.Beasts { at: from })
@@ -1680,7 +1490,7 @@ priv fn Grid.step_same(mut g: Grid, mut j: Haul, a: Side, b: Side, beasts: bool,
         }
         if bad is .Some(c) {
             if c.volume() == 1u64 {
-                if b == Side.Back {
+                if b == Side.Fresh {
                     return .Stop { why: Halt.NoTurn }
                 }
                 let p: Bounds = j.place.inner(c)
@@ -1712,7 +1522,7 @@ priv fn Grid.step_renew(g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>) -> G
                 if j.asks.len() >= BATCH || (!j.asks.is_empty() && size > COMPARE_BLOCKS) {
                     break
                 }
-                j.asks.push(Question.Same { a: j.place.inner(c), b: to.inner(c) })
+                j.asks.push(Question.Same { a: j.place.inner(c), b: to.inner(c), turn: 0u8 })
             }
             if j.sub == 1u64 {
                 j.asks.push(Question.Sealed { at: seal_of(to, Seal.Proof) })
@@ -1748,15 +1558,7 @@ priv fn Grid.step_renew(g: Grid, mut j: Haul, tick: u64, mut out: Vec<Act>) -> G
         }
         j.todo = move rest
     }
-    if !j.slow || j.renewed == 0u64 || j.rounds >= RENEW_ROUNDS {
-        return .Next
-    }
-    j.rounds = j.rounds + 1u64
-    while !(j.steps[j.at] is .Release) {
-        j.at = j.at - 1u64
-    }
-    j.sub = 0u64
-    .Wait
+    .Next
 }
 
 /// Fills the box with barriers, cut by cut and only where it has nothing that is not in the box

@@ -83,6 +83,13 @@ pub fn Bounds.turn_spot(s: Bounds, turn: u8, x: i32, z: i32) -> (i32, i32) {
     }
 }
 
+/// Where the box `part`, given inside this one at the origin, goes when this one is turned.
+pub fn Bounds.turn_part(s: Bounds, turn: u8, part: Bounds) -> Bounds {
+    let (x0, z0): (i32, i32) = s.turn_spot(turn, part.x, part.z)
+    let (x1, z1): (i32, i32) = s.turn_spot(turn, part.x + part.w - 1i32, part.z + part.d - 1i32)
+    Bounds { x: if x0 < x1 { x0 } else { x1 }, z: if z0 < z1 { z0 } else { z1 }, ..part.turned(turn) }
+}
+
 /// The side that `face` looks to after `turn` quarter turns clockwise.
 pub fn turn_face(face: u8, turn: u8) -> u8 {
     let f: u8 = face
