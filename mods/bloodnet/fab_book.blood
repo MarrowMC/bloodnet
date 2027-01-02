@@ -163,13 +163,52 @@ priv fn stack_in(c: std.json.Cursor, most_of: u64, items: Set<u64>) -> Result<(s
     .Ok((name, Stack { item, count }))
 }
 
-/// The item and the number in "result".
+/// The item and the number in one canonical `outputs` entry: `{"item": "addon:clock", "count": 2}`
+/// (or `"id"` in place of `"item"`).
+priv fn output_in(c: std.json.Cursor, most_of: u64, items: Set<u64>) -> Result<(str, Stack), str> {
+    if !(kind_in(c) is .Some(.Object)) {
+        return .Err("it is not an object with an \"item\"")
+    }
+    if stray_field(c, ["item", "id", "count"]) is .Some(key) {
+        return .Err("it has a field that means nothing here: \"${key}\"")
+    }
+    let has_item: bool = (try { c.get_field("item")? } catch { std.json.Bad { .. } => .None }) is .Some(_)
+    let name: str = name_in(c, if has_item { "item" } else { "id" })?
+    let item: u64 = real_item(name, items)?
+    let number: Option<std.json.Cursor> = try { c.get_field("count")? } catch { std.json.Bad { .. } => .None }
+    let count: u64 = 1u64
+    if number is .Some(n) {
+        count = try { n.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+    }
+    if count == 0u64 || count > most_of {
+        return .Err(if most_of == 1u64 { "its \"count\" can only be 1" } else { "its \"count\" is not a number from 1 to ${most_of}" })
+    }
+    .Ok((name, Stack { item, count }))
+}
+
+/// The item and the number in "result", or in a single-entry canonical "outputs" list when "result" is omitted.
 priv fn result_in(root: std.json.Cursor, most_of: u64, items: Set<u64>) -> Result<(str, Stack), str> {
     let got: Option<std.json.Cursor> = try { root.get_field("result")? } catch { std.json.Bad { .. } => .None }
-    let .Some(r) = got else { return .Err("it has no \"result\"") }
-    match stack_in(r, most_of, items) {
+    if got is .Some(r) {
+        return match stack_in(r, most_of, items) {
+            .Ok(found) => .Ok(found.clone()),
+            .Err(why) => .Err("its \"result\" is wrong: ${why}"),
+        }
+    }
+    let outs: Option<std.json.Cursor> = try { root.get_field("outputs")? } catch { std.json.Bad { .. } => .None }
+    let .Some(it) = outs else { return .Err("it has no \"result\"") }
+    if !(kind_in(it) is .Some(.Array)) {
+        return .Err("its \"outputs\" is not a list")
+    }
+    let first: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+    let .Some(r) = first else { return .Err("its \"outputs\" must have 1 item") }
+    let second: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+    if second is .Some(_) {
+        return .Err("its \"outputs\" must have 1 item")
+    }
+    match output_in(r, most_of, items) {
         .Ok(found) => .Ok(found.clone()),
-        .Err(why) => .Err("its \"result\" is wrong: ${why}"),
+        .Err(why) => .Err("its \"outputs\" is wrong: ${why}"),
     }
 }
 
@@ -276,6 +315,19 @@ priv fn FabFile.called(f: FabFile) -> str {
             return "a recipe for ${name}"
         }
     }
+    let outs: Option<std.json.Cursor> = try { root.get_field("outputs")? } catch { std.json.Bad { .. } => .None }
+    if outs is .Some(it0) {
+        let it: std.json.Cursor = it0
+        let first: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+        if first is .Some(r) {
+            if name_in(r, "item") is .Ok(name) {
+                return "a recipe for ${name}"
+            }
+            if name_in(r, "id") is .Ok(name) {
+                return "a recipe for ${name}"
+            }
+        }
+    }
     let hash: std.bytes.Bytes = std.bytes.Bytes.new()
     hash.push_hex(f.id, 16u64, .Lower)
     "the recipe whose name has the hash ${std.text.from_utf8_lossy(hash.view_of())}"
@@ -290,7 +342,7 @@ priv fn FabFile.read(f: FabFile, of_mod: bool, items: Set<u64>) -> Result<Option
     }
     let root: std.json.Cursor = std.json.Cursor.new(text)
     let made: str = text_in(root, "type")?
-    let known: Vec<str> = ["type", "result", "group", "category", "show_notification"]
+    let known: Vec<str> = ["type", "result", "inputs", "outputs", "duration_ticks", "energy", "energy_per_tick", "group", "category", "show_notification"]
     if made == MASK_TYPE {
         known.append_cloned(["design", "blank", "lays", "costs"])
     } else if made == OPTICS_TYPE {

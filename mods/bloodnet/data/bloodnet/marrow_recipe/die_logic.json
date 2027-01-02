@@ -6,8 +6,35 @@
   "layers": [
     "bloodnet:logic"
   ],
-  "result": {
-    "id": "bloodnet:die_logic",
-    "count": 2
-  }
+  "duration_ticks": 1200,
+  "energy": 5000,
+  "inputs": [
+    {
+      "item": "bloodnet:silicon_wafer",
+      "count": 1
+    },
+    {
+      "item": "minecraft:copper_ingot",
+      "count": 1
+    },
+    {
+      "item": "bloodnet:etchant",
+      "count": 1
+    },
+    {
+      "item": "minecraft:redstone",
+      "count": 1
+    },
+    {
+      "item": "bloodnet:mask_logic",
+      "count": 1,
+      "catalyst": true
+    }
+  ],
+  "outputs": [
+    {
+      "item": "bloodnet:die_logic",
+      "count": 2
+    }
+  ]
 }

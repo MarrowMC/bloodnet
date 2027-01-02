@@ -1,0 +1,12 @@
+{
+  "id": "bloodnet:optics",
+  "title_key": "category.bloodnet.optics",
+  "title": "Optics Writing",
+  "icon": "bloodnet:optics_projection",
+  "workstations": [
+    "bloodnet:mask_writer"
+  ],
+  "layout": "processing",
+  "energy_unit": "BU",
+  "sort_order": 30
+}

@@ -6,8 +6,35 @@
   "layers": [
     "bloodnet:power"
   ],
-  "result": {
-    "id": "bloodnet:die_power",
-    "count": 2
-  }
+  "duration_ticks": 1200,
+  "energy": 5000,
+  "inputs": [
+    {
+      "item": "bloodnet:silicon_wafer",
+      "count": 1
+    },
+    {
+      "item": "minecraft:copper_ingot",
+      "count": 1
+    },
+    {
+      "item": "bloodnet:etchant",
+      "count": 1
+    },
+    {
+      "item": "minecraft:coal",
+      "count": 1
+    },
+    {
+      "item": "bloodnet:mask_power",
+      "count": 1,
+      "catalyst": true
+    }
+  ],
+  "outputs": [
+    {
+      "item": "bloodnet:die_power",
+      "count": 2
+    }
+  ]
 }

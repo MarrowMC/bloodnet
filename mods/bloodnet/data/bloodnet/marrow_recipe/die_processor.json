@@ -7,8 +7,49 @@
     "bloodnet:logic",
     "bloodnet:memory"
   ],
-  "result": {
-    "id": "bloodnet:die_processor",
-    "count": 2
-  }
+  "duration_ticks": 2400,
+  "energy": 26000,
+  "inputs": [
+    {
+      "item": "bloodnet:silicon_wafer",
+      "count": 1
+    },
+    {
+      "item": "minecraft:gold_ingot",
+      "count": 2
+    },
+    {
+      "item": "bloodnet:etchant",
+      "count": 2
+    },
+    {
+      "item": "minecraft:redstone",
+      "count": 1
+    },
+    {
+      "item": "minecraft:quartz",
+      "count": 1
+    },
+    {
+      "item": "bloodnet:mask_logic",
+      "count": 1,
+      "catalyst": true
+    },
+    {
+      "item": "bloodnet:mask_memory",
+      "count": 1,
+      "catalyst": true
+    },
+    {
+      "item": "bloodnet:optics_projection",
+      "count": 1,
+      "catalyst": true
+    }
+  ],
+  "outputs": [
+    {
+      "item": "bloodnet:die_processor",
+      "count": 2
+    }
+  ]
 }

@@ -372,5 +372,8 @@
   "item.bloodnet.die_sensor.tip": "Crafted with a Chip Carrier into a Sensor Circuit.",
   "key.category.bloodnet.main": "Bloodnet",
   "key.bloodnet.wireless_terminal": "Open Wireless Terminal",
-  "key.bloodnet.wireless_crafting_terminal": "Open Wireless Crafting"
+  "key.bloodnet.wireless_crafting_terminal": "Open Wireless Crafting",
+  "category.bloodnet.lithography": "Lithography",
+  "category.bloodnet.mask": "Mask Writing",
+  "category.bloodnet.optics": "Optics Writing"
 }
