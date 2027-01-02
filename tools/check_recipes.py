@@ -70,6 +70,14 @@ def tags(entries):
     return {tag: spell(tag) for tag in raw}
 
 
+def output_of(data):
+    """(item_id, count) from vanilla `result` or canonical single-entry `outputs`."""
+    if "result" in data:
+        return data["result"]["id"], data["result"].get("count", 1)
+    out = data["outputs"][0]
+    return out.get("item") or out["id"], out.get("count", 1)
+
+
 def written(entries):
     """What a Mask Writer makes: the files of the masks by their designs, and of the optics by their names."""
     masks = {d["design"]: d for _, d in entries if d.get("type") == f"{NS}:mask"}
@@ -99,12 +107,13 @@ def read(path, data, tag, masks, optics):
         # What nothing makes is needed by its name, so nobody ever has it.
         for layer in data["layers"]:
             slots += [fits(data["metal"]), fits(f"{NS}:etchant"), fits(masks[layer]["lays"] if layer in masks else f"{layer} (no mask)")]
-            needs.append(masks[layer]["result"]["id"] if layer in masks else f"{layer} (no mask)")
+            needs.append(output_of(masks[layer])[0] if layer in masks else f"{layer} (no mask)")
         if data["optics"] != FIRST_OPTICS:
-            needs.append(optics[data["optics"]]["result"]["id"] if data["optics"] in optics else f"{NS}:{data['optics']} (no optics)")
+            needs.append(output_of(optics[data["optics"]])[0] if data["optics"] in optics else f"{NS}:{data['optics']} (no optics)")
     else:
         return None
-    return Recipe(path, kind, data["result"]["id"], data["result"].get("count", 1), slots, needs, grid, layers)
+    gives, count = output_of(data)
+    return Recipe(path, kind, gives, count, slots, needs, grid, layers)
 
 
 def reach(recipes, without=()):

@@ -12,8 +12,26 @@
       "count": 16
     }
   ],
-  "result": {
-    "id": "bloodnet:optics_projection",
-    "count": 1
-  }
+  "duration_ticks": 1200,
+  "energy": 3000,
+  "inputs": [
+    {
+      "item": "minecraft:gold_block",
+      "count": 1
+    },
+    {
+      "item": "bloodnet:lattice",
+      "count": 16
+    },
+    {
+      "item": "bloodnet:circuit_sensor",
+      "count": 16
+    }
+  ],
+  "outputs": [
+    {
+      "item": "bloodnet:optics_projection",
+      "count": 1
+    }
+  ]
 }

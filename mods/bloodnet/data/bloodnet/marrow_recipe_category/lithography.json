@@ -1,0 +1,14 @@
+{
+  "id": "bloodnet:lithography",
+  "title_key": "category.bloodnet.lithography",
+  "title": "Lithography",
+  "icon": "bloodnet:lithography_machine",
+  "workstations": [
+    "bloodnet:lithography_machine",
+    "bloodnet:etcher",
+    "bloodnet:deposition_chamber"
+  ],
+  "layout": "processing",
+  "energy_unit": "BU",
+  "sort_order": 10
+}

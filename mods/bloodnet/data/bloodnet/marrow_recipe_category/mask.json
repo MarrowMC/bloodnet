@@ -1,0 +1,12 @@
+{
+  "id": "bloodnet:mask",
+  "title_key": "category.bloodnet.mask",
+  "title": "Mask Writing",
+  "icon": "bloodnet:mask_writer",
+  "workstations": [
+    "bloodnet:mask_writer"
+  ],
+  "layout": "processing",
+  "energy_unit": "BU",
+  "sort_order": 20
+}

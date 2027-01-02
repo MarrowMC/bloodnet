@@ -356,3 +356,35 @@ test "the book is read from Marrow and from the data packs once, and again after
     // One mask is broken now, and of the other there is no such item.
     assert live.grid.fabs.book.ready && live.grid.fabs.book.masks.is_empty() && live.grid.fabs.book.recipes.is_empty() && !live.cookbook.ready
 }
+
+test "canonical marrow_recipe inputs, outputs, timing, and trailing MRCC chunks are read" {
+    let mask_json: str = "{\"type\":\"bloodnet:mask\",\"design\":\"bloodnet:logic\",\"blank\":\"bloodnet:blank_mask\",\"lays\":\"minecraft:redstone\",\"duration_ticks\":1200,\"energy\":3000,\"inputs\":[{\"item\":\"bloodnet:blank_mask\",\"count\":1}],\"outputs\":[{\"item\":\"bloodnet:mask_logic\",\"count\":1}]}"
+    let optics_json: str = "{\"type\":\"bloodnet:optics\",\"optics\":\"projection\",\"blank\":\"minecraft:gold_block\",\"costs\":[{\"id\":\"bloodnet:lattice\",\"count\":16},{\"id\":\"bloodnet:circuit_sensor\",\"count\":16}],\"duration_ticks\":1200,\"energy\":3000,\"inputs\":[{\"item\":\"minecraft:gold_block\",\"count\":1},{\"item\":\"bloodnet:lattice\",\"count\":16},{\"item\":\"bloodnet:circuit_sensor\",\"count\":16}],\"outputs\":[{\"item\":\"bloodnet:optics_projection\",\"count\":1}]}"
+    let die_json: str = "{\"type\":\"bloodnet:lithography\",\"wafer\":\"bloodnet:silicon_wafer\",\"metal\":\"minecraft:gold_ingot\",\"optics\":\"projection\",\"layers\":[\"bloodnet:logic\"],\"duration_ticks\":1200,\"energy\":13000,\"inputs\":[{\"item\":\"bloodnet:silicon_wafer\",\"count\":1},{\"item\":\"minecraft:gold_ingot\",\"count\":1},{\"item\":\"bloodnet:etchant\",\"count\":1},{\"item\":\"minecraft:redstone\",\"count\":1},{\"item\":\"bloodnet:mask_logic\",\"count\":1,\"catalyst\":true},{\"item\":\"bloodnet:optics_projection\",\"count\":1,\"catalyst\":true}],\"outputs\":[{\"item\":\"bloodnet:die_logic\",\"count\":2}]}"
+    let raw: Vec<u8> = fb_block([
+        fb_ours("bloodnet:mask_logic", mask_json),
+        fb_ours("bloodnet:optics_projection", optics_json),
+        fb_ours("bloodnet:die_logic", die_json),
+    ])
+    // Set MRCP2_FLAG_HAS_CATEGORIES (1 << 2) and append a trailing MRCC v1 chunk.
+    raw[48u64] = raw[48u64] | 4u8
+    for w in [0x4343_524Du32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 32u32] {
+        raw.push_u32_le(w)
+    }
+    let skipped: Vec<str> = Vec.new<str>()
+    let b: FabBook = fb_book(raw, [], mut skipped)
+    assert skipped.is_empty() && b.ready && b.masks.len() == 2u64 && b.recipes.len() == 1u64
+    assert b.recipes[0u64].gives == Stack { item: id_of("die_logic"), count: 2u64 }
+    assert b.recipes[0u64].optics == 1u8
+    assert b.mask_item(id_of("optics_projection")) is .Some(_)
+
+    // Malformed canonical outputs are rejected with clear diagnostics and named by output item.
+    let bad_empty: str = mask_json.replace("bloodnet:logic", "addon:clock").replace("[{\"item\":\"bloodnet:mask_logic\",\"count\":1}]", "[]")
+    assert fb_why(bad_empty) == "its \"outputs\" must have 1 item"
+    let bad_two: str = mask_json.replace("bloodnet:logic", "addon:clock").replace("[{\"item\":\"bloodnet:mask_logic\",\"count\":1}]", "[{\"item\":\"addon:mask_clock\"},{\"item\":\"addon:mask_clock\"}]")
+    assert fb_why(bad_two) == "its \"outputs\" must have 1 item"
+    let bad_lays: str = mask_json.replace("bloodnet:logic", "addon:clock").replace("bloodnet:mask_logic", "addon:mask_clock").replace("\"minecraft:redstone\"", "7")
+    let sk2: Vec<str> = Vec.new<str>()
+    let _b2: FabBook = fb_book(fb_block([fb_ours("addon:bad", bad_lays)]), [], mut sk2)
+    assert sk2 == ["left out a recipe for addon:mask_clock: its \"lays\" is not a text"]
+}

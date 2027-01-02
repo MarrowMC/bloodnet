@@ -110,6 +110,13 @@ def costs(what):
     return {"costs": [{"id": bn(name), "count": count} for name, count in what.items()]} if what else {}
 
 
+# Matches fab.blood: DESK_TICKS, DESK_ENERGY (BU), and per-layer FabStage ticks/energy (BU).
+DESK_TICKS = 1200
+DESK_ENERGY = 3000
+LAYER_TICKS = 200 + 400 + 600
+LAYER_ENERGY = {"contact": 2000 + 1000 + 2000, "projection": 10000 + 1000 + 2000}
+
+
 def files():
     """The other data files: {path below mods/bloodnet: content}."""
     out = {f"data/c/tags/item/{SILICON.split(':')[1]}.json": {"replace": False, "values": [bn("silicon")]}}
@@ -122,16 +129,58 @@ def files():
         out[f"data/{NS}/recipe/{name}.json"] = {
             "type": mc("stonecutting"), "ingredient": whole, "result": result(name, count)}
     # In a folder of their own: the game does not know these three types, and a data pack that had one in `recipe`
-    # would keep the world from loading.
+    # would keep the world from loading. Canonical `inputs` / `outputs` feed MRC2 (omit `result` so RecipeCompiler
+    # does not emit duplicate outputs) while keeping the domain fields read by fab_book.blood.
+    lays_by_mask = {name: lays for name, lays, _ in MASKS}
     for name, lays, what in MASKS:
+        inputs = [{"item": bn("blank_mask"), "count": 1}]
+        inputs += [{"item": bn(k), "count": v} for k, v in what.items()]
         out[f"data/{NS}/marrow_recipe/mask_{name}.json"] = {
             "type": bn("mask"), "design": bn(name), "blank": bn("blank_mask"), "lays": lays, **costs(what),
-            "result": result("mask_" + name)}
+            "duration_ticks": DESK_TICKS, "energy": DESK_ENERGY,
+            "inputs": inputs, "outputs": [{"item": bn("mask_" + name), "count": 1}]}
     for name, blank, what in OPTICS:
+        inputs = [{"item": blank, "count": 1}]
+        inputs += [{"item": bn(k), "count": v} for k, v in what.items()]
         out[f"data/{NS}/marrow_recipe/optics_{name}.json"] = {
-            "type": bn("optics"), "optics": name, "blank": blank, **costs(what), "result": result("optics_" + name)}
+            "type": bn("optics"), "optics": name, "blank": blank, **costs(what),
+            "duration_ticks": DESK_TICKS, "energy": DESK_ENERGY,
+            "inputs": inputs, "outputs": [{"item": bn("optics_" + name), "count": 1}]}
     for name, _, wafer, optics, layers in CIRCUITS:
+        inputs = [
+            {"item": bn(wafer), "count": 1},
+            {"item": METAL[optics], "count": len(layers)},
+            {"item": bn("etchant"), "count": len(layers)},
+        ]
+        lay_counts = {}
+        for layer in layers:
+            item = lays_by_mask[layer]
+            lay_counts[item] = lay_counts.get(item, 0) + 1
+        inputs += [{"item": item, "count": count} for item, count in lay_counts.items()]
+        seen_masks = []
+        for layer in layers:
+            if layer not in seen_masks:
+                seen_masks.append(layer)
+                inputs.append({"item": bn("mask_" + layer), "count": 1, "catalyst": True})
+        if optics != "contact":
+            inputs.append({"item": bn("optics_" + optics), "count": 1, "catalyst": True})
         out[f"data/{NS}/marrow_recipe/die_{name}.json"] = {
             "type": bn("lithography"), "wafer": bn(wafer), "metal": METAL[optics], "optics": optics,
-            "layers": [bn(layer) for layer in layers], "result": result("die_" + name, DIES)}
+            "layers": [bn(layer) for layer in layers],
+            "duration_ticks": LAYER_TICKS * len(layers), "energy": LAYER_ENERGY[optics] * len(layers),
+            "inputs": inputs, "outputs": [{"item": bn("die_" + name), "count": DIES}]}
+    # MRCC v1 category and workstation metadata for recipe viewers.
+    out[f"data/{NS}/marrow_recipe_category/lithography.json"] = {
+        "id": bn("lithography"), "title_key": "category.bloodnet.lithography", "title": "Lithography",
+        "icon": bn("lithography_machine"),
+        "workstations": [bn("lithography_machine"), bn("etcher"), bn("deposition_chamber")],
+        "layout": "processing", "energy_unit": "BU", "sort_order": 10}
+    out[f"data/{NS}/marrow_recipe_category/mask.json"] = {
+        "id": bn("mask"), "title_key": "category.bloodnet.mask", "title": "Mask Writing",
+        "icon": bn("mask_writer"), "workstations": [bn("mask_writer")],
+        "layout": "processing", "energy_unit": "BU", "sort_order": 20}
+    out[f"data/{NS}/marrow_recipe_category/optics.json"] = {
+        "id": bn("optics"), "title_key": "category.bloodnet.optics", "title": "Optics Writing",
+        "icon": bn("optics_projection"), "workstations": [bn("mask_writer")],
+        "layout": "processing", "energy_unit": "BU", "sort_order": 30}
     return out

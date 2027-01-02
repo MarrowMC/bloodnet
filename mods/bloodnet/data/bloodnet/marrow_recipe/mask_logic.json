@@ -3,8 +3,18 @@
   "design": "bloodnet:logic",
   "blank": "bloodnet:blank_mask",
   "lays": "minecraft:redstone",
-  "result": {
-    "id": "bloodnet:mask_logic",
-    "count": 1
-  }
+  "duration_ticks": 1200,
+  "energy": 3000,
+  "inputs": [
+    {
+      "item": "bloodnet:blank_mask",
+      "count": 1
+    }
+  ],
+  "outputs": [
+    {
+      "item": "bloodnet:mask_logic",
+      "count": 1
+    }
+  ]
 }

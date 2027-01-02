@@ -6,8 +6,35 @@
   "layers": [
     "bloodnet:sensor"
   ],
-  "result": {
-    "id": "bloodnet:die_sensor",
-    "count": 2
-  }
+  "duration_ticks": 1200,
+  "energy": 5000,
+  "inputs": [
+    {
+      "item": "bloodnet:silicon_wafer",
+      "count": 1
+    },
+    {
+      "item": "minecraft:copper_ingot",
+      "count": 1
+    },
+    {
+      "item": "bloodnet:etchant",
+      "count": 1
+    },
+    {
+      "item": "minecraft:amethyst_shard",
+      "count": 1
+    },
+    {
+      "item": "bloodnet:mask_sensor",
+      "count": 1,
+      "catalyst": true
+    }
+  ],
+  "outputs": [
+    {
+      "item": "bloodnet:die_sensor",
+      "count": 2
+    }
+  ]
 }

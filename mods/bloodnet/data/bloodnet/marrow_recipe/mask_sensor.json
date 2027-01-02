@@ -13,8 +13,26 @@
       "count": 8
     }
   ],
-  "result": {
-    "id": "bloodnet:mask_sensor",
-    "count": 1
-  }
+  "duration_ticks": 1200,
+  "energy": 3000,
+  "inputs": [
+    {
+      "item": "bloodnet:blank_mask",
+      "count": 1
+    },
+    {
+      "item": "bloodnet:circuit_interface",
+      "count": 8
+    },
+    {
+      "item": "bloodnet:circuit_routing",
+      "count": 8
+    }
+  ],
+  "outputs": [
+    {
+      "item": "bloodnet:mask_sensor",
+      "count": 1
+    }
+  ]
 }
